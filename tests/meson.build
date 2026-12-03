@@ -1,0 +1,46 @@
+test('static-linking',
+     find_program('static-check.sh'),
+     args: systemd_lite,
+     suite: 'build')
+
+test('m1-cli',
+     find_program('m1-cli.sh'),
+     args: systemd_lite,
+     suite: 'black-box',
+     timeout: 60)
+
+test('m1-service',
+     find_program('m1-service.sh'),
+     args: systemd_lite,
+     suite: 'black-box',
+     timeout: 180)
+
+test('m1-daemon',
+     find_program('m1-daemon.sh'),
+     args: systemd_lite,
+     suite: 'black-box',
+     timeout: 120)
+
+test('m2-dbus',
+     find_program('m2-dbus.sh'),
+     args: systemd_lite,
+     suite: 'black-box',
+     timeout: 180)
+
+test('m3-activation',
+     find_program('m3-activation.sh'),
+     args: systemd_lite,
+     suite: 'black-box',
+     timeout: 180)
+
+test('m4-user',
+     find_program('m4-user.sh'),
+     args: systemd_lite,
+     suite: 'black-box',
+     timeout: 180)
+
+test('m5-timer-path',
+     find_program('m5-timer-path.sh'),
+     args: systemd_lite,
+     suite: 'black-box',
+     timeout: 180)

@@ -1,0 +1,848 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+#include "alloc-util.h"
+#include "conf-parser.h"
+#include "dropin.h"
+#include "env-util.h"
+#include "escape.h"
+#include "extract-word.h"
+#include "log.h"
+#include "manager.h"
+#include "parse-util.h"
+#include "path-util.h"
+#include "set.h"
+#include "string-util.h"
+#include "strv.h"
+#include "unit-name.h"
+
+static const char unit_sections[] = "Unit\0Service\0Target\0Socket\0Timer\0Path\0Install\0-X-Unit\0-X-Service\0";
+
+#define UNIT_OFFSET(field) ((void*) offsetof(Unit, field))
+
+/* Like config_item_table_lookup(), but table data holds offsets into Unit. */
+static int unit_item_table_lookup(
+                const void *table,
+                const char *section,
+                const char *lvalue,
+                ConfigParserCallback *ret_func,
+                int *ret_ltype,
+                void **ret_data,
+                void *userdata) {
+
+        for (const ConfigTableItem *t = table; t->lvalue; t++) {
+                if (!streq(lvalue, t->lvalue) || !streq_ptr(section, t->section))
+                        continue;
+                *ret_func = t->parse;
+                *ret_ltype = t->ltype;
+                *ret_data = t->data ? (uint8_t*) userdata + (uintptr_t) t->data : NULL;
+                return 1;
+        }
+        *ret_func = NULL;
+        *ret_ltype = 0;
+        *ret_data = NULL;
+        return 0;
+}
+
+static int parse_string(const char *unit, const char *filename, unsigned line,
+                        const char *section, unsigned section_line, const char *lvalue,
+                        int ltype, const char *rvalue, void *data, void *userdata) {
+        char **s = ASSERT_PTR(data);
+        _cleanup_free_ char *copy = NULL;
+
+        if (isempty(rvalue))
+                { *s = mfree(*s); return 0; }
+        copy = strdup(rvalue);
+        if (!copy)
+                return -ENOMEM;
+        free_and_replace(*s, copy);
+        return 0;
+}
+
+static int parse_boolean_setting(const char *unit, const char *filename, unsigned line,
+                                 const char *section, unsigned section_line, const char *lvalue,
+                                 int ltype, const char *rvalue, void *data, void *userdata) {
+        int r;
+
+        if (!data) /* accepted but not modelled */
+                return 0;
+        r = parse_boolean(rvalue);
+        if (r < 0) {
+                log_syntax(unit, LOG_WARNING, filename, line, r, "Invalid boolean for %s, ignoring: %s", lvalue, rvalue);
+                return 0;
+        }
+        *(bool*) data = r;
+        return 0;
+}
+
+static int parse_usec_setting(const char *unit, const char *filename, unsigned line,
+                              const char *section, unsigned section_line, const char *lvalue,
+                              int ltype, const char *rvalue, void *data, void *userdata) {
+        usec_t *t = data;
+        int r;
+
+        if (!t) /* TimeoutSec= is accepted but not modelled separately */
+                return 0;
+        r = parse_sec(rvalue, t);
+        if (r < 0)
+                log_syntax(unit, LOG_WARNING, filename, line, r, "Invalid time for %s, ignoring: %s", lvalue, rvalue);
+        return 0;
+}
+
+static int parse_unsigned_setting(const char *unit, const char *filename, unsigned line,
+                                  const char *section, unsigned section_line, const char *lvalue,
+                                  int ltype, const char *rvalue, void *data, void *userdata) {
+        unsigned *v = ASSERT_PTR(data);
+        int r;
+
+        r = safe_atou(rvalue, v);
+        if (r < 0)
+                log_syntax(unit, LOG_WARNING, filename, line, r, "Invalid number for %s, ignoring: %s", lvalue, rvalue);
+        return 0;
+}
+
+static int parse_mode_setting(const char *unit, const char *filename, unsigned line,
+                              const char *section, unsigned section_line, const char *lvalue,
+                              int ltype, const char *rvalue, void *data, void *userdata) {
+        mode_t *mode = ASSERT_PTR(data);
+        unsigned m;
+        int r;
+
+        r = parse_mode(rvalue, &m);
+        if (r < 0)
+                log_syntax(unit, LOG_WARNING, filename, line, r, "Invalid mode for %s, ignoring: %s", lvalue, rvalue);
+        else
+                *mode = m;
+        return 0;
+}
+
+static int parse_dependencies(const char *unit, const char *filename, unsigned line,
+                              const char *section, unsigned section_line, const char *lvalue,
+                              int ltype, const char *rvalue, void *data, void *userdata) {
+        Unit *u = ASSERT_PTR(userdata);
+
+        if (isempty(rvalue)) {
+                Dependency **p = &u->dependencies;
+                while (*p) {
+                        if ((*p)->kind == ltype) {
+                                Dependency *dead = *p;
+                                *p = dead->next;
+                                free(dead->name);
+                                free(dead);
+                        } else
+                                p = &(*p)->next;
+                }
+                return 0;
+        }
+
+        for (const char *p = rvalue;;) {
+                _cleanup_free_ char *word = NULL;
+                int r;
+
+                r = extract_first_word(&p, &word, NULL, EXTRACT_RETAIN_ESCAPE);
+                if (r == 0)
+                        break;
+                if (r < 0) {
+                        log_syntax(unit, LOG_WARNING, filename, line, r, "Invalid dependency list, ignoring: %s", rvalue);
+                        break;
+                }
+                r = unit_add_dependency(u, ltype, word);
+                if (r < 0)
+                        log_syntax(unit, LOG_WARNING, filename, line, r, "Invalid dependency %s, ignoring.", word);
+        }
+        return 0;
+}
+
+static int parse_environment_setting(const char *unit, const char *filename, unsigned line,
+                                     const char *section, unsigned section_line, const char *lvalue,
+                                     int ltype, const char *rvalue, void *data, void *userdata) {
+        char ***env = ASSERT_PTR(data);
+
+        if (isempty(rvalue)) {
+                *env = strv_free(*env);
+                return 0;
+        }
+        for (const char *p = rvalue;;) {
+                _cleanup_free_ char *word = NULL;
+                int r;
+
+                r = extract_first_word(&p, &word, NULL, EXTRACT_CUNESCAPE|EXTRACT_UNQUOTE);
+                if (r == 0)
+                        break;
+                if (r < 0) {
+                        log_syntax(unit, LOG_WARNING, filename, line, r, "Invalid environment list, ignoring: %s", rvalue);
+                        break;
+                }
+                if (!env_assignment_is_valid(word)) {
+                        log_syntax(unit, LOG_WARNING, filename, line, 0, "Invalid environment assignment, ignoring: %s", word);
+                        continue;
+                }
+                if (strv_env_replace_consume(env, TAKE_PTR(word)) < 0)
+                        return -ENOMEM;
+        }
+        return 0;
+}
+
+static int parse_strv_setting(const char *unit, const char *filename, unsigned line,
+                              const char *section, unsigned section_line, const char *lvalue,
+                              int ltype, const char *rvalue, void *data, void *userdata) {
+        char ***list = ASSERT_PTR(data);
+        _cleanup_strv_free_ char **items = NULL;
+        int r;
+
+        if (isempty(rvalue)) {
+                *list = strv_free(*list);
+                return 0;
+        }
+        r = strv_split_full(&items, rvalue, NULL, EXTRACT_UNQUOTE|EXTRACT_CUNESCAPE);
+        if (r < 0)
+                return 0;
+        return strv_extend_strv(list, items, false);
+}
+
+static int parse_command(const char *unit, const char *filename, unsigned line,
+                         const char *section, unsigned section_line, const char *lvalue,
+                         int ltype, const char *rvalue, void *data, void *userdata) {
+        Unit *u = ASSERT_PTR(userdata);
+        Command **list = &u->commands[ltype];
+        const char *p = rvalue;
+        bool more;
+
+        if (isempty(rvalue)) {
+                while (*list) {
+                        Command *dead = *list;
+                        *list = dead->next;
+                        free(dead->path);
+                        strv_free(dead->argv);
+                        free(dead);
+                }
+                return 0;
+        }
+
+        do {
+                _cleanup_free_ char *first = NULL;
+                _cleanup_strv_free_ char **argv = NULL;
+                Command *command;
+                const char *f;
+                bool ignore = false, no_expand = false, separate_argv0 = false;
+                int r;
+
+                more = false;
+                r = extract_first_word(&p, &first, NULL, EXTRACT_UNQUOTE|EXTRACT_CUNESCAPE);
+                if (r <= 0)
+                        return 0;
+                if (streq(first, ";")) {
+                        more = true;
+                        continue;
+                }
+
+                f = first;
+                for (;;) {
+                        if (*f == '-' && !ignore)
+                                ignore = true;
+                        else if (*f == ':' && !no_expand)
+                                no_expand = true;
+                        else if (*f == '@' && !separate_argv0)
+                                separate_argv0 = true;
+                        else if (IN_SET(*f, '+', '!'))
+                                ; /* Credential/sandbox prefixes are non-goals in this manager. */
+                        else
+                                break;
+                        f++;
+                }
+                if (isempty(f) || (!path_is_absolute(f) && !filename_is_valid(f))) {
+                        log_syntax(unit, LOG_ERR, filename, line, 0, "Invalid executable path: %s", f);
+                        return -ENOEXEC;
+                }
+                if (!separate_argv0 && strv_extend(&argv, f) < 0)
+                        return -ENOMEM;
+
+                while (!isempty(p)) {
+                        _cleanup_free_ char *word = NULL;
+
+                        if (p[0] == ';' && (!p[1] || strchr(WHITESPACE, p[1]))) {
+                                p++;
+                                p = skip_leading_chars(p, NULL);
+                                more = true;
+                                break;
+                        }
+                        if (p[0] == '\\' && p[1] == ';' && (!p[2] || strchr(WHITESPACE, p[2]))) {
+                                p += 2;
+                                p = skip_leading_chars(p, NULL);
+                                if (strv_extend(&argv, ";") < 0)
+                                        return -ENOMEM;
+                                continue;
+                        }
+                        r = extract_first_word(&p, &word, NULL, EXTRACT_UNQUOTE|EXTRACT_CUNESCAPE);
+                        if (r <= 0)
+                                break;
+                        if (strv_consume(&argv, TAKE_PTR(word)) < 0)
+                                return -ENOMEM;
+                }
+                if (strv_isempty(argv)) {
+                        log_syntax(unit, LOG_ERR, filename, line, 0, "Command has no arguments: %s", rvalue);
+                        return -ENOEXEC;
+                }
+
+                command = new0(Command, 1);
+                if (!command)
+                        return -ENOMEM;
+                *command = (Command) {
+                        .path = strdup(f),
+                        .argv = TAKE_PTR(argv),
+                        .ignore_failure = ignore,
+                        .no_env_expand = no_expand,
+                };
+                if (!command->path) {
+                        strv_free(command->argv);
+                        free(command);
+                        return -ENOMEM;
+                }
+                /* Append: execution order must match file order. */
+                Command **tail = list;
+                while (*tail)
+                        tail = &(*tail)->next;
+                *tail = command;
+        } while (more);
+
+        return 0;
+}
+
+static int parse_service_kind(const char *unit, const char *filename, unsigned line,
+                              const char *section, unsigned section_line, const char *lvalue,
+                              int ltype, const char *rvalue, void *data, void *userdata) {
+        Unit *u = ASSERT_PTR(userdata);
+
+        if (streq(rvalue, "simple"))
+                u->service_kind = SERVICE_SIMPLE;
+        else if (streq(rvalue, "exec"))
+                u->service_kind = SERVICE_EXEC;
+        else if (streq(rvalue, "forking"))
+                u->service_kind = SERVICE_FORKING;
+        else if (streq(rvalue, "notify") || streq(rvalue, "notify-reload"))
+                u->service_kind = SERVICE_NOTIFY;
+        else if (streq(rvalue, "oneshot"))
+                u->service_kind = SERVICE_ONESHOT;
+        else {
+                log_syntax(unit, LOG_WARNING, filename, line, 0,
+                           "Unsupported service type '%s'; using simple.", rvalue);
+                u->service_kind = SERVICE_SIMPLE;
+        }
+        return 0;
+}
+
+static int parse_restart_policy(const char *unit, const char *filename, unsigned line,
+                                const char *section, unsigned section_line, const char *lvalue,
+                                int ltype, const char *rvalue, void *data, void *userdata) {
+        Unit *u = ASSERT_PTR(userdata);
+        static const struct {
+                const char *name;
+                RestartPolicy policy;
+        } table[] = {
+                { "no", RESTART_NO },
+                { "on-success", RESTART_ON_SUCCESS },
+                { "on-failure", RESTART_ON_FAILURE },
+                { "on-abnormal", RESTART_ON_ABNORMAL },
+                { "on-watchdog", RESTART_ON_WATCHDOG },
+                { "on-abort", RESTART_ON_ABORT },
+                { "always", RESTART_ALWAYS },
+        };
+
+        for (size_t i = 0; i < ELEMENTSOF(table); i++)
+                if (streq(rvalue, table[i].name)) {
+                        u->restart_policy = table[i].policy;
+                        return 0;
+                }
+        log_syntax(unit, LOG_WARNING, filename, line, 0, "Invalid Restart= value, ignoring: %s", rvalue);
+        return 0;
+}
+
+static int parse_working_directory(const char *unit, const char *filename, unsigned line,
+                                   const char *section, unsigned section_line, const char *lvalue,
+                                   int ltype, const char *rvalue, void *data, void *userdata) {
+        Unit *u = ASSERT_PTR(userdata);
+        bool missing_ok = false;
+
+        if (isempty(rvalue)) {
+                u->working_directory = mfree(u->working_directory);
+                u->working_directory_missing_ok = false;
+                return 0;
+        }
+        if (rvalue[0] == '-') {
+                missing_ok = true;
+                rvalue++;
+        }
+        if (!path_is_absolute(rvalue) && !streq(rvalue, "~")) {
+                log_syntax(unit, LOG_WARNING, filename, line, 0, "WorkingDirectory= must be absolute, ignoring: %s", rvalue);
+                return 0;
+        }
+        if (free_and_strdup(&u->working_directory, rvalue) < 0)
+                return -ENOMEM;
+        u->working_directory_missing_ok = missing_ok;
+        return 0;
+}
+
+static int parse_socket_listen(const char *unit, const char *filename, unsigned line,
+                               const char *section, unsigned section_line, const char *lvalue,
+                               int ltype, const char *rvalue, void *data, void *userdata) {
+        Unit *u = ASSERT_PTR(userdata);
+        SocketListen *s;
+
+        if (isempty(rvalue))
+                return 0;
+        s = new0(SocketListen, 1);
+        if (!s)
+                return -ENOMEM;
+        *s = (SocketListen) {
+                .kind = strdup(startswith(lvalue, "Listen") ?: lvalue),
+                .address = strdup(rvalue),
+                .fd = -EBADF,
+        };
+        if (!s->kind || !s->address) {
+                free(s->kind);
+                free(s->address);
+                free(s);
+                return -ENOMEM;
+        }
+        /* Keep configuration order: LISTEN_FDS order follows file order. */
+        SocketListen **tail = &u->listen;
+        while (*tail)
+                tail = &(*tail)->next;
+        *tail = s;
+        return 0;
+}
+
+static int parse_notify_access(const char *unit, const char *filename, unsigned line,
+                               const char *section, unsigned section_line, const char *lvalue,
+                               int ltype, const char *rvalue, void *data, void *userdata) {
+        Unit *u = ASSERT_PTR(userdata);
+        NotifyAccess a;
+
+        a = notify_access_from_string(rvalue);
+        if (a < 0)
+                log_syntax(unit, LOG_WARNING, filename, line, 0,
+                           "Invalid NotifyAccess= value, ignoring: %s", rvalue);
+        else
+                u->notify_access = a;
+        return 0;
+}
+
+static int parse_timer_setting(const char *unit, const char *filename, unsigned line,
+                               const char *section, unsigned section_line, const char *lvalue,
+                               int ltype, const char *rvalue, void *data, void *userdata) {
+        Unit *u = ASSERT_PTR(userdata);
+        TimerSpec *t;
+        usec_t usec = 0;
+        int r;
+
+        if (isempty(rvalue))
+                return 0;
+        if (!streq(lvalue, "OnCalendar") && parse_sec(rvalue, &usec) < 0) {
+                log_syntax(unit, LOG_WARNING, filename, line, 0, "Invalid timer value, ignoring: %s", rvalue);
+                return 0;
+        }
+        t = new0(TimerSpec, 1);
+        if (!t)
+                return -ENOMEM;
+        *t = (TimerSpec) {
+                .kind = strdup(lvalue),
+                .value = strdup(rvalue),
+                .usec = usec,
+        };
+        if (!t->kind || !t->value) {
+                free(t->kind);
+                free(t->value);
+                free(t);
+                return -ENOMEM;
+        }
+        if (streq(lvalue, "OnCalendar")) {
+                r = calendar_spec_from_string(rvalue, &t->calendar);
+                if (r < 0) {
+                        log_syntax(unit, LOG_WARNING, filename, line, r, "Invalid calendar spec, ignoring: %s", rvalue);
+                        free(t->kind);
+                        free(t->value);
+                        free(t);
+                        return 0;
+                }
+        }
+        t->next = u->timers;
+        u->timers = t;
+        return 0;
+}
+
+static int parse_path_setting(const char *unit, const char *filename, unsigned line,
+                              const char *section, unsigned section_line, const char *lvalue,
+                              int ltype, const char *rvalue, void *data, void *userdata) {
+        Unit *u = ASSERT_PTR(userdata);
+        PathSpec *p;
+
+        if (isempty(rvalue) || !path_is_absolute(rvalue))
+                return 0;
+        p = new0(PathSpec, 1);
+        if (!p)
+                return -ENOMEM;
+        *p = (PathSpec) { .kind = strdup(lvalue), .path = strdup(rvalue) };
+        if (!p->kind || !p->path) {
+                free(p->kind);
+                free(p->path);
+                free(p);
+                return -ENOMEM;
+        }
+        p->next = u->paths;
+        u->paths = p;
+        return 0;
+}
+
+static int ignore_setting(const char *unit, const char *filename, unsigned line,
+                          const char *section, unsigned section_line, const char *lvalue,
+                          int ltype, const char *rvalue, void *data, void *userdata) {
+        static Set *warned = NULL;
+        _cleanup_free_ char *key = NULL;
+        int r;
+
+        key = strjoin(section, ".", lvalue);
+        if (!key)
+                return -ENOMEM;
+        if (set_contains(warned, key))
+                return 0;
+        r = set_put_strdup(&warned, key);
+        if (r < 0)
+                return r;
+        log_syntax(unit, LOG_WARNING, filename, line, 0,
+                   "Setting [%s] %s is outside systemd-lite's scope; ignoring.", section, lvalue);
+        return 0;
+}
+
+static const ConfigTableItem config_items[] = {
+        { "Unit", "Description", parse_string, 0, UNIT_OFFSET(description) },
+        { "Unit", "Documentation", parse_strv_setting, 0, UNIT_OFFSET(documentation) },
+        { "Unit", "Requires", parse_dependencies, DEP_REQUIRES, 0 },
+        { "Unit", "Wants", parse_dependencies, DEP_WANTS, 0 },
+        { "Unit", "Conflicts", parse_dependencies, DEP_CONFLICTS, 0 },
+        { "Unit", "Before", parse_dependencies, DEP_BEFORE, 0 },
+        { "Unit", "After", parse_dependencies, DEP_AFTER, 0 },
+        { "Unit", "PartOf", parse_dependencies, DEP_PART_OF, 0 },
+        { "Unit", "BindsTo", parse_dependencies, DEP_BINDS_TO, 0 },
+        { "Unit", "RequiresOverridable", parse_dependencies, DEP_REQUIRES, 0 },
+        { "Unit", "Requisite", parse_dependencies, DEP_REQUIRES, 0 },
+        { "Unit", "StopWhenUnneeded", parse_boolean_setting, 0, 0 },
+        { "Unit", "RefuseManualStart", parse_boolean_setting, 0, UNIT_OFFSET(refuse_manual_start) },
+        { "Unit", "RefuseManualStop", parse_boolean_setting, 0, UNIT_OFFSET(refuse_manual_stop) },
+        { "Unit", "DefaultDependencies", parse_boolean_setting, 0, UNIT_OFFSET(default_dependencies) },
+        { "Unit", "StartLimitBurst", parse_unsigned_setting, 0, UNIT_OFFSET(restart_burst) },
+        { "Unit", "StartLimitIntervalSec", parse_usec_setting, 0, UNIT_OFFSET(restart_interval_usec) },
+        { "Unit", "ConditionPathExists", ignore_setting, 0, 0 },
+        { "Unit", "ConditionPathIsDirectory", ignore_setting, 0, 0 },
+        { "Unit", "AssertPathExists", ignore_setting, 0, 0 },
+        { "Unit", "OnFailure", ignore_setting, 0, 0 },
+        { "Unit", "OnSuccess", ignore_setting, 0, 0 },
+        { "Unit", "PropagatesReloadTo", ignore_setting, 0, 0 },
+        { "Unit", "ReloadPropagatedFrom", ignore_setting, 0, 0 },
+        { "Unit", "JoinsNamespaceOf", ignore_setting, 0, 0 },
+        { "Unit", "AllowIsolate", ignore_setting, 0, 0 },
+        { "Unit", "IgnoreOnIsolate", ignore_setting, 0, 0 },
+        { "Unit", "JobTimeoutSec", ignore_setting, 0, 0 },
+        { "Unit", "JobRunningTimeoutSec", ignore_setting, 0, 0 },
+        { "Unit", "FailureAction", ignore_setting, 0, 0 },
+        { "Unit", "SuccessAction", ignore_setting, 0, 0 },
+        { "Unit", "StartLimitAction", ignore_setting, 0, 0 },
+        { "Unit", "CollectMode", ignore_setting, 0, 0 },
+        { "Unit", "SourcePath", ignore_setting, 0, 0 },
+
+        { "Service", "Type", parse_service_kind, 0, 0 },
+        { "Service", "ExecStartPre", parse_command, PHASE_START_PRE, 0 },
+        { "Service", "ExecStart", parse_command, PHASE_START, 0 },
+        { "Service", "ExecStartPost", parse_command, PHASE_START_POST, 0 },
+        { "Service", "ExecReload", parse_command, PHASE_RELOAD, 0 },
+        { "Service", "ExecStop", parse_command, PHASE_STOP, 0 },
+        { "Service", "ExecStopPost", parse_command, PHASE_STOP_POST, 0 },
+        { "Service", "Restart", parse_restart_policy, 0, 0 },
+        { "Service", "RestartSec", parse_usec_setting, 0, UNIT_OFFSET(restart_usec) },
+        { "Service", "TimeoutStartSec", parse_usec_setting, 0, UNIT_OFFSET(timeout_start_usec) },
+        { "Service", "TimeoutStopSec", parse_usec_setting, 0, UNIT_OFFSET(timeout_stop_usec) },
+        { "Service", "TimeoutSec", parse_usec_setting, 0, 0 },
+        { "Service", "RemainAfterExit", parse_boolean_setting, 0, UNIT_OFFSET(remain_after_exit) },
+        { "Service", "Environment", parse_environment_setting, 0, UNIT_OFFSET(environment) },
+        { "Service", "EnvironmentFile", parse_strv_setting, 0, UNIT_OFFSET(environment_files) },
+        { "Service", "PassEnvironment", parse_strv_setting, 0, UNIT_OFFSET(pass_environment) },
+        { "Service", "UnsetEnvironment", parse_strv_setting, 0, UNIT_OFFSET(unset_environment) },
+        { "Service", "WorkingDirectory", parse_working_directory, 0, 0 },
+        { "Service", "PIDFile", parse_string, 0, UNIT_OFFSET(pid_file) },
+        { "Service", "User", parse_string, 0, UNIT_OFFSET(user) },
+        { "Service", "Group", parse_string, 0, UNIT_OFFSET(group) },
+        { "Service", "ExecSearchPath", parse_strv_setting, 0, UNIT_OFFSET(exec_search_path) },
+        { "Service", "NotifyAccess", parse_notify_access, 0, 0 },
+        { "Service", "BusName", ignore_setting, 0, 0 },
+        { "Service", "WatchdogSec", ignore_setting, 0, 0 },
+        { "Service", "RuntimeMaxSec", ignore_setting, 0, 0 },
+        { "Service", "RestartMode", ignore_setting, 0, 0 },
+        { "Service", "RestartPreventExitStatus", ignore_setting, 0, 0 },
+        { "Service", "RestartForceExitStatus", ignore_setting, 0, 0 },
+        { "Service", "SuccessExitStatus", ignore_setting, 0, 0 },
+        { "Service", "KillMode", ignore_setting, 0, 0 },
+        { "Service", "KillSignal", ignore_setting, 0, 0 },
+        { "Service", "SendSIGKILL", ignore_setting, 0, 0 },
+        { "Service", "FinalKillSignal", ignore_setting, 0, 0 },
+        { "Service", "OOMPolicy", ignore_setting, 0, 0 },
+        { "Service", "FileDescriptorStoreMax", ignore_setting, 0, 0 },
+        { "Service", "StandardOutput", ignore_setting, 0, 0 },
+        { "Service", "StandardError", ignore_setting, 0, 0 },
+        { "Service", "SyslogIdentifier", ignore_setting, 0, 0 },
+        { "Service", "UMask", ignore_setting, 0, 0 },
+        { "Service", "Nice", ignore_setting, 0, 0 },
+        { "Service", "LimitNOFILE", ignore_setting, 0, 0 },
+        { "Service", "LimitNPROC", ignore_setting, 0, 0 },
+        { "Service", "NoNewPrivileges", ignore_setting, 0, 0 },
+        { "Service", "PrivateTmp", ignore_setting, 0, 0 },
+        { "Service", "PrivateDevices", ignore_setting, 0, 0 },
+        { "Service", "PrivateNetwork", ignore_setting, 0, 0 },
+        { "Service", "PrivateUsers", ignore_setting, 0, 0 },
+        { "Service", "ProtectSystem", ignore_setting, 0, 0 },
+        { "Service", "ProtectHome", ignore_setting, 0, 0 },
+        { "Service", "ProtectKernelTunables", ignore_setting, 0, 0 },
+        { "Service", "ProtectKernelModules", ignore_setting, 0, 0 },
+        { "Service", "ProtectControlGroups", ignore_setting, 0, 0 },
+        { "Service", "ReadWritePaths", ignore_setting, 0, 0 },
+        { "Service", "ReadOnlyPaths", ignore_setting, 0, 0 },
+        { "Service", "InaccessiblePaths", ignore_setting, 0, 0 },
+        { "Service", "BindPaths", ignore_setting, 0, 0 },
+        { "Service", "BindReadOnlyPaths", ignore_setting, 0, 0 },
+        { "Service", "RootDirectory", ignore_setting, 0, 0 },
+        { "Service", "RootImage", ignore_setting, 0, 0 },
+        { "Service", "MountFlags", ignore_setting, 0, 0 },
+        { "Service", "CapabilityBoundingSet", ignore_setting, 0, 0 },
+        { "Service", "AmbientCapabilities", ignore_setting, 0, 0 },
+        { "Service", "SystemCallFilter", ignore_setting, 0, 0 },
+        { "Service", "RestrictNamespaces", ignore_setting, 0, 0 },
+        { "Service", "DevicePolicy", ignore_setting, 0, 0 },
+        { "Service", "DeviceAllow", ignore_setting, 0, 0 },
+        { "Service", "Delegate", ignore_setting, 0, 0 },
+        { "Service", "Slice", ignore_setting, 0, 0 },
+        { "Service", "CPUAccounting", ignore_setting, 0, 0 },
+        { "Service", "MemoryAccounting", ignore_setting, 0, 0 },
+        { "Service", "TasksAccounting", ignore_setting, 0, 0 },
+        { "Service", "IPAccounting", ignore_setting, 0, 0 },
+        { "Service", "CPUWeight", ignore_setting, 0, 0 },
+        { "Service", "CPUQuota", ignore_setting, 0, 0 },
+        { "Service", "MemoryMax", ignore_setting, 0, 0 },
+        { "Service", "MemoryHigh", ignore_setting, 0, 0 },
+        { "Service", "MemoryLimit", ignore_setting, 0, 0 },
+        { "Service", "TasksMax", ignore_setting, 0, 0 },
+        { "Service", "PAMName", ignore_setting, 0, 0 },
+        { "Service", "SELinuxContext", ignore_setting, 0, 0 },
+        { "Service", "AppArmorProfile", ignore_setting, 0, 0 },
+        { "Service", "SmackProcessLabel", ignore_setting, 0, 0 },
+
+        { "Socket", "ListenStream", parse_socket_listen, 0, 0 },
+        { "Socket", "ListenDatagram", parse_socket_listen, 0, 0 },
+        { "Socket", "ListenSequentialPacket", parse_socket_listen, 0, 0 },
+        { "Socket", "ListenFIFO", parse_socket_listen, 0, 0 },
+        { "Socket", "Service", parse_string, 0, UNIT_OFFSET(socket_service) },
+        { "Socket", "Accept", parse_boolean_setting, 0, UNIT_OFFSET(accept) },
+        { "Socket", "SocketMode", parse_mode_setting, 0, UNIT_OFFSET(socket_mode) },
+        { "Socket", "Backlog", parse_unsigned_setting, 0, UNIT_OFFSET(backlog) },
+        { "Socket", "RemoveOnStop", parse_boolean_setting, 0, UNIT_OFFSET(remove_on_stop) },
+        { "Socket", "ExecStartPre", parse_command, PHASE_START_PRE, 0 },
+        { "Socket", "ExecStartPost", parse_command, PHASE_START_POST, 0 },
+        { "Socket", "ExecStopPre", parse_command, PHASE_STOP, 0 },
+        { "Socket", "ExecStopPost", parse_command, PHASE_STOP_POST, 0 },
+        { "Socket", "BindIPv6Only", ignore_setting, 0, 0 },
+        { "Socket", "FreeBind", ignore_setting, 0, 0 },
+        { "Socket", "ReusePort", ignore_setting, 0, 0 },
+        { "Socket", "PassCredentials", ignore_setting, 0, 0 },
+        { "Socket", "PassSecurity", ignore_setting, 0, 0 },
+        { "Socket", "SocketUser", ignore_setting, 0, 0 },
+        { "Socket", "SocketGroup", ignore_setting, 0, 0 },
+
+        { "Timer", "OnCalendar", parse_timer_setting, 0, 0 },
+        { "Timer", "OnActiveSec", parse_timer_setting, 0, 0 },
+        { "Timer", "OnBootSec", parse_timer_setting, 0, 0 },
+        { "Timer", "OnStartupSec", parse_timer_setting, 0, 0 },
+        { "Timer", "OnUnitActiveSec", parse_timer_setting, 0, 0 },
+        { "Timer", "OnUnitInactiveSec", parse_timer_setting, 0, 0 },
+        { "Timer", "Unit", parse_string, 0, UNIT_OFFSET(timer_unit) },
+        { "Timer", "Persistent", parse_boolean_setting, 0, UNIT_OFFSET(timer_persistent) },
+        { "Timer", "RemainAfterElapse", parse_boolean_setting, 0, UNIT_OFFSET(timer_remain_after_elapse) },
+        { "Timer", "AccuracySec", parse_usec_setting, 0, UNIT_OFFSET(timer_accuracy_usec) },
+        { "Timer", "RandomizedDelaySec", parse_usec_setting, 0, UNIT_OFFSET(timer_random_usec) },
+        { "Timer", "WakeSystem", ignore_setting, 0, 0 },
+
+        { "Path", "PathExists", parse_path_setting, 0, 0 },
+        { "Path", "PathExistsGlob", parse_path_setting, 0, 0 },
+        { "Path", "PathChanged", parse_path_setting, 0, 0 },
+        { "Path", "PathModified", parse_path_setting, 0, 0 },
+        { "Path", "DirectoryNotEmpty", parse_path_setting, 0, 0 },
+        { "Path", "Unit", parse_string, 0, UNIT_OFFSET(path_unit) },
+        { "Path", "MakeDirectory", parse_boolean_setting, 0, UNIT_OFFSET(path_make_directory) },
+        { "Path", "DirectoryMode", parse_mode_setting, 0, UNIT_OFFSET(path_directory_mode) },
+        {}
+};
+
+static int parse_one_file(Unit *u, const char *path) {
+        return config_parse(u->name, path, NULL, unit_sections,
+                            unit_item_table_lookup, config_items,
+                            CONFIG_PARSE_WARN, u, NULL);
+}
+
+static int find_fragment(Unit *u) {
+        STRV_FOREACH(path, u->manager->unit_paths) {
+                _cleanup_free_ char *candidate = NULL;
+                struct stat st;
+
+                candidate = path_join(*path, u->name);
+                if (!candidate)
+                        return -ENOMEM;
+                if (lstat(candidate, &st) < 0) {
+                        if (errno == ENOENT || errno == ENOTDIR)
+                                continue;
+                        return -errno;
+                }
+                if (S_ISLNK(st.st_mode)) {
+                        _cleanup_free_ char *target = NULL;
+                        if (readlink_malloc(candidate, &target) < 0)
+                                return -errno;
+                        if (streq(target, "/dev/null")) {
+                                u->load_state = UNIT_MASKED;
+                                return free_and_strdup(&u->fragment_path, candidate);
+                        }
+                }
+                if (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode))
+                        continue;
+                return free_and_strdup(&u->fragment_path, candidate);
+        }
+
+        if (unit_name_is_valid(u->name, UNIT_NAME_INSTANCE)) {
+                _cleanup_free_ char *template = NULL;
+                int r;
+
+                r = unit_name_template(u->name, &template);
+                if (r >= 0) {
+                        STRV_FOREACH(path, u->manager->unit_paths) {
+                                _cleanup_free_ char *candidate = path_join(*path, template);
+                                if (!candidate)
+                                        return -ENOMEM;
+                                if (access(candidate, F_OK) >= 0)
+                                        return free_and_strdup(&u->fragment_path, candidate);
+                        }
+                }
+        }
+        return 0;
+}
+
+int unit_load(Unit *u) {
+        _cleanup_strv_free_ char **dropins = NULL;
+        int r;
+
+        unit_reset_config(u);
+        u->fragment_path = mfree(u->fragment_path);
+        r = find_fragment(u);
+        if (r < 0) {
+                u->load_state = UNIT_ERROR;
+                u->load_error = strdup(strerror(-r));
+                return r;
+        }
+        if (!u->fragment_path) {
+                u->load_state = UNIT_NOT_FOUND;
+                return 0;
+        }
+        if (u->load_state == UNIT_MASKED)
+                return 0;
+
+        r = parse_one_file(u, u->fragment_path);
+        if (r < 0)
+                goto bad;
+
+        r = unit_file_find_dropin_paths(NULL, u->manager->unit_paths, NULL,
+                                        ".d", ".conf", u->name, NULL, &dropins);
+        if (r < 0)
+                goto bad;
+        u->dropin_paths = strv_copy(dropins);
+        STRV_FOREACH(path, dropins) {
+                r = parse_one_file(u, *path);
+                if (r < 0)
+                        goto bad;
+        }
+
+        r = unit_file_find_dropin_paths(NULL, u->manager->unit_paths, NULL,
+                                        ".wants", NULL, u->name, NULL, &dropins);
+        if (r >= 0)
+                STRV_FOREACH(path, dropins) {
+                        _cleanup_free_ char *base = NULL;
+                        r = path_extract_filename(*path, &base);
+                        if (r >= 0)
+                                (void) unit_add_dependency(u, DEP_WANTS, base);
+                }
+        dropins = strv_free(dropins);
+        r = unit_file_find_dropin_paths(NULL, u->manager->unit_paths, NULL,
+                                        ".requires", NULL, u->name, NULL, &dropins);
+        if (r >= 0)
+                STRV_FOREACH(path, dropins) {
+                        _cleanup_free_ char *base = NULL;
+                        r = path_extract_filename(*path, &base);
+                        if (r >= 0)
+                                (void) unit_add_dependency(u, DEP_REQUIRES, base);
+                }
+
+        if (u->type == UNIT_SERVICE && !u->commands[PHASE_START]) {
+                u->load_state = UNIT_BAD_SETTING;
+                u->load_error = strdup("Service has no ExecStart= setting");
+                return -ENOEXEC;
+        }
+        if (u->type == UNIT_SERVICE && u->service_kind == SERVICE_NOTIFY &&
+            u->notify_access == NOTIFY_NONE)
+                u->notify_access = NOTIFY_MAIN; /* upstream default for Type=notify */
+        if (u->type == UNIT_SOCKET) {
+                if (!u->listen) {
+                        u->load_state = UNIT_BAD_SETTING;
+                        u->load_error = strdup("Socket has no Listen= setting");
+                        return -ENOEXEC;
+                }
+                if (!u->socket_service) {
+                        _cleanup_free_ char *service = NULL;
+                        r = unit_name_change_suffix(u->name, ".service", &service);
+                        if (r < 0)
+                                goto bad;
+                        u->socket_service = TAKE_PTR(service);
+                }
+        }
+        if (u->type == UNIT_TIMER) {
+                if (!u->timers) {
+                        u->load_state = UNIT_BAD_SETTING;
+                        u->load_error = strdup("Timer has no On*= setting");
+                        return -ENOEXEC;
+                }
+                if (!u->timer_unit) {
+                        _cleanup_free_ char *service = NULL;
+                        r = unit_name_change_suffix(u->name, ".service", &service);
+                        if (r < 0)
+                                goto bad;
+                        u->timer_unit = TAKE_PTR(service);
+                }
+        }
+        if (u->type == UNIT_PATH) {
+                if (!u->paths) {
+                        u->load_state = UNIT_BAD_SETTING;
+                        u->load_error = strdup("Path has no Path*= setting");
+                        return -ENOEXEC;
+                }
+                if (!u->path_unit) {
+                        _cleanup_free_ char *service = NULL;
+                        r = unit_name_change_suffix(u->name, ".service", &service);
+                        if (r < 0)
+                                goto bad;
+                        u->path_unit = TAKE_PTR(service);
+                }
+        }
+        u->load_state = UNIT_LOADED;
+        u->need_daemon_reload = false;
+        return 0;
+
+bad:
+        u->load_state = UNIT_BAD_SETTING;
+        free_and_strdup(&u->load_error, strerror(-r));
+        return r;
+}

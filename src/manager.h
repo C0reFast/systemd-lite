@@ -1,0 +1,308 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+
+#include "sd-event.h"
+#include "unit-def.h"
+#include "time-util.h"
+#include "calendarspec.h"
+
+typedef struct Manager Manager;
+typedef struct Unit Unit;
+typedef struct Command Command;
+typedef struct Dependency Dependency;
+typedef struct Job Job;
+
+typedef enum JobKind {
+        JOB_START,
+        JOB_STOP,
+        JOB_RELOAD,
+        JOB_RESTART,
+        JOB_TRY_RESTART,
+        _JOB_KIND_MAX,
+} JobKind;
+
+struct Job {
+        Manager *manager;
+        Unit *unit;
+        uint32_t id;
+        JobKind kind;
+        char *path;
+        bool finished;
+        char *result;
+        Job *next;
+        Job *queue_next, *queue_prev;
+};
+
+typedef enum ServiceKind {
+        SERVICE_SIMPLE,
+        SERVICE_EXEC,
+        SERVICE_FORKING,
+        SERVICE_NOTIFY,
+        SERVICE_ONESHOT,
+} ServiceKind;
+
+typedef enum RestartPolicy {
+        RESTART_NO,
+        RESTART_ON_SUCCESS,
+        RESTART_ON_FAILURE,
+        RESTART_ON_ABNORMAL,
+        RESTART_ON_WATCHDOG,
+        RESTART_ON_ABORT,
+        RESTART_ALWAYS,
+} RestartPolicy;
+
+typedef enum CommandPhase {
+        PHASE_START_PRE,
+        PHASE_START,
+        PHASE_START_POST,
+        PHASE_RELOAD,
+        PHASE_STOP,
+        PHASE_STOP_POST,
+        _PHASE_MAX,
+} CommandPhase;
+
+struct Command {
+        char *path;
+        char **argv;
+        bool ignore_failure;
+        bool no_env_expand;
+        Command *next;
+};
+
+typedef enum DependencyKind {
+        DEP_REQUIRES,
+        DEP_WANTS,
+        DEP_CONFLICTS,
+        DEP_BEFORE,
+        DEP_AFTER,
+        DEP_PART_OF,
+        DEP_BINDS_TO,
+        _DEP_MAX,
+} DependencyKind;
+
+struct Dependency {
+        DependencyKind kind;
+        char *name;
+        Dependency *next;
+};
+
+typedef enum UnitPhase {
+        PHASE_IDLE,
+        PHASE_CONTROL,
+        PHASE_MAIN,
+        PHASE_STOPPING,
+        PHASE_AUTO_RESTART,
+} UnitPhase;
+
+typedef struct SocketListen {
+        char *kind;
+        char *address;
+        int fd;
+        sd_event_source *source;
+        struct SocketListen *next;
+} SocketListen;
+
+typedef struct PathSpec {
+        char *kind;
+        char *path;
+        bool satisfied;
+        bool previous_exists;
+        struct PathSpec *next;
+} PathSpec;
+
+typedef struct TimerSpec {
+        char *kind;
+        char *value;
+        usec_t usec;
+        CalendarSpec *calendar;
+        bool disabled;
+        struct TimerSpec *next;
+} TimerSpec;
+
+struct Unit {
+        Manager *manager;
+        char *name;
+        char *bus_path;
+        UnitType type;
+        UnitLoadState load_state;
+        UnitActiveState active_state;
+        char *substate;
+        char *description;
+        char *fragment_path;
+        char **dropin_paths;
+        char **documentation;
+        char **aliases;
+        char *load_error;
+        char *result;
+        char *status_text;
+        bool remain_after_exit;
+        bool refuse_manual_start;
+        bool refuse_manual_stop;
+        bool default_dependencies;
+        bool need_daemon_reload;
+        bool stop_requested;
+        bool start_requested;
+        bool reload_requested;
+        bool restart_after_stop;
+        bool socket_triggered;
+        bool post_done;
+        bool condition_failed;
+        Dependency *dependencies;
+        Job *job;
+
+        ServiceKind service_kind;
+        RestartPolicy restart_policy;
+        NotifyAccess notify_access;
+        usec_t timeout_start_usec;
+        usec_t timeout_stop_usec;
+        usec_t restart_usec;
+        unsigned restart_burst;
+        usec_t restart_interval_usec;
+        unsigned n_restarts;
+        usec_t restart_window_start;
+        char *pid_file;
+        char *working_directory;
+        bool working_directory_missing_ok;
+        char **environment;
+        char **environment_files;
+        char **pass_environment;
+        char **unset_environment;
+        char **exec_search_path;
+        char *user;
+        char *group;
+        Command *commands[_PHASE_MAX];
+        Command *running_command;
+        CommandPhase running_phase;
+        CommandPhase pending_phase;
+        UnitPhase phase;
+        pid_t main_pid;
+        pid_t control_pid;
+        pid_t running_pid;
+        bool main_pid_external;
+        int exec_fd;
+        int exit_code;
+        int exit_status;
+        usec_t start_timestamp;
+        usec_t start_timestamp_monotonic;
+        usec_t exit_timestamp;
+        usec_t exit_timestamp_monotonic;
+        usec_t active_enter_timestamp;
+        usec_t inactive_enter_timestamp;
+        sd_event_source *child_source;
+        sd_event_source *timeout_source;
+        sd_event_source *exec_source;
+        sd_event_source *poll_source;
+
+        SocketListen *listen;
+        char *socket_service;
+        Unit *activated_service;   /* socket -> service triggered on connect */
+        bool accept;
+        mode_t socket_mode;
+        unsigned backlog;
+        bool remove_on_stop;
+        unsigned n_accepted;
+        unsigned n_connections;
+        unsigned n_refused;
+
+        TimerSpec *timers;
+        char *timer_unit;
+        char *timer_stamp_path;
+        bool timer_persistent;
+        bool timer_remain_after_elapse;
+        usec_t timer_accuracy_usec;
+        usec_t timer_random_usec;
+        usec_t next_elapse_real;
+        usec_t next_elapse_monotonic;
+        usec_t last_trigger_real;
+        usec_t last_trigger_monotonic;
+        usec_t activated_monotonic;
+        sd_event_source *timer_source_real;
+        sd_event_source *timer_source_monotonic;
+
+        int path_inotify_fd;
+        sd_event_source *path_source;
+
+        PathSpec *paths;
+        char *path_unit;
+        bool path_make_directory;
+        mode_t path_directory_mode;
+
+        Unit *next;
+};
+
+struct Manager {
+        sd_event *event;
+        Unit *units;
+        Job *jobs;
+        char **unit_paths;
+        char *runtime_root;
+        char *state_path;
+        char *default_target;
+        bool user_mode;
+        bool test_mode;
+        bool shutting_down;
+        bool dispatching;
+        unsigned n_jobs;
+        uint32_t next_job_id;
+        Job *job_queue;
+        usec_t startup_timestamp;
+        usec_t startup_monotonic;
+        int notify_fd;
+        sd_event_source *notify_source;
+        struct BusContext *bus;
+};
+
+int manager_new(Manager **ret, bool user_mode, bool test_mode, char **unit_paths);
+void manager_free(Manager *m);
+Unit *manager_get_unit(Manager *m, const char *name);
+Unit *manager_load_unit(Manager *m, const char *name);
+int manager_reload(Manager *m);
+int manager_start_unit(Manager *m, Unit *u, bool wait);
+int manager_stop_unit(Manager *m, Unit *u, bool wait);
+int manager_restart_unit(Manager *m, Unit *u, bool wait);
+int manager_reload_unit(Manager *m, Unit *u, bool wait);
+int manager_run_pending(Manager *m);
+int manager_apply_job(Manager *m, Unit *u, JobKind kind);
+void manager_queue_job(Manager *m, Job *j);
+void manager_dispatch_jobs(Manager *m);
+void manager_request_shutdown(Manager *m);
+void unit_set_state(Unit *u, UnitActiveState active, const char *substate);
+void unit_set_result(Unit *u, const char *result);
+void unit_set_status(Unit *u, const char *status);
+void unit_mark_failed(Unit *u, const char *result);
+int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process);
+void unit_child_exited(Unit *u, pid_t pid, int code, int status);
+void unit_exec_ready(Unit *u, pid_t pid);
+void unit_notify(Unit *u, pid_t pid, const char *key, const char *value);
+int unit_add_dependency(Unit *u, DependencyKind kind, const char *name);
+const char *service_kind_to_string(ServiceKind kind);
+const char *restart_policy_to_string(RestartPolicy policy);
+const char *dependency_kind_to_string(DependencyKind kind);
+char **unit_dependencies(Unit *u, DependencyKind kind);
+char **unit_inverse_dependencies(Unit *u, DependencyKind kind);
+int unit_file_state(Unit *u, char **ret);
+int manager_save_state(Manager *m);
+int manager_restore_state(Manager *m);
+int manager_run_daemon(Manager *m);
+int manager_setup_notify(Manager *m);
+bool manager_has_pending_work(Manager *m);
+void manager_freep(Manager **m);
+int unit_load(Unit *u);
+int unit_spawn_next(Unit *u, CommandPhase phase);
+Job *manager_enqueue_job(Manager *m, Unit *u, JobKind kind);
+void manager_finish_job(Manager *m, Unit *u, const char *result);
+const char *job_kind_to_string(JobKind kind);
+int bus_context_new(Manager *m);
+void bus_context_free(Manager *m);
+void bus_unit_send_change(Unit *u);
+void bus_job_removed(Manager *m, Job *j);
+void bus_job_new(Manager *m, Job *j);
+void manager_jobs_gc(Manager *m);
+Unit *unit_new(Manager *m, const char *name);
+void unit_free(Unit *u);
+void unit_reset_config(Unit *u);

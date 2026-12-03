@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+# M4 black-box: systemctl --user / busctl --user against the same binary in
+# user scope. Paths must live under $XDG_RUNTIME_DIR; the user bus is supplied
+# by dbus-broker (not implemented here). Runs in an unprivileged user+PID ns.
+set -euo pipefail
+
+if [[ "${SL_IN_NS:-}" != 1 && "${SL_NO_NS:-}" != 1 ]]; then
+    exec unshare --user --map-root-user --pid --fork --mount-proc \
+        env SL_IN_NS=1 bash "$0" "$@"
+fi
+
+[[ "${SL_NO_NS:-}" = 1 ]] || mount -t tmpfs tmpfs /run
+[[ "${SL_NO_NS:-}" = 1 ]] || mkdir -p /run/systemd/journal
+# dbus-broker-launch logs to the journal socket; drain it so it never blocks.
+if [[ "${SL_NO_NS:-}" != 1 ]]; then
+python3 - <<'EOF' &
+import socket
+s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+s.bind("/run/systemd/journal/socket")
+while True:
+    s.recv(65536)
+EOF
+    journal_pid=$!
+fi
+binary=$(realpath "${1:?}")
+root=$(mktemp -d)
+cleanup() {
+    for p in "${daemon_pid:-}" "${broker_pid:-}" "${journal_pid:-}"; do
+        [[ -n "$p" ]] || continue
+        kill "$p" 2>/dev/null || true
+        for _ in $(seq 1 20); do kill -0 "$p" 2>/dev/null || break; sleep 0.05; done
+        kill -KILL "$p" 2>/dev/null || true
+    done
+    wait 2>/dev/null || true
+    rm -rf "$root"
+}
+trap cleanup EXIT
+
+export XDG_RUNTIME_DIR="${SL_NO_NS:+/tmp/sl-user-run-$$}"; export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/0}"; [[ "${SL_NO_NS:-}" != 1 ]] || mkdir -p "$XDG_RUNTIME_DIR"
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+export XDG_CONFIG_HOME="$root/config"
+export HOME="$root/home"
+mkdir -p "$XDG_RUNTIME_DIR"
+chmod 0700 "$XDG_RUNTIME_DIR"
+units="$XDG_CONFIG_HOME/systemd/user"
+mkdir -p "$units"
+
+printf '%s\n' \
+    '[Unit]' 'Description=M4 user demo' \
+    '[Service]' 'Type=oneshot' 'RemainAfterExit=yes' \
+    "ExecStart=/bin/sh -c 'printf started >$root/started'" \
+    "ExecStop=/bin/sh -c 'printf stopped >$root/stopped'" \
+    >"$units/demo.service"
+printf '%s\n' '[Unit]' 'Wants=demo.service' >"$units/default.target"
+# A system-scope unit with the same name must NOT be visible in user scope.
+system_units="${SL_NO_NS:+$root/system-units}"
+system_units="${system_units:-/run/systemd/system}"
+mkdir -p "$system_units"
+printf '%s\n' '[Service]' 'Type=oneshot' 'ExecStart=/bin/true' \
+    >"$system_units/system-only.service"
+
+# User bus: dbus-broker on $XDG_RUNTIME_DIR/bus.
+cat >"$root/broker.conf" <<EOF
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>user</type>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*"/>
+    <allow send_type="method_call"/>
+    <allow send_type="signal"/>
+    <allow receive_sender="*"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+EOF
+# The launcher connects to the scope's systemd private socket on startup.
+"$binary" --user --test-mode >"$root/daemon.log" 2>&1 &
+daemon_pid=$!
+for _ in $(seq 1 100); do
+    [[ -S "$XDG_RUNTIME_DIR/systemd/private" && -S "$XDG_RUNTIME_DIR/systemd/notify" ]] && break
+    sleep 0.1
+done
+test -S "$XDG_RUNTIME_DIR/systemd/private"
+test -S "$XDG_RUNTIME_DIR/systemd/notify"
+[[ "${SL_NO_NS:-}" = 1 ]] || test ! -e /run/systemd/private
+# dbus-broker-launch requires the listener via socket activation (LISTEN_FDS).
+export BROKER_CONF="$root/broker.conf" BROKER_LOG="$root/broker.log"
+python3 - "$XDG_RUNTIME_DIR/bus" <<'EOF' &
+import os, socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(sys.argv[1])
+s.listen(128)
+# SD_LISTEN_FDS_START is 3 and must be inheritable; bash may hold the script
+# on fd 3. detach() keeps the descriptor open (close() would hit the same fd).
+fd = s.detach()
+if fd != 3:
+    os.dup2(fd, 3, inheritable=True)
+    os.close(fd)
+os.set_inheritable(3, True)
+os.environ["LISTEN_FDS"] = "1"
+os.environ["LISTEN_PID"] = str(os.getpid())
+logfd = os.open(os.environ["BROKER_LOG"], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+os.dup2(logfd, 1); os.dup2(logfd, 2)
+if logfd > 2:
+    os.close(logfd)
+os.execv("/usr/bin/dbus-broker-launch", ["dbus-broker-launch", "--scope=user", "--config-file", os.environ["BROKER_CONF"]])
+EOF
+broker_pid=$!
+for _ in $(seq 1 100); do [[ -S "$XDG_RUNTIME_DIR/bus" ]] && break; sleep 0.1; done
+test -S "$XDG_RUNTIME_DIR/bus"
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+
+sc() { systemctl --user --no-pager --no-ask-password "$@"; }
+wait_state() {
+    local i
+    for i in $(seq 1 100); do
+        sc show "$1" -p ActiveState | grep -q "ActiveState=$2" && return 0
+        sleep 0.1
+    done
+    echo "timed out waiting for $1 to become $2" >&2
+    return 1
+}
+
+wait_state demo.service active
+sc status demo.service | grep -q 'M4 user demo'
+sc show demo.service -p ActiveState -p SubState -p MainPID | grep -q 'ActiveState=active'
+sc show demo.service -p FragmentPath | grep -q "$units/demo.service"
+sc show system-only.service -p LoadState | grep -q 'LoadState=not-found'
+
+sc stop demo.service
+test -f "$root/stopped"
+wait_state demo.service inactive
+rm -f "$root/started"
+sc start demo.service
+test -f "$root/started"
+sc restart demo.service
+wait_state demo.service active
+
+sc list-units --all | grep -q 'demo.service'
+sc list-unit-files | grep -q 'demo.service'
+sc daemon-reload
+if sc status nonexistent.service >/dev/null 2>&1; then
+    echo "status of nonexistent user unit should fail" >&2
+    exit 1
+fi
+sc show nonexistent.service -p LoadState | grep -q 'LoadState=not-found'
+
+# The manager owns org.freedesktop.systemd1 on the user bus; busctl --user
+# reaches it through dbus-broker, not the private socket.
+for _ in $(seq 1 100); do
+    busctl --user --no-pager list 2>/dev/null | grep -q 'org.freedesktop.systemd1' && break
+    sleep 0.1
+done
+busctl --user --no-pager list | grep -q 'org.freedesktop.systemd1'
+busctl --user call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+    org.freedesktop.systemd1.Manager GetUnit s demo.service | grep -q '/org/freedesktop/systemd1/unit/demo_2eservice'
+busctl --user call org.freedesktop.systemd1 /org/freedesktop/systemd1/unit/demo_2eservice \
+    org.freedesktop.DBus.Properties GetAll s "" | grep -q '"ExecStart"'
+
+echo "m4-user OK"

@@ -1,0 +1,149 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+
+#include <errno.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "sd-event.h"
+
+#include "alloc-util.h"
+#include "fs-util.h"
+#include "log.h"
+#include "manager.h"
+#include "path-util.h"
+#include "signal-util.h"
+#include "string-util.h"
+#include "strv.h"
+
+static int on_sigterm(sd_event_source *s, const struct signalfd_siginfo *si, void *userdata) {
+        Manager *m = ASSERT_PTR(userdata);
+
+        log_info("Received SIG%s, shutting down.", signal_to_string(si->ssi_signo));
+        manager_request_shutdown(m);
+        return 0;
+}
+
+static int on_sigchld(sd_event_source *s, const struct signalfd_siginfo *si, void *userdata) {
+        Manager *m = ASSERT_PTR(userdata);
+
+        /* Reap adopted orphans. Service children are reaped by their own
+         * sd_event child sources; anything left here is an orphan. */
+        for (;;) {
+                siginfo_t info = {};
+                int r;
+
+                info.si_pid = 0;
+                r = waitid(P_ALL, 0, &info, WEXITED|WNOHANG|WNOWAIT);
+                if (r < 0) {
+                        if (errno == ECHILD)
+                                break;
+                        if (errno == EINTR)
+                                continue;
+                        break;
+                }
+                if (info.si_pid == 0)
+                        break;
+
+                /* If a unit owns this pid, let its child source handle it. */
+                bool owned = false;
+                for (Unit *u = m->units; u; u = u->next)
+                        if (u->child_source &&
+                            (u->main_pid == info.si_pid || u->control_pid == info.si_pid ||
+                             u->running_pid == info.si_pid)) {
+                                owned = true;
+                                break;
+                        }
+                if (owned)
+                        break; /* sd-event will dispatch the child source */
+
+                if (waitpid(info.si_pid, NULL, WNOHANG) <= 0)
+                        break;
+        }
+        return 0;
+}
+
+static char *find_default_target(Manager *m) {
+        _cleanup_free_ char *link = NULL;
+
+        STRV_FOREACH(dir, m->unit_paths) {
+                _cleanup_free_ char *candidate = path_join(*dir, "default.target");
+                if (!candidate)
+                        return NULL;
+                if (readlink_malloc(candidate, &link) >= 0) {
+                        _cleanup_free_ char *base = NULL;
+                        if (path_extract_filename(link, &base) >= 0)
+                                return TAKE_PTR(base);
+                        return TAKE_PTR(link);
+                }
+                if (access(candidate, F_OK) >= 0)
+                        return strdup("default.target");
+        }
+        return strdup("multi-user.target");
+}
+
+int manager_run_daemon(Manager *m) {
+        _cleanup_free_ char *target_name = NULL;
+        sd_event_source *sigterm_source = NULL, *sigint_source = NULL, *sigchld_source = NULL;
+        Unit *target;
+        int r;
+
+        (void) manager_restore_state(m);
+
+        r = bus_context_new(m);
+        if (r < 0)
+                log_warning_errno(r, "Failed to set up D-Bus API: %m");
+
+        r = manager_setup_notify(m);
+        if (r < 0)
+                log_warning_errno(r, "Failed to set up notify socket: %m");
+
+        r = sd_event_add_signal(m->event, &sigterm_source, SIGTERM, on_sigterm, m);
+        if (r < 0)
+                return log_error_errno(r, "Failed to watch SIGTERM: %m");
+        r = sd_event_add_signal(m->event, &sigint_source, SIGINT, on_sigterm, m);
+        if (r < 0)
+                return log_error_errno(r, "Failed to watch SIGINT: %m");
+        r = sd_event_add_signal(m->event, &sigchld_source, SIGCHLD, on_sigchld, m);
+        if (r < 0)
+                return log_error_errno(r, "Failed to watch SIGCHLD: %m");
+        /* Child sources must dispatch before this catch-all SIGCHLD handler,
+         * otherwise WNOWAIT peeking would starve them. */
+        (void) sd_event_source_set_priority(sigchld_source, SD_EVENT_PRIORITY_NORMAL + 10);
+
+        target_name = find_default_target(m);
+        if (!target_name)
+                return log_oom();
+        m->default_target = strdup(target_name);
+
+        target = manager_load_unit(m, target_name);
+        if (target && target->load_state == UNIT_LOADED) {
+                log_info("Starting default target %s.", target_name);
+                r = manager_start_unit(m, target, /* wait= */ false);
+                if (r < 0)
+                        log_warning_errno(r, "Failed to enqueue default target: %m");
+        } else
+                log_info("No default target %s found; idling.", target_name);
+
+        /* Pump queued jobs and dispatch events in short slices so that
+         * dependency ordering makes progress even without new events. */
+        for (;;) {
+                r = manager_run_pending(m);
+                if (r < 0 && r != -ETIMEDOUT)
+                        log_warning_errno(r, "Event processing failed: %m");
+                if (m->shutting_down && !manager_has_pending_work(m))
+                        break;
+                r = sd_event_run(m->event, 100 * USEC_PER_MSEC);
+                if (r < 0 && r != -EINTR)
+                        return log_error_errno(r, "Event loop failed: %m");
+        }
+
+        sd_event_source_unref(sigterm_source);
+        sd_event_source_unref(sigint_source);
+        sd_event_source_unref(sigchld_source);
+        bus_context_free(m);
+        return 0;
+}

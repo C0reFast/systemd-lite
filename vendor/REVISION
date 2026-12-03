@@ -1,0 +1,13 @@
+source: /data0/nevis/systemd
+tag: v257
+commit: 70bae7648f2c18010187c9cf20093155eaa26029
+scope: sd-bus, sd-event, sd-daemon, required basic/fundamental/shared helpers,
+       public headers, unit configuration helpers, and the D-Bus interface XML
+policy: read-only; upgrades require an explicit task and a new recorded revision
+
+component: libcap
+version: 2.69
+source: RHEL 10 src.rpm libcap-2.69-7.el10_2.1 (upstream tarball libcap-2.69.tar.gz)
+scope: library core needed by systemd capability-util.c (vendor/libcap)
+local-patches: CVE-2026-4878 TOCTOU fix in cap_file.c (upstream 286ace125999)
+policy: read-only; upgrades require an explicit task and a new recorded revision

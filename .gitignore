@@ -1,0 +1,6 @@
+/build*/
+/dist/
+/tests/.artifacts/
+*.o
+*.a
+*.swp

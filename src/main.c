@@ -1,0 +1,278 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+
+#include <dirent.h>
+#include <errno.h>
+#include <getopt.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "alloc-util.h"
+#include "format-util.h"
+#include "dirent-util.h"
+#include "fd-util.h"
+#include "log.h"
+#include "manager.h"
+#include "string-util.h"
+#include "strv.h"
+#include "unit-name.h"
+
+static void print_show(Unit *u, char **properties) {
+        static const char *const all[] = {
+                "Id", "Description", "LoadState", "ActiveState", "SubState",
+                "FragmentPath", "UnitFileState", "MainPID", "ExecMainPID",
+                "Result", "Environment", "WorkingDirectory", "Type",
+                "Restart", "TimeoutStartUSec", "TimeoutStopUSec",
+                "RemainAfterExit", "StatusText", "NRestarts",
+                "Requires", "Wants", "After", "Before", "Conflicts",
+        };
+
+        for (size_t i = 0; i < ELEMENTSOF(all); i++) {
+                const char *p = all[i];
+                if (!strv_isempty(properties) && !strv_contains(properties, p))
+                        continue;
+
+                if (streq(p, "Id"))
+                        printf("Id=%s\n", u->name);
+                else if (streq(p, "Description"))
+                        printf("Description=%s\n", u->description ?: u->name);
+                else if (streq(p, "LoadState"))
+                        printf("LoadState=%s\n", unit_load_state_to_string(u->load_state));
+                else if (streq(p, "ActiveState"))
+                        printf("ActiveState=%s\n", unit_active_state_to_string(u->active_state));
+                else if (streq(p, "SubState"))
+                        printf("SubState=%s\n", u->substate ?: "dead");
+                else if (streq(p, "FragmentPath"))
+                        printf("FragmentPath=%s\n", u->fragment_path ?: "");
+                else if (streq(p, "UnitFileState")) {
+                        _cleanup_free_ char *state = NULL;
+                        (void) unit_file_state(u, &state);
+                        printf("UnitFileState=%s\n", state ?: "");
+                } else if (STR_IN_SET(p, "MainPID", "ExecMainPID"))
+                        printf("%s=" PID_FMT "\n", p, u->main_pid);
+                else if (streq(p, "Result"))
+                        printf("Result=%s\n", u->result ?: "success");
+                else if (streq(p, "Environment")) {
+                        printf("Environment=");
+                        STRV_FOREACH(e, u->environment)
+                                printf("%s%s", e == u->environment ? "" : " ", *e);
+                        printf("\n");
+                } else if (streq(p, "WorkingDirectory"))
+                        printf("WorkingDirectory=%s\n", u->working_directory ?: "");
+                else if (streq(p, "Type"))
+                        printf("Type=%s\n", service_kind_to_string(u->service_kind));
+                else if (streq(p, "Restart"))
+                        printf("Restart=%s\n", restart_policy_to_string(u->restart_policy));
+                else if (streq(p, "TimeoutStartUSec"))
+                        printf("TimeoutStartUSec=%" PRIu64 "\n", u->timeout_start_usec);
+                else if (streq(p, "TimeoutStopUSec"))
+                        printf("TimeoutStopUSec=%" PRIu64 "\n", u->timeout_stop_usec);
+                else if (streq(p, "RemainAfterExit"))
+                        printf("RemainAfterExit=%s\n", yes_no(u->remain_after_exit));
+                else if (streq(p, "StatusText"))
+                        printf("StatusText=%s\n", u->status_text ?: "");
+                else if (streq(p, "NRestarts"))
+                        printf("NRestarts=%u\n", u->n_restarts);
+                else if (STR_IN_SET(p, "Requires", "Wants", "After", "Before", "Conflicts")) {
+                        DependencyKind k = streq(p, "Requires") ? DEP_REQUIRES :
+                                           streq(p, "Wants") ? DEP_WANTS :
+                                           streq(p, "After") ? DEP_AFTER :
+                                           streq(p, "Before") ? DEP_BEFORE : DEP_CONFLICTS;
+                        _cleanup_strv_free_ char **deps = unit_dependencies(u, k);
+                        printf("%s=", p);
+                        STRV_FOREACH(d, deps)
+                                printf("%s%s", d == deps ? "" : " ", *d);
+                        printf("\n");
+                }
+        }
+}
+
+static int cli_show(Manager *m, char **units, char **properties) {
+        STRV_FOREACH(name, units) {
+                Unit *u = manager_load_unit(m, *name);
+                if (!u) {
+                        log_error("Invalid unit name %s.", *name);
+                        return -EINVAL;
+                }
+                print_show(u, properties);
+        }
+        return 0;
+}
+
+static int cli_list_units(Manager *m) {
+        printf("%-40s %-10s %-12s %-12s %s\n", "UNIT", "LOAD", "ACTIVE", "SUB", "DESCRIPTION");
+        for (Unit *u = m->units; u; u = u->next)
+                printf("%-40s %-10s %-12s %-12s %s\n",
+                       u->name,
+                       unit_load_state_to_string(u->load_state),
+                       unit_active_state_to_string(u->active_state),
+                       u->substate ?: "dead",
+                       u->description ?: "");
+        return 0;
+}
+
+static int cli_list_unit_files(Manager *m) {
+        printf("%-40s %s\n", "UNIT FILE", "STATE");
+        STRV_FOREACH(dir, m->unit_paths) {
+                _cleanup_closedir_ DIR *d = opendir(*dir);
+                struct dirent *de;
+
+                if (!d)
+                        continue;
+                FOREACH_DIRENT(de, d, break) {
+                        _cleanup_free_ char *state = NULL;
+                        Unit *u;
+
+                        if (!unit_name_is_valid(de->d_name, UNIT_NAME_PLAIN|UNIT_NAME_TEMPLATE))
+                                continue;
+                        u = manager_load_unit(m, de->d_name);
+                        if (u)
+                                (void) unit_file_state(u, &state);
+                        printf("%-40s %s\n", de->d_name, state ?: "unknown");
+                }
+        }
+        return 0;
+}
+
+static int run_cli(Manager *m, const char *verb, char **units, char **properties, bool daemon) {
+        int r;
+
+        /* A separate CLI process only reads persisted state; it must not
+         * waitpid() the live daemon's children. Only the daemon drives jobs. */
+        if (daemon)
+                (void) manager_restore_state(m);
+
+        if (streq(verb, "show"))
+                return cli_show(m, units, properties);
+        if (streq(verb, "status")) {
+                STRV_FOREACH(name, units) {
+                        Unit *u = manager_load_unit(m, *name);
+                        if (!u)
+                                return -EINVAL;
+                        printf("* %s - %s\n", u->name, u->description ?: u->name);
+                        printf("     Loaded: %s (%s)\n", unit_load_state_to_string(u->load_state),
+                               u->fragment_path ?: "not-found");
+                        printf("     Active: %s (%s)\n", unit_active_state_to_string(u->active_state),
+                               u->substate ?: "dead");
+                        if (u->main_pid > 0)
+                                printf("   Main PID: " PID_FMT "\n", u->main_pid);
+                }
+                return 0;
+        }
+        if (streq(verb, "list-units"))
+                return cli_list_units(m);
+        if (streq(verb, "list-unit-files"))
+                return cli_list_unit_files(m);
+        if (streq(verb, "daemon-reload"))
+                return manager_reload(m);
+
+        if (STR_IN_SET(verb, "start", "stop", "restart", "reload", "try-restart")) {
+                if (!daemon) {
+                        log_error("No running manager; run systemd-lite as PID 1 or with --test-mode.");
+                        return -EHOSTDOWN;
+                }
+                if (strv_isempty(units)) {
+                        log_error("No unit specified.");
+                        return -EINVAL;
+                }
+                STRV_FOREACH(name, units) {
+                        Unit *u = manager_load_unit(m, *name);
+                        if (!u) {
+                                log_error("Invalid unit name %s.", *name);
+                                return -EINVAL;
+                        }
+                        if (u->load_state == UNIT_NOT_FOUND) {
+                                log_error("Unit %s not found.", *name);
+                                return -ENOENT;
+                        }
+                        if (streq(verb, "start"))
+                                r = manager_start_unit(m, u, true);
+                        else if (streq(verb, "stop"))
+                                r = manager_stop_unit(m, u, true);
+                        else if (streq(verb, "restart"))
+                                r = manager_restart_unit(m, u, true);
+                        else if (streq(verb, "reload"))
+                                r = manager_reload_unit(m, u, true);
+                        else if (u->active_state == UNIT_ACTIVE)
+                                r = manager_restart_unit(m, u, true);
+                        else
+                                r = 0;
+                        if (r < 0) {
+                                log_error_errno(r, "Failed to %s %s: %m", verb, *name);
+                                return r;
+                        }
+                }
+                return 0;
+        }
+
+        log_error("Unknown command '%s'.", verb);
+        return -EINVAL;
+}
+
+int main(int argc, char *argv[]) {
+        _cleanup_(manager_freep) Manager *m = NULL;
+        _cleanup_strv_free_ char **unit_paths = NULL, **properties = NULL, **units = NULL;
+        bool user_mode = false, test_mode = false;
+        const char *verb = NULL;
+        int r, c;
+
+        static const struct option options[] = {
+                { "user",      no_argument,       NULL, 'u' },
+                { "test-mode", no_argument,       NULL, 't' },
+                { "unit-path", required_argument, NULL, 'P' },
+                { "property",  required_argument, NULL, 'p' },
+                { "help",      no_argument,       NULL, 'h' },
+                {}
+        };
+
+        log_set_max_level(LOG_INFO);
+        log_parse_environment();
+
+        while ((c = getopt_long(argc, argv, "p:h", options, NULL)) >= 0)
+                switch (c) {
+                case 'u':
+                        user_mode = true;
+                        break;
+                case 't':
+                        test_mode = true;
+                        break;
+                case 'P':
+                        if (strv_extend(&unit_paths, optarg) < 0)
+                                return log_oom();
+                        break;
+                case 'p':
+                        if (strv_extend(&properties, optarg) < 0)
+                                return log_oom();
+                        break;
+                case 'h':
+                        printf("Usage: systemd-lite [--user] [--test-mode] [--unit-path=DIR] "
+                               "COMMAND [UNIT...] [-p PROPERTY...]\n");
+                        return 0;
+                default:
+                        return -EINVAL;
+                }
+
+        if (optind < argc)
+                verb = argv[optind++];
+        for (int i = optind; i < argc; i++)
+                if (strv_extend(&units, argv[i]) < 0)
+                        return log_oom();
+
+        r = manager_new(&m, user_mode, test_mode, unit_paths);
+        if (r < 0)
+                return log_error_errno(r, "Failed to allocate manager: %m");
+
+        if (!verb) {
+                if (getpid() == 1 || test_mode) {
+                        r = manager_run_daemon(m);
+                        return r < 0 ? EXIT_FAILURE : EXIT_SUCCESS;
+                }
+                log_error("No command specified. Use --help for usage.");
+                return -EINVAL;
+        }
+
+        r = run_cli(m, verb, units, properties, /* daemon= */ getpid() == 1 || test_mode);
+        return r < 0 ? EXIT_FAILURE : EXIT_SUCCESS;
+}
