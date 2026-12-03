@@ -265,7 +265,7 @@ int main(int argc, char *argv[]) {
                 return log_error_errno(r, "Failed to allocate manager: %m");
 
         if (!verb) {
-                if (getpid() == 1 || test_mode) {
+                if (getpid() == 1 || test_mode || user_mode) {
                         r = manager_run_daemon(m);
                         return r < 0 ? EXIT_FAILURE : EXIT_SUCCESS;
                 }

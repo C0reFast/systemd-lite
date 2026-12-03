@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 
 #include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -16,6 +17,7 @@
 #include "parse-util.h"
 #include "path-util.h"
 #include "set.h"
+#include "specifier.h"
 #include "string-util.h"
 #include "strv.h"
 #include "unit-name.h"
@@ -204,6 +206,60 @@ static int parse_strv_setting(const char *unit, const char *filename, unsigned l
         return strv_extend_strv(list, items, false);
 }
 
+static int parse_install_strv(const char *unit, const char *filename, unsigned line,
+                              const char *section, unsigned section_line, const char *lvalue,
+                              int ltype, const char *rvalue, void *data, void *userdata) {
+        char ***list = ASSERT_PTR(data);
+        _cleanup_strv_free_ char **items = NULL;
+        int r;
+
+        if (isempty(rvalue)) {
+                *list = strv_free(*list);
+                return 0;
+        }
+        r = strv_split_full(&items, rvalue, NULL, EXTRACT_UNQUOTE|EXTRACT_CUNESCAPE);
+        if (r < 0)
+                return 0;
+        return strv_extend_strv(list, items, false);
+}
+
+static int parse_service_sockets(const char *unit, const char *filename, unsigned line,
+                                 const char *section, unsigned section_line, const char *lvalue,
+                                 int ltype, const char *rvalue, void *data, void *userdata) {
+        Unit *u = ASSERT_PTR(userdata);
+        _cleanup_strv_free_ char **items = NULL;
+        int r;
+
+        if (isempty(rvalue)) {
+                u->sockets = strv_free(u->sockets);
+                u->sockets_set = false;
+                return 0;
+        }
+        r = strv_split_full(&items, rvalue, NULL, EXTRACT_UNQUOTE|EXTRACT_CUNESCAPE);
+        if (r < 0)
+                return 0;
+        STRV_FOREACH(item, items) {
+                _cleanup_free_ char *name = NULL;
+                r = unit_specifier_printf(u, *item, UNIT_NAME_MAX, &name);
+                if (r < 0 || !endswith(name, ".socket")) {
+                        log_syntax(unit, LOG_WARNING, filename, line, r,
+                                   "Invalid Sockets= unit, ignoring: %s", *item);
+                        continue;
+                }
+                r = strv_extend(&u->sockets, name);
+                if (r < 0)
+                        return r;
+                r = unit_add_dependency(u, DEP_WANTS, name);
+                if (r < 0)
+                        return r;
+                r = unit_add_dependency(u, DEP_AFTER, name);
+                if (r < 0)
+                        return r;
+        }
+        u->sockets_set = true;
+        return 0;
+}
+
 static int parse_command(const char *unit, const char *filename, unsigned line,
                          const char *section, unsigned section_line, const char *lvalue,
                          int ltype, const char *rvalue, void *data, void *userdata) {
@@ -390,16 +446,24 @@ static int parse_socket_listen(const char *unit, const char *filename, unsigned 
                                const char *section, unsigned section_line, const char *lvalue,
                                int ltype, const char *rvalue, void *data, void *userdata) {
         Unit *u = ASSERT_PTR(userdata);
+        _cleanup_free_ char *address = NULL;
         SocketListen *s;
+        int r;
 
         if (isempty(rvalue))
                 return 0;
+        r = unit_specifier_printf(u, rvalue, PATH_MAX, &address);
+        if (r < 0) {
+                log_syntax(unit, LOG_WARNING, filename, line, r,
+                           "Failed to resolve specifiers in %s, ignoring: %s", lvalue, rvalue);
+                return 0;
+        }
         s = new0(SocketListen, 1);
         if (!s)
                 return -ENOMEM;
         *s = (SocketListen) {
                 .kind = strdup(startswith(lvalue, "Listen") ?: lvalue),
-                .address = strdup(rvalue),
+                .address = TAKE_PTR(address),
                 .fd = -EBADF,
         };
         if (!s->kind || !s->address) {
@@ -575,6 +639,7 @@ static const ConfigTableItem config_items[] = {
         { "Service", "User", parse_string, 0, UNIT_OFFSET(user) },
         { "Service", "Group", parse_string, 0, UNIT_OFFSET(group) },
         { "Service", "ExecSearchPath", parse_strv_setting, 0, UNIT_OFFSET(exec_search_path) },
+        { "Service", "Sockets", parse_service_sockets, 0, 0 },
         { "Service", "NotifyAccess", parse_notify_access, 0, 0 },
         { "Service", "BusName", ignore_setting, 0, 0 },
         { "Service", "WatchdogSec", ignore_setting, 0, 0 },
@@ -679,6 +744,13 @@ static const ConfigTableItem config_items[] = {
         { "Path", "Unit", parse_string, 0, UNIT_OFFSET(path_unit) },
         { "Path", "MakeDirectory", parse_boolean_setting, 0, UNIT_OFFSET(path_make_directory) },
         { "Path", "DirectoryMode", parse_mode_setting, 0, UNIT_OFFSET(path_directory_mode) },
+
+        { "Install", "Alias", parse_install_strv, 0, UNIT_OFFSET(aliases) },
+        { "Install", "WantedBy", parse_install_strv, 0, UNIT_OFFSET(wanted_by) },
+        { "Install", "RequiredBy", parse_install_strv, 0, UNIT_OFFSET(required_by) },
+        { "Install", "Also", parse_install_strv, 0, UNIT_OFFSET(also) },
+        { "Install", "DefaultInstance", parse_string, 0, UNIT_OFFSET(default_instance) },
+        { "Install", "UpheldBy", ignore_setting, 0, 0 },
         {}
 };
 
@@ -808,6 +880,9 @@ int unit_load(Unit *u) {
                                 goto bad;
                         u->socket_service = TAKE_PTR(service);
                 }
+                r = unit_add_dependency(u, DEP_BEFORE, u->socket_service);
+                if (r < 0)
+                        goto bad;
         }
         if (u->type == UNIT_TIMER) {
                 if (!u->timers) {

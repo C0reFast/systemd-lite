@@ -1,14 +1,22 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "alloc-util.h"
+#include "chase.h"
+#include "dirent-util.h"
+#include "fs-util.h"
 #include "manager.h"
 #include "fd-util.h"
+#include "format-util.h"
+#include "log.h"
+#include "mkdir.h"
 #include "path-util.h"
+#include "stat-util.h"
 #include "string-util.h"
 #include "strv.h"
 #include "unit-def.h"
@@ -79,6 +87,10 @@ void unit_free(Unit *u) {
         strv_free(u->dropin_paths);
         strv_free(u->documentation);
         strv_free(u->aliases);
+        strv_free(u->wanted_by);
+        strv_free(u->required_by);
+        strv_free(u->also);
+        free(u->default_instance);
         free(u->load_error);
         free(u->result);
         free(u->status_text);
@@ -92,6 +104,7 @@ void unit_free(Unit *u) {
         strv_free(u->exec_search_path);
         free(u->user);
         free(u->group);
+        strv_free(u->sockets);
         for (CommandPhase p = 0; p < _PHASE_MAX; p++)
                 command_free(u->commands[p]);
         sd_event_source_disable_unref(u->child_source);
@@ -176,6 +189,13 @@ void unit_reset_config(Unit *u) {
         u->exec_search_path = NULL;
         u->user = mfree(u->user);
         u->group = mfree(u->group);
+        u->aliases = strv_free(u->aliases);
+        u->wanted_by = strv_free(u->wanted_by);
+        u->required_by = strv_free(u->required_by);
+        u->also = strv_free(u->also);
+        u->default_instance = mfree(u->default_instance);
+        u->sockets = strv_free(u->sockets);
+        u->sockets_set = false;
         for (CommandPhase p = 0; p < _PHASE_MAX; p++) {
                 command_free(u->commands[p]);
                 u->commands[p] = NULL;
@@ -316,29 +336,457 @@ const char *dependency_kind_to_string(DependencyKind kind) {
         return kind < ELEMENTSOF(names) ? names[kind] : "";
 }
 
+int unit_specifier_printf(Unit *u, const char *format, size_t max_length, char **ret) {
+        _cleanup_free_ char *result = NULL;
+        size_t n = 0;
+
+        if (!GREEDY_REALLOC(result, strlen(format) + 1))
+                return -ENOMEM;
+        for (const char *p = format; *p; p++) {
+                _cleanup_free_ char *value = NULL;
+                const char *replacement = NULL;
+                int r;
+
+                if (*p != '%') {
+                        result[n++] = *p;
+                        continue;
+                }
+                p++;
+                if (!*p) {
+                        result[n++] = '%';
+                        break;
+                }
+                if (*p == '%') {
+                        result[n++] = '%';
+                        continue;
+                }
+                switch (*p) {
+                case 'n':
+                        replacement = u->name;
+                        break;
+                case 'p':
+                        r = unit_name_to_prefix(u->name, &value);
+                        if (r < 0)
+                                return r;
+                        replacement = value;
+                        break;
+                case 'N':
+                        r = unit_name_to_prefix_and_instance(u->name, &value);
+                        if (r < 0)
+                                return r;
+                        replacement = value;
+                        break;
+                case 'i':
+                        if (unit_name_to_instance(u->name, &value) < 0)
+                                return -EINVAL;
+                        replacement = strempty(value);
+                        break;
+                case 'j': {
+                        _cleanup_free_ char *prefix = NULL;
+                        r = unit_name_to_prefix(u->name, &prefix);
+                        if (r < 0)
+                                return r;
+                        const char *dash = strrchr(prefix, '-');
+                        replacement = dash ? dash + 1 : prefix;
+                        value = strdup(replacement);
+                        if (!value)
+                                return -ENOMEM;
+                        replacement = value;
+                        break;
+                }
+                case 't':
+                        replacement = u->manager->runtime_root;
+                        break;
+                case 'h':
+                        replacement = getenv("HOME") ?: "/root";
+                        break;
+                case 'U':
+                        if (asprintf(&value, UID_FMT, geteuid()) < 0)
+                                return -ENOMEM;
+                        replacement = value;
+                        break;
+                case 'G':
+                        if (asprintf(&value, GID_FMT, getegid()) < 0)
+                                return -ENOMEM;
+                        replacement = value;
+                        break;
+                default:
+                        return -EBADSLT;
+                }
+                if (!GREEDY_REALLOC(result, n + strlen(replacement) + 2))
+                        return -ENOMEM;
+                stpcpy(result + n, replacement);
+                n += strlen(replacement);
+                if (n > max_length)
+                        return -ENAMETOOLONG;
+        }
+        result[n] = 0;
+        *ret = TAKE_PTR(result);
+        return 0;
+}
+
+static bool unit_has_install_info(Unit *u) {
+        return !strv_isempty(u->aliases) || !strv_isempty(u->wanted_by) ||
+               !strv_isempty(u->required_by) || !strv_isempty(u->also);
+}
+
+static bool link_points_to_unit(const char *link, const char *fragment) {
+        _cleanup_free_ char *target = NULL;
+
+        if (readlink_malloc(link, &target) < 0)
+                return false;
+        if (path_equal(target, fragment))
+                return true;
+        if (!path_is_absolute(target)) {
+                _cleanup_free_ char *parent = NULL, *absolute = NULL;
+                if (path_extract_directory(link, &parent) < 0)
+                        return false;
+                absolute = path_make_absolute(target, parent);
+                return absolute && path_equal_or_inode_same(absolute, fragment, 0);
+        }
+        return path_equal_or_inode_same(target, fragment, 0);
+}
+
+static int unit_enabled_state(Unit *u, bool *persistent, bool *runtime) {
+        _cleanup_free_ char *fragment = NULL;
+        int r;
+
+        *persistent = *runtime = false;
+        r = chase(u->fragment_path, NULL, 0, &fragment, NULL);
+        if (r < 0)
+                return r;
+
+        STRV_FOREACH(dir, u->manager->unit_paths) {
+                _cleanup_closedir_ DIR *d = opendir(*dir);
+                bool is_runtime = path_startswith(*dir, "/run") ||
+                                  (u->manager->user_mode && path_startswith(*dir, u->manager->runtime_root));
+
+                if (!d)
+                        continue;
+                FOREACH_DIRENT(de, d, break) {
+                        _cleanup_free_ char *path = path_join(*dir, de->d_name);
+                        const char *suffix;
+                        if (!path)
+                                return -ENOMEM;
+                        if (streq(de->d_name, u->name) && is_symlink(path) > 0 &&
+                            link_points_to_unit(path, fragment)) {
+                                if (is_runtime)
+                                        *runtime = true;
+                                else
+                                        *persistent = true;
+                        }
+
+                        suffix = strrchr(de->d_name, '.');
+                        if (!STRPTR_IN_SET(suffix, ".wants", ".requires"))
+                                continue;
+                        _cleanup_closedir_ DIR *wants = opendir(path);
+                        if (!wants)
+                                continue;
+                        FOREACH_DIRENT(we, wants, break) {
+                                _cleanup_free_ char *link = NULL;
+                                if (!unit_name_is_valid(we->d_name, UNIT_NAME_ANY))
+                                        continue;
+                                link = path_join(path, we->d_name);
+                                if (!link)
+                                        return -ENOMEM;
+                                if (link_points_to_unit(link, fragment)) {
+                                        if (is_runtime)
+                                                *runtime = true;
+                                        else
+                                                *persistent = true;
+                                }
+                        }
+                }
+        }
+        return 0;
+}
+
 int unit_file_state(Unit *u, char **ret) {
         const char *state;
-        bool has_install = false;
+        bool persistent = false, runtime = false;
 
         if (u->load_state == UNIT_MASKED)
                 state = "masked";
         else if (u->load_state == UNIT_NOT_FOUND || !u->fragment_path)
                 state = "not-found";
-        else if (u->type == UNIT_TARGET || u->aliases)
-                state = "static";
         else {
-                /* A unit with an [Install] section is disabled until enabled. */
-                FILE *f = fopen(u->fragment_path, "re");
-                if (f) {
-                        char line[4096];
-                        while (fgets(line, sizeof line, f))
-                                if (streq(strstrip(line), "[Install]")) {
-                                        has_install = true;
-                                        break;
-                                }
-                        fclose(f);
-                }
-                state = has_install ? "disabled" : "static";
+                (void) unit_enabled_state(u, &persistent, &runtime);
+                if (persistent)
+                        state = "enabled";
+                else if (runtime)
+                        state = "enabled-runtime";
+                else if (unit_has_install_info(u))
+                        state = "disabled";
+                else
+                        state = "static";
         }
         return free_and_strdup(ret, state);
+}
+
+void unit_file_changes_free(UnitFileChange *changes, size_t n) {
+        for (size_t i = 0; i < n; i++) {
+                free(changes[i].type);
+                free(changes[i].path);
+                free(changes[i].source);
+        }
+        free(changes);
+}
+
+static int unit_file_change_add(UnitFileChange **changes, size_t *n,
+                                const char *type, const char *path, const char *source) {
+        if (!GREEDY_REALLOC(*changes, *n + 1))
+                return -ENOMEM;
+        UnitFileChange *c = &(*changes)[(*n)++];
+        *c = (UnitFileChange) {
+                .type = strdup(type),
+                .path = strdup(path),
+                .source = source ? strdup(source) : NULL,
+        };
+        if (!c->type || !c->path || (source && !c->source)) {
+                free(c->type);
+                free(c->path);
+                free(c->source);
+                (*n)--;
+                return -ENOMEM;
+        }
+        return 0;
+}
+
+static int install_link(const char *source, const char *path, bool force,
+                        UnitFileChange **changes, size_t *n) {
+        int r;
+
+        r = mkdir_parents(path, 0755);
+        if (r < 0 && r != -EEXIST)
+                return r;
+        if (symlink(source, path) >= 0)
+                return unit_file_change_add(changes, n, "symlink", path, source);
+        if (errno != EEXIST)
+                return -errno;
+        if (link_points_to_unit(path, source))
+                return 0;
+        if (!force || is_symlink(path) <= 0)
+                return -EEXIST;
+        r = symlink_atomic(source, path);
+        if (r < 0)
+                return r;
+        r = unit_file_change_add(changes, n, "unlink", path, NULL);
+        if (r < 0)
+                return r;
+        return unit_file_change_add(changes, n, "symlink", path, source);
+}
+
+char *manager_unit_config_path(Manager *m, bool runtime) {
+        if (runtime)
+                return path_join(m->runtime_root, m->user_mode ? "systemd/user" : "systemd/system");
+        return strdup(m->unit_paths[0]);
+}
+
+static int enable_one_unit(Manager *m, Unit *u, const char *config, bool force,
+                           bool *install_info, UnitFileChange **changes, size_t *n) {
+        _cleanup_free_ char *source = NULL;
+        int r;
+
+        if (u->load_state == UNIT_MASKED)
+                return -ERFKILL;
+        if (u->load_state != UNIT_LOADED)
+                return -ENOENT;
+        r = chase(u->fragment_path, NULL, 0, &source, NULL);
+        if (r < 0)
+                return r;
+
+        if (unit_has_install_info(u))
+                *install_info = true;
+
+        bool in_search_path = false;
+        STRV_FOREACH(dir, m->unit_paths)
+                if (path_startswith(source, *dir)) {
+                        in_search_path = true;
+                        break;
+                }
+        if (!in_search_path) {
+                _cleanup_free_ char *link = path_join(config, u->name);
+                if (!link)
+                        return -ENOMEM;
+                r = install_link(source, link, force, changes, n);
+                if (r < 0)
+                        return r;
+                source = mfree(source);
+                source = strdup(link);
+                if (!source)
+                        return -ENOMEM;
+        }
+
+        STRV_FOREACH(alias, u->aliases) {
+                _cleanup_free_ char *name = NULL, *path = NULL;
+                r = unit_specifier_printf(u, *alias, UNIT_NAME_MAX, &name);
+                if (r < 0)
+                        return r;
+                if (!unit_name_is_valid(name, UNIT_NAME_PLAIN|UNIT_NAME_INSTANCE) ||
+                    unit_name_to_type(name) != u->type)
+                        return -EINVAL;
+                path = path_join(config, name);
+                if (!path)
+                        return -ENOMEM;
+                r = install_link(source, path, force, changes, n);
+                if (r < 0)
+                        return r;
+        }
+
+        for (unsigned kind = 0; kind < 2; kind++) {
+                char **targets = kind == 0 ? u->wanted_by : u->required_by;
+                const char *suffix = kind == 0 ? ".wants" : ".requires";
+                STRV_FOREACH(target, targets) {
+                        _cleanup_free_ char *name = NULL, *dir = NULL, *path = NULL;
+                        r = unit_specifier_printf(u, *target, UNIT_NAME_MAX, &name);
+                        if (r < 0)
+                                return r;
+                        if (!unit_name_is_valid(name, UNIT_NAME_ANY))
+                                return -EINVAL;
+                        dir = strjoin(config, "/", name, suffix);
+                        path = path_join(dir, u->name);
+                        if (!dir || !path)
+                                return -ENOMEM;
+                        r = install_link(source, path, true, changes, n);
+                        if (r < 0)
+                                return r;
+                }
+        }
+
+        STRV_FOREACH(also, u->also) {
+                Unit *other = manager_load_unit(m, *also);
+                if (!other)
+                        return -EINVAL;
+                r = enable_one_unit(m, other, config, force, install_info, changes, n);
+                if (r < 0)
+                        return r;
+        }
+        return 0;
+}
+
+int manager_enable_unit_files(Manager *m, char **files, bool runtime, bool force,
+                              bool *ret_install_info, UnitFileChange **ret_changes, size_t *ret_n) {
+        _cleanup_free_ char *config = NULL;
+        UnitFileChange *changes = NULL;
+        size_t n = 0;
+        bool install_info = false;
+        int r;
+
+        config = manager_unit_config_path(m, runtime);
+        if (!config)
+                return -ENOMEM;
+        STRV_FOREACH(file, files) {
+                _cleanup_free_ char *base = NULL;
+                Unit *u;
+                if (path_is_absolute(*file)) {
+                        r = path_extract_filename(*file, &base);
+                        if (r < 0)
+                                goto fail;
+                        u = unit_new(m, base);
+                        if (!u)
+                                return -ENOMEM;
+                        u->fragment_path = strdup(*file);
+                        if (!u->fragment_path)
+                                return -ENOMEM;
+                        u->load_state = UNIT_STUB;
+                        r = unit_load(u);
+                        if (r < 0)
+                                goto fail;
+                } else {
+                        u = manager_load_unit(m, *file);
+                        if (!u)
+                                return -EINVAL;
+                }
+                r = enable_one_unit(m, u, config, force, &install_info, &changes, &n);
+                if (r < 0)
+                        goto fail;
+        }
+        *ret_install_info = install_info;
+        *ret_changes = changes;
+        *ret_n = n;
+        return 0;
+fail:
+        unit_file_changes_free(changes, n);
+        return r;
+}
+
+int manager_disable_unit_files(Manager *m, char **files, bool runtime,
+                               bool *ret_install_info, UnitFileChange **ret_changes, size_t *ret_n) {
+        UnitFileChange *changes = NULL;
+        size_t n = 0;
+        bool install_info = false;
+        int r;
+
+        STRV_FOREACH(file, files) {
+                _cleanup_free_ char *base = NULL;
+                Unit *u;
+                r = path_extract_filename(*file, &base);
+                if (r < 0)
+                        goto fail;
+                u = manager_load_unit(m, base);
+                if (!u) {
+                        r = -EINVAL;
+                        goto fail;
+                }
+                if (!strv_isempty(u->aliases) || !strv_isempty(u->wanted_by) ||
+                    !strv_isempty(u->required_by) || !strv_isempty(u->also))
+                        install_info = true;
+                STRV_FOREACH(dir, m->unit_paths) {
+                        bool is_runtime = path_startswith(*dir, "/run") ||
+                                          (m->user_mode && path_startswith(*dir, m->runtime_root));
+                        _cleanup_closedir_ DIR *d = NULL;
+                        if (runtime != is_runtime)
+                                continue;
+                        d = opendir(*dir);
+                        if (!d)
+                                continue;
+                        FOREACH_DIRENT(de, d, break) {
+                                _cleanup_free_ char *path = path_join(*dir, de->d_name);
+                                const char *suffix = strrchr(de->d_name, '.');
+                                if (!path)
+                                        return -ENOMEM;
+                                if (streq(de->d_name, u->name) && u->fragment_path &&
+                                    link_points_to_unit(path, u->fragment_path)) {
+                                        if (unlink(path) < 0 && errno != ENOENT) {
+                                                r = -errno;
+                                                goto fail;
+                                        }
+                                        r = unit_file_change_add(&changes, &n, "unlink", path, NULL);
+                                        if (r < 0)
+                                                goto fail;
+                                }
+                                if (!STRPTR_IN_SET(suffix, ".wants", ".requires"))
+                                        continue;
+                                _cleanup_closedir_ DIR *wants = opendir(path);
+                                if (!wants)
+                                        continue;
+                                FOREACH_DIRENT(we, wants, break) {
+                                        _cleanup_free_ char *link = NULL;
+                                        if (!unit_name_is_valid(we->d_name, UNIT_NAME_ANY))
+                                                continue;
+                                        link = path_join(path, we->d_name);
+                                        if (!link)
+                                                return -ENOMEM;
+                                        if (streq(we->d_name, u->name) ||
+                                            (u->fragment_path && link_points_to_unit(link, u->fragment_path))) {
+                                                if (unlink(link) < 0 && errno != ENOENT) {
+                                                        r = -errno;
+                                                        goto fail;
+                                                }
+                                                r = unit_file_change_add(&changes, &n, "unlink", link, NULL);
+                                                if (r < 0)
+                                                        goto fail;
+                                        }
+                                }
+                        }
+                }
+        }
+        *ret_changes = changes;
+        *ret_n = n;
+        if (ret_install_info)
+                *ret_install_info = install_info;
+        return 0;
+fail:
+        unit_file_changes_free(changes, n);
+        return r;
 }

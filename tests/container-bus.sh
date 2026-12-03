@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# Real distro cold boot: empty /etc/machine-id, dbus-broker socket activation,
+# system bus ownership, enable/disable, and an explicit unprivileged user manager.
+# Usage: tests/container-bus.sh <binary> [image]
+set -euo pipefail
+binary=$(realpath "${1:?}")
+image="${2:-docker.io/library/almalinux:9}"
+inner=$(mktemp)
+checks=$(mktemp)
+trap 'rm -f "$inner" "$checks"' EXIT
+cat >"$inner" <<'CHECKS'
+sc() { systemctl --no-pager --no-ask-password "$@"; }
+wait_for() {
+    local i
+    for i in $(seq 1 300); do
+        eval "$1" && return 0
+        sleep 0.1
+    done
+    echo "timed out: $1" >&2
+    return 1
+}
+# AlmaLinux 10's minimal image ships no privilege-drop tool (no runuser, su,
+# or setpriv); a tiny ctypes setuid/setgid exec helper covers both images.
+as_user() {
+    python3 - "$@" <<'PYEOF'
+import os, pwd, sys
+pw = pwd.getpwnam("sluser")
+os.setgroups([])
+os.setgid(pw.pw_gid)
+os.setuid(pw.pw_uid)
+os.execvp(sys.argv[1], sys.argv[1:])
+PYEOF
+}
+
+wait_for '[[ -S /run/systemd/private ]]' || { cat /tmp/sl.log >&2; exit 1; }
+test "$(wc -c </etc/machine-id)" -eq 33
+wait_for 'busctl --no-pager list 2>/dev/null | grep -q org.freedesktop.DBus'
+wait_for 'busctl --no-pager list 2>/dev/null | grep -q org.freedesktop.systemd1'
+wait_for "sc show dbus.service -p ActiveState | grep -q 'ActiveState=active'" ||
+    { cat /tmp/sl.log >&2; exit 1; }
+sc show dbus.socket -p ActiveState | grep -q 'ActiveState=active'
+
+printf '%s\n' \
+    '[Unit]' 'Description=container install demo' \
+    '[Service]' 'Type=oneshot' 'RemainAfterExit=yes' 'ExecStart=/bin/true' \
+    '[Install]' 'WantedBy=multi-user.target' \
+    >/etc/systemd/system/container-install-demo.service
+sc enable container-install-demo.service
+test -L /etc/systemd/system/multi-user.target.wants/container-install-demo.service
+test "$(sc is-enabled container-install-demo.service || true)" = enabled
+sc disable container-install-demo.service
+test ! -e /etc/systemd/system/multi-user.target.wants/container-install-demo.service
+
+useradd -m sluser
+uid=$(id -u sluser)
+install -d -m 0700 -o sluser -g sluser "/run/user/$uid"
+as_user env HOME=/home/sluser XDG_RUNTIME_DIR="/run/user/$uid" \
+    /sl --user >/tmp/sl-user.log 2>&1 &
+user_manager_pid=$!
+wait_for "[[ -S /run/user/$uid/systemd/private ]]"
+wait_for "[[ -S /run/user/$uid/bus ]]"
+wait_for "as_user env HOME=/home/sluser XDG_RUNTIME_DIR=/run/user/$uid \
+    busctl --user --no-pager list 2>/dev/null | grep -q org.freedesktop.systemd1" ||
+    { cat /tmp/sl-user.log >&2; exit 1; }
+as_user env HOME=/home/sluser XDG_RUNTIME_DIR="/run/user/$uid" \
+    busctl --address="unix:path=/run/user/$uid/systemd/private" \
+    get-property org.freedesktop.systemd1 \
+    /org/freedesktop/systemd1/unit/dbus_2esocket \
+    org.freedesktop.systemd1.Socket Listen |
+    grep -F "\"/run/user/$uid/bus\""
+as_user env HOME=/home/sluser XDG_RUNTIME_DIR="/run/user/$uid" \
+    systemctl --user --no-pager show default.target -p ActiveState |
+    grep -q 'ActiveState=active'
+as_user env HOME=/home/sluser XDG_RUNTIME_DIR="/run/user/$uid" \
+    busctl --user --no-pager list | grep -q 'org.freedesktop.systemd1'
+
+mkdir -p "/home/sluser/.config/systemd/user"
+printf '%s\n' \
+    '[Unit]' 'Description=user install demo' \
+    '[Service]' 'Type=oneshot' 'RemainAfterExit=yes' 'ExecStart=/bin/true' \
+    '[Install]' 'WantedBy=default.target' \
+    >/home/sluser/.config/systemd/user/user-install-demo.service
+chown -R sluser:sluser /home/sluser/.config
+as_user env HOME=/home/sluser XDG_RUNTIME_DIR="/run/user/$uid" \
+    systemctl --user enable user-install-demo.service
+test -L /home/sluser/.config/systemd/user/default.target.wants/user-install-demo.service
+as_user env HOME=/home/sluser XDG_RUNTIME_DIR="/run/user/$uid" \
+    systemctl --user disable user-install-demo.service
+test ! -e /home/sluser/.config/systemd/user/default.target.wants/user-install-demo.service
+
+echo CONTAINER-BUS-USER-OK
+kill -TERM 1
+wait "$user_manager_pid" 2>/dev/null || true
+CHECKS
+cp "$inner" "$checks"
+cat >"$inner" <<'INNER'
+#!/bin/bash
+set -euo pipefail
+(
+    set -euo pipefail
+    source /checks
+) &
+exec /sl >/tmp/sl.log 2>&1
+INNER
+chmod +x "$inner"
+podman run --rm --pull=never -v "$binary:/sl:ro,Z" -v "$inner:/init:ro,Z" -v "$checks:/checks:ro,Z" "$image" /init

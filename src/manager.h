@@ -124,6 +124,12 @@ typedef struct TimerSpec {
         struct TimerSpec *next;
 } TimerSpec;
 
+typedef struct UnitFileChange {
+        char *type;
+        char *path;
+        char *source;
+} UnitFileChange;
+
 struct Unit {
         Manager *manager;
         char *name;
@@ -137,6 +143,10 @@ struct Unit {
         char **dropin_paths;
         char **documentation;
         char **aliases;
+        char **wanted_by;
+        char **required_by;
+        char **also;
+        char *default_instance;
         char *load_error;
         char *result;
         char *status_text;
@@ -175,6 +185,8 @@ struct Unit {
         char **exec_search_path;
         char *user;
         char *group;
+        char **sockets;
+        bool sockets_set;
         Command *commands[_PHASE_MAX];
         Command *running_command;
         CommandPhase running_phase;
@@ -286,6 +298,13 @@ const char *dependency_kind_to_string(DependencyKind kind);
 char **unit_dependencies(Unit *u, DependencyKind kind);
 char **unit_inverse_dependencies(Unit *u, DependencyKind kind);
 int unit_file_state(Unit *u, char **ret);
+int unit_specifier_printf(Unit *u, const char *format, size_t max_length, char **ret);
+int manager_enable_unit_files(Manager *m, char **files, bool runtime, bool force,
+                              bool *ret_install_info, UnitFileChange **ret_changes, size_t *ret_n);
+int manager_disable_unit_files(Manager *m, char **files, bool runtime,
+                               bool *ret_install_info, UnitFileChange **ret_changes, size_t *ret_n);
+void unit_file_changes_free(UnitFileChange *changes, size_t n);
+char *manager_unit_config_path(Manager *m, bool runtime);
 int manager_save_state(Manager *m);
 int manager_restore_state(Manager *m);
 int manager_run_daemon(Manager *m);

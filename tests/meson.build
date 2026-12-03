@@ -44,3 +44,15 @@ test('m5-timer-path',
      args: systemd_lite,
      suite: 'black-box',
      timeout: 180)
+
+test('m6-install',
+     find_program('m6-install.sh'),
+     args: systemd_lite,
+     suite: 'black-box',
+     timeout: 180)
+
+test('m7-socket-boot',
+     find_program('m7-socket-boot.sh'),
+     args: systemd_lite,
+     suite: 'black-box',
+     timeout: 180)

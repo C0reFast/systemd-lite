@@ -54,6 +54,8 @@ typedef struct BusContext {
 } BusContext;
 
 static int bus_setup_vtables(BusContext *c, sd_bus *bus);
+static void bus_emit_all(Manager *m, const char *path, const char *interface,
+                         const char *member, const char *types, ...);
 
 /* --- direct-connection bus driver -------------------------------------------
  *
@@ -1349,6 +1351,102 @@ static int method_get_default_target(sd_bus_message *message, void *userdata, sd
         return sd_bus_reply_method_return(message, "s", m->default_target ?: "multi-user.target");
 }
 
+static int method_enable_unit_files_generic(sd_bus_message *message, Manager *m,
+                                            bool disable, sd_bus_error *error) {
+        _cleanup_strv_free_ char **files = NULL;
+        UnitFileChange *changes = NULL;
+        size_t n_changes = 0;
+        bool runtime = false, force = false, install_info = false;
+        int r;
+
+        r = sd_bus_query_sender_privilege(message, -1);
+        if (r < 0)
+                return sd_bus_error_set_errno(error, r);
+        if (r == 0)
+                return sd_bus_error_set(error, SD_BUS_ERROR_ACCESS_DENIED,
+                                        "Access denied to unit file management.");
+
+        r = sd_bus_message_read_strv(message, &files);
+        if (r < 0)
+                return r;
+        if (sd_bus_message_is_method_call(message, NULL, "EnableUnitFilesWithFlags") ||
+            sd_bus_message_is_method_call(message, NULL, "DisableUnitFilesWithFlags") ||
+            sd_bus_message_is_method_call(message, NULL, "DisableUnitFilesWithFlagsAndInstallInfo")) {
+                uint64_t flags;
+                r = sd_bus_message_read(message, "t", &flags);
+                if (r < 0)
+                        return r;
+                if ((flags & ~7ULL) != 0 || (flags & 4ULL))
+                        return sd_bus_error_set(error, SD_BUS_ERROR_INVALID_ARGS,
+                                                "Unsupported unit file flags.");
+                runtime = flags & 1ULL;
+                force = flags & 2ULL;
+        } else {
+                int runtime_int, force_int = 0;
+                r = disable ? sd_bus_message_read(message, "b", &runtime_int) :
+                              sd_bus_message_read(message, "bb", &runtime_int, &force_int);
+                if (r < 0)
+                        return r;
+                runtime = runtime_int;
+                force = force_int;
+        }
+
+        if (disable)
+                r = manager_disable_unit_files(m, files, runtime, &install_info, &changes, &n_changes);
+        else
+                r = manager_enable_unit_files(m, files, runtime, force, &install_info,
+                                              &changes, &n_changes);
+        if (r < 0) {
+                unit_file_changes_free(changes, n_changes);
+                return sd_bus_error_set_errnof(error, r, "Failed to %s unit files: %m",
+                                               disable ? "disable" : "enable");
+        }
+
+        _cleanup_(sd_bus_message_unrefp) sd_bus_message *reply = NULL;
+        r = sd_bus_message_new_method_return(message, &reply);
+        if (r < 0)
+                goto fail;
+        if (!disable || sd_bus_message_is_method_call(message, NULL,
+                                                       "DisableUnitFilesWithFlagsAndInstallInfo")) {
+                r = sd_bus_message_append(reply, "b", install_info);
+                if (r < 0)
+                        goto fail;
+        }
+        r = sd_bus_message_open_container(reply, 'a', "(sss)");
+        if (r < 0)
+                goto fail;
+        for (size_t i = 0; i < n_changes; i++) {
+                r = sd_bus_message_append(reply, "(sss)", changes[i].type,
+                                          changes[i].path, changes[i].source ?: "");
+                if (r < 0)
+                        goto fail;
+        }
+        r = sd_bus_message_close_container(reply);
+        if (r < 0)
+                goto fail;
+        r = sd_bus_send(NULL, reply, NULL);
+        if (r < 0)
+                goto fail;
+        if (n_changes > 0) {
+                (void) manager_reload(m);
+                bus_emit_all(m, "/org/freedesktop/systemd1",
+                             "org.freedesktop.systemd1.Manager", "UnitFilesChanged", "");
+        }
+        unit_file_changes_free(changes, n_changes);
+        return 0;
+fail:
+        unit_file_changes_free(changes, n_changes);
+        return r;
+}
+
+static int method_enable_unit_files(sd_bus_message *message, void *userdata, sd_bus_error *error) {
+        return method_enable_unit_files_generic(message, userdata, false, error);
+}
+
+static int method_disable_unit_files(sd_bus_message *message, void *userdata, sd_bus_error *error) {
+        return method_enable_unit_files_generic(message, userdata, true, error);
+}
+
 static int method_reset_failed_unit(sd_bus_message *message, void *userdata, sd_bus_error *error) {
         Manager *m = ASSERT_PTR(userdata);
         const char *name;
@@ -1995,6 +2093,26 @@ static const sd_bus_vtable bus_manager_vtable[] = {
         SD_BUS_METHOD_WITH_ARGS("GetUnitProcesses", SD_BUS_ARGS("s", name), SD_BUS_RESULT("a(sus)", processes),
                                 method_get_unit_processes, SD_BUS_VTABLE_UNPRIVILEGED),
         SD_BUS_METHOD("GetDefaultTarget", NULL, "s", method_get_default_target, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_METHOD_WITH_ARGS("EnableUnitFiles",
+                                SD_BUS_ARGS("as", files, "b", runtime, "b", force),
+                                SD_BUS_RESULT("b", carries_install_info, "a(sss)", changes),
+                                method_enable_unit_files, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_METHOD_WITH_ARGS("DisableUnitFiles",
+                                SD_BUS_ARGS("as", files, "b", runtime),
+                                SD_BUS_RESULT("a(sss)", changes),
+                                method_disable_unit_files, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_METHOD_WITH_ARGS("EnableUnitFilesWithFlags",
+                                SD_BUS_ARGS("as", files, "t", flags),
+                                SD_BUS_RESULT("b", carries_install_info, "a(sss)", changes),
+                                method_enable_unit_files, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_METHOD_WITH_ARGS("DisableUnitFilesWithFlags",
+                                SD_BUS_ARGS("as", files, "t", flags),
+                                SD_BUS_RESULT("a(sss)", changes),
+                                method_disable_unit_files, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_METHOD_WITH_ARGS("DisableUnitFilesWithFlagsAndInstallInfo",
+                                SD_BUS_ARGS("as", files, "t", flags),
+                                SD_BUS_RESULT("b", carries_install_info, "a(sss)", changes),
+                                method_disable_unit_files, SD_BUS_VTABLE_UNPRIVILEGED),
 
         SD_BUS_SIGNAL_WITH_ARGS("UnitNew", SD_BUS_ARGS("s", id, "o", unit), 0),
         SD_BUS_SIGNAL_WITH_ARGS("UnitRemoved", SD_BUS_ARGS("s", id, "o", unit), 0),

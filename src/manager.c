@@ -43,6 +43,7 @@
 #include "string-util.h"
 #include "strv.h"
 #include "unit-name.h"
+#include "user-util.h"
 
 extern char **environ;
 
@@ -196,7 +197,8 @@ static int unit_collect_socket_fds(Unit *u, int **ret_fds, size_t *ret_n) {
         for (Unit *other = u->manager->units; other; other = other->next) {
                 if (other->type != UNIT_SOCKET || other->active_state != UNIT_ACTIVE)
                         continue;
-                if (!streq_ptr(other->socket_service, u->name))
+                if (!streq_ptr(other->socket_service, u->name) &&
+                    !(u->sockets_set && strv_contains(u->sockets, other->name)))
                         continue;
                 for (SocketListen *s = other->listen; s; s = s->next) {
                         if (s->fd < 0)
@@ -465,7 +467,7 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
                                 if (!u->group)
                                         gid = pw->pw_gid;
                         }
-                        if (setgroups(0, NULL) < 0 || setgid(gid) < 0 || setuid(uid) < 0)
+                        if (maybe_setgroups(0, NULL) < 0 || setgid(gid) < 0 || setuid(uid) < 0)
                                 child_fail(exec_write_fd);
                 }
 
@@ -891,6 +893,13 @@ void unit_exec_ready(Unit *u, pid_t pid) {
         usec_t timeout;
 
         if (pid != u->running_pid)
+                return;
+        /* READY=1 is dispatched at a higher priority than this exec-HUP
+         * source, so a notify service may already be running (or dead) by
+         * the time we get here. Re-arming the start timeout then would
+         * SIGKILL a healthy daemon TimeoutStartSec after a successful
+         * start (distro journald/dbus-broker cold boot). */
+        if (u->phase == PHASE_IDLE)
                 return;
 
         if (phase == PHASE_START && IN_SET(u->service_kind, SERVICE_SIMPLE, SERVICE_EXEC)) {
@@ -1773,7 +1782,11 @@ static bool unit_ordering_ready(Unit *u) {
                 other = manager_get_unit(u->manager, d->name);
                 if (!other || !unit_is_busy(other))
                         continue;
-                if (!IN_SET(other->active_state, UNIT_ACTIVE, UNIT_FAILED, UNIT_INACTIVE))
+                /* A busy unit is settled only when active or failed. INACTIVE
+                 * with start_requested still set means its start job has not
+                 * run yet; letting u pass here would start a service before
+                 * its After= sockets bound their fds (LISTEN_FDS=0). */
+                if (!IN_SET(other->active_state, UNIT_ACTIVE, UNIT_FAILED))
                         return false;
         }
         for (Unit *other = u->manager->units; other; other = other->next) {
@@ -1781,7 +1794,7 @@ static bool unit_ordering_ready(Unit *u) {
                         continue;
                 for (Dependency *d = other->dependencies; d; d = d->next)
                         if (d->kind == DEP_BEFORE && streq(d->name, u->name) &&
-                            !IN_SET(other->active_state, UNIT_ACTIVE, UNIT_FAILED, UNIT_INACTIVE))
+                            !IN_SET(other->active_state, UNIT_ACTIVE, UNIT_FAILED))
                                 return false;
         }
         return true;
@@ -1833,17 +1846,27 @@ static int manager_pump(Manager *m, bool wait) {
 
 int manager_run_pending(Manager *m) {
         /* Non-blocking slice for the daemon loop: start whatever is ready,
-         * dispatch due events, return. */
-        manager_dispatch_jobs(m);
-        for (Unit *u = m->units; u; u = u->next) {
-                if (!u->start_requested || u->load_state != UNIT_LOADED ||
-                    u->phase != PHASE_IDLE || u->main_pid > 0 || u->control_pid > 0 ||
-                    u->active_state == UNIT_ACTIVE)
-                        continue;
-                if (!unit_ordering_ready(u))
-                        continue;
-                if (unit_start_now(u) < 0)
-                        unit_mark_failed(u, "resources");
+         * dispatch due events, return. Applying a job can mark more units
+         * start_requested (Wants/Requires closure), so rescan until no unit
+         * can progress; a single pass would start a service before the
+         * sockets appended later in the unit list got their start job. */
+        for (;;) {
+                bool progressed = false;
+
+                manager_dispatch_jobs(m);
+                for (Unit *u = m->units; u; u = u->next) {
+                        if (!u->start_requested || u->load_state != UNIT_LOADED ||
+                            u->phase != PHASE_IDLE || u->main_pid > 0 || u->control_pid > 0 ||
+                            u->active_state == UNIT_ACTIVE)
+                                continue;
+                        if (!unit_ordering_ready(u))
+                                continue;
+                        if (unit_start_now(u) < 0)
+                                unit_mark_failed(u, "resources");
+                        progressed = true;
+                }
+                if (!progressed)
+                        break;
         }
         return 0;
 }
@@ -1934,6 +1957,24 @@ int manager_new(Manager **ret, bool user_mode, bool test_mode, char **unit_paths
                 m->runtime_root = strdup(getenv("SYSTEMD_LITE_RUNTIME") ?: "/run");
         if (!m->runtime_root)
                 return -ENOMEM;
+
+        if (user_mode) {
+                struct stat st;
+                if (stat(m->runtime_root, &st) < 0) {
+                        if (errno != ENOENT)
+                                return -errno;
+                        r = mkdir_parents(m->runtime_root, 0755);
+                        if (r < 0 && r != -EEXIST)
+                                return r;
+                        if (mkdir(m->runtime_root, 0700) < 0 && errno != EEXIST)
+                                return -errno;
+                } else if (!S_ISDIR(st.st_mode))
+                        return -ENOTDIR;
+                else if (st.st_uid != geteuid())
+                        return -EPERM;
+                else if (chmod(m->runtime_root, 0700) < 0)
+                        return -errno;
+        }
 
         m->state_path = path_join(m->runtime_root, "systemd-lite");
         if (!m->state_path)

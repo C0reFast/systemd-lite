@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -9,15 +10,49 @@
 #include <unistd.h>
 
 #include "sd-event.h"
+#include "sd-id128.h"
 
 #include "alloc-util.h"
+#include "fd-util.h"
 #include "fs-util.h"
+#include "id128-util.h"
+#include "io-util.h"
 #include "log.h"
 #include "manager.h"
 #include "path-util.h"
 #include "signal-util.h"
 #include "string-util.h"
 #include "strv.h"
+
+static int manager_setup_machine_id(void) {
+        _cleanup_close_ int fd = -EBADF;
+        sd_id128_t id;
+        int r;
+
+        fd = open("/etc/machine-id", O_RDWR|O_CREAT|O_CLOEXEC|O_NOCTTY, 0444);
+        if (fd < 0) {
+                if (IN_SET(errno, EROFS, EACCES, EPERM)) {
+                        log_warning_errno(errno, "Cannot initialize /etc/machine-id; dbus-broker may fail: %m");
+                        return 0;
+                }
+                return -errno;
+        }
+        r = id128_read_fd(fd, ID128_FORMAT_PLAIN|ID128_REFUSE_NULL, &id);
+        if (r >= 0)
+                return 0;
+        if (!IN_SET(r, -ENOMEDIUM, -ENOPKG))
+                return r;
+        r = sd_id128_randomize(&id);
+        if (r < 0)
+                return r;
+        if (lseek(fd, 0, SEEK_SET) < 0 || ftruncate(fd, 0) < 0)
+                return -errno;
+        r = id128_write_fd(fd, ID128_FORMAT_PLAIN|ID128_SYNC_ON_WRITE, id);
+        if (r < 0)
+                return r;
+        log_info("Initialized machine ID from random generator.");
+        return 0;
+}
 
 static int on_sigterm(sd_event_source *s, const struct signalfd_siginfo *si, void *userdata) {
         Manager *m = ASSERT_PTR(userdata);
@@ -92,6 +127,12 @@ int manager_run_daemon(Manager *m) {
         int r;
 
         (void) manager_restore_state(m);
+
+        if (!m->user_mode) {
+                r = manager_setup_machine_id();
+                if (r < 0)
+                        log_warning_errno(r, "Failed to initialize machine ID: %m");
+        }
 
         r = bus_context_new(m);
         if (r < 0)
