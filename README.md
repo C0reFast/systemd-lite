@@ -5,6 +5,7 @@ container）。它提供未经修改的 `systemctl` 和 `systemctl --user` 所�
 systemd 进程管理子集；它不是完整的 systemd 替代品。
 
 仓库规则见 `AGENTS.md`，协议与验收契约见 `docs/COMPATIBILITY.md`。
+各发行版（Alma、Rocky、Debian）的 Dockerfile 示例见 `examples/`。
 
 ## 构建
 
