@@ -1,14 +1,12 @@
 # systemd-lite
 
-A statically linked C11 service manager for unprivileged, cgroup-less fat
-containers. It provides the process-management subset of systemd needed by
-unmodified `systemctl` and `systemctl --user`; it is not a full systemd
-replacement.
+一个静态链接的 C11 服务管理器，面向无特权、无 cgroup 的富容器（fat
+container）。它提供未经修改的 `systemctl` 和 `systemctl --user` 所需的
+systemd 进程管理子集；它不是完整的 systemd 替代品。
 
-See `AGENTS.md` for repository rules and `docs/COMPATIBILITY.md` for the
-protocol and acceptance contract.
+仓库规则见 `AGENTS.md`，协议与验收契约见 `docs/COMPATIBILITY.md`。
 
-## Build
+## 构建
 
 ```sh
 meson setup build
@@ -16,60 +14,117 @@ meson compile -C build
 meson test -C build
 ```
 
-The resulting `build/src/systemd-lite` has no dynamic ELF dependencies
-(`tests/static-check.sh`). The protocol libraries are vendored from the pinned
-systemd revision recorded in `vendor/REVISION`; they are not downloaded or
-replaced during a build. The libcap library core needed by the vendored
-`capability-util.c` is vendored as source under `vendor/libcap` (see its
-README.md for provenance) and built statically, because RHEL does not ship
-`libcap.a`.
+产物 `build/src/systemd-lite` 没有任何动态 ELF 依赖
+（`tests/static-check.sh`）。协议库以源码形式 vendored 自
+`vendor/REVISION` 记录的固定 systemd 版本，构建过程不会下载或替换它们。
+vendored 的 `capability-util.c` 所需的 libcap 库核心以源码形式放在
+`vendor/libcap` 下（来源说明见其 README.md）并静态构建，因为 RHEL 不提供
+`libcap.a`。
 
-## Running
+## 运行
 
 ```sh
-# as container PID 1 (entrypoint): boots default.target / multi-user.target
+# 作为容器 PID 1（entrypoint）：启动 default.target / multi-user.target
 /usr/lib/systemd-lite
 
-# user scope, same binary
+# 用户 scope，同一个二进制
 XDG_RUNTIME_DIR=/run/user/$UID /usr/lib/systemd-lite --user
 
-# unprivileged local smoke run (non-PID-1)
+# 非特权的本地冒烟运行（非 PID 1）
 systemd-lite --test-mode --unit-path=/path/to/units
 ```
 
-`systemctl`, `systemctl --user` and `busctl` talk to the manager over
-`/run/systemd/private` (or `$XDG_RUNTIME_DIR/systemd/private`); the manager
-also owns `org.freedesktop.systemd1` on the container's dbus-broker bus when
-one is present.
+`systemctl`、`systemctl --user` 和 `busctl` 通过 `/run/systemd/private`
+（或 `$XDG_RUNTIME_DIR/systemd/private`）与管理器通信；当容器里存在
+dbus-broker 总线时，管理器还会在其上持有 `org.freedesktop.systemd1`。
 
-## Acceptance tests
+### 容器 PID 1
 
-`meson test -C build` runs the black-box suites against real
-`systemctl`/`busctl` inside unprivileged user+PID namespaces:
+请使用 exec 形式的 entrypoint，让管理器直接成为 PID 1 并直接收到
+`docker stop` 发来的 SIGTERM：
 
-- `m1-cli`, `m1-service`, `m1-daemon`: unit parsing/drop-ins, service state
-  machine (simple/exec/forking/notify/oneshot, hooks, restart, timeouts,
-  environment, working directory, `ExecReload` and `RELOADING=1`/`READY=1`
-  self-reload), dependency ordering and `Conflicts`, orphan reaping,
-  SIGTERM shutdown.
-- `m2-dbus`: Manager/Unit API, `GetAll("")`, not-found semantics,
-  `UnknownMethod` fallback.
-- `m3-activation`: socket activation (`LISTEN_FDS`/`LISTEN_PID`), `sd_notify`
-  via `systemd-notify`, target transactions.
-- `m4-user`: `--user` scope with a real dbus-broker on `$XDG_RUNTIME_DIR/bus`.
-- `m5-timer-path`: monotonic/calendar timers, `Persistent=` catch-up via
-  stamp files (`/var/lib/systemd/timers`, removable on stop), `PathExists`,
-  `PathChanged`, `DirectoryNotEmpty`.
+```dockerfile
+FROM almalinux:9
+COPY systemd-lite /usr/bin/systemd-lite
+ENTRYPOINT ["/usr/bin/systemd-lite"]
+```
 
-Environment knobs for constrained test environments: `SL_NO_NS=1` skips the
-user/PID namespace wrapper (run inside a container instead),
-`SYSTEMD_LITE_RUNTIME` relocates the system-mode runtime root (default
-`/run`), `SYSTEMD_LITE_DATA` relocates persistent timer stamps (default
-`/var/lib`).
+启动时管理器会初始化空的 `/etc/machine-id`（没有 machine ID 时
+dbus-broker 拒绝启动），以真正的 socket 激活方式拉起发行版自带的
+`dbus.socket` / `dbus.service`，并支持
+`systemctl enable`/`disable`（`EnableUnitFiles`/`DisableUnitFiles`）。
 
-Container matrix (rootless podman, images pulled beforehand):
+### 容器里的用户 scope
+
+容器里没有 PAM/logind，不会自动创建用户会话；在用户 manager 运行、且每个
+客户端 shell 都设置了 `XDG_RUNTIME_DIR` 之前，`systemctl --user` 会一直报
+"Failed to connect to bus"。以 root 执行：
 
 ```sh
-tests/matrix-container.sh build/src/systemd-lite   # AlmaLinux 9 (252) + 10 (257) clients
-tests/pid1-container.sh   build/src/systemd-lite   # real PID 1 cold boot + shutdown
+useradd -m alice
+uid=$(id -u alice)
+install -d -m 0700 -o alice -g alice "/run/user/$uid"
+runuser -u alice -- env XDG_RUNTIME_DIR="/run/user/$uid" \
+    /usr/bin/systemd-lite --user &
+```
+
+然后以该用户身份（例如 `runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/$uid bash`）：
+
+```sh
+export XDG_RUNTIME_DIR=/run/user/$(id -u)
+systemctl --user status
+systemctl --user enable --now myservice.service
+```
+
+用户 manager 会在 `$XDG_RUNTIME_DIR/bus` 上拉起自己的 dbus-broker
+（`%t` 展开为 `XDG_RUNTIME_DIR`），因此 `busctl --user` 也能用。
+
+在没有 `runuser`/`su`/`setpriv` 的镜像上（例如 AlmaLinux 10 最小镜像），
+可用任何等价机制降权，例如：
+
+```sh
+python3 -c 'import os,pwd; pw=pwd.getpwnam("alice"); os.setgroups([]); \
+os.setgid(pw.pw_gid); os.setuid(pw.pw_uid); \
+os.execvpe("/usr/bin/systemd-lite", ["systemd-lite","--user"], \
+{"HOME":pw.pw_dir,"XDG_RUNTIME_DIR":"/run/user/%d"%pw.pw_uid,"PATH":"/usr/bin:/bin"})' &
+```
+
+## 验收测试
+
+`meson test -C build` 在非特权的 user+PID 命名空间里，用真实的
+`systemctl`/`busctl` 运行黑盒测试套件：
+
+- `m1-cli`、`m1-service`、`m1-daemon`：unit 解析/drop-in、服务状态机
+  （simple/exec/forking/notify/oneshot、钩子、重启、超时、环境变量、
+  工作目录、`ExecReload` 与 `RELOADING=1`/`READY=1` 自 reload）、
+  依赖排序与 `Conflicts`、孤儿进程回收、SIGTERM 关机。
+- `m2-dbus`：Manager/Unit API、`GetAll("")`、not-found 语义、
+  `UnknownMethod` 回退。
+- `m3-activation`：socket 激活（`LISTEN_FDS`/`LISTEN_PID`）、通过
+  `systemd-notify` 的 `sd_notify`、target 事务。
+- `m4-user`：`--user` scope，在 `$XDG_RUNTIME_DIR/bus` 上运行真实的
+  dbus-broker。
+- `m5-timer-path`：单调/日历定时器、`Persistent=` 借助 stamp 文件补触发
+  （`/var/lib/systemd/timers`，stop 时删除）、`PathExists`、
+  `PathChanged`、`DirectoryNotEmpty`。
+- `m6-install`：`enable`/`disable`/`is-enabled`、`[Install]` 的
+  `WantedBy=`、`RequiredBy=`、`Also=`、`DefaultInstance=`，以及
+  `Service.Sockets=` 直接启动时的 fd 继承。
+- `m7-socket-boot`：多个 socket 绑定同一个 notify 服务的冷启动，且加载
+  顺序刻意让服务先于其 socket 被扫描；服务必须在启动时继承全部监听 fd。
+  同时覆盖回归：`READY=1` 先于 exec 确认到达时，不得给已运行的服务重挂
+  启动超时。
+
+受限测试环境的环境变量开关：`SL_NO_NS=1` 跳过 user/PID 命名空间包装
+（改为在容器内运行）；`SYSTEMD_LITE_RUNTIME` 重定位系统模式运行时根目录
+（默认 `/run`）；`SYSTEMD_LITE_DATA` 重定位持久化定时器 stamp（默认
+`/var/lib`）。
+
+容器矩阵（rootless podman，镜像需事先拉取）：
+
+```sh
+tests/matrix-container.sh build/src/systemd-lite   # AlmaLinux 9 (252) + 10 (257) 客户端
+tests/pid1-container.sh   build/src/systemd-lite   # 真实 PID 1 冷启动 + 关机
+tests/container-bus.sh    build/src/systemd-lite   # machine-id、dbus-broker 激活、
+                                                   # enable/disable、非特权用户 manager + 用户总线
 ```

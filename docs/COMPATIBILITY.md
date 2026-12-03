@@ -1,84 +1,93 @@
-# Compatibility contract
+# 兼容性契约
 
-The authoritative interface description is
-`vendor/systemd/man/org.freedesktop.systemd1.xml`, backed by the implementation
-in `vendor/systemd/src/libsystemd/sd-bus` and the pinned systemd client code.
+接口的权威描述是 `vendor/systemd/man/org.freedesktop.systemd1.xml`，以
+`vendor/systemd/src/libsystemd/sd-bus` 中的实现和固定版本的 systemd
+客户端代码为依据。
 
-## Scope
+## 范围
 
-Supported unit types are service, target, socket, timer, and path. Services
-cover simple, exec, forking, notify, and oneshot execution; ordered start/stop
-hooks; restart policies; start/stop timeouts; environment; and working
-directories. Dependencies cover After, Before, Requires, Wants, and Conflicts.
+支持的 unit 类型为 service、target、socket、timer、path。服务覆盖
+simple、exec、forking、notify、oneshot 执行方式；有序的 start/stop 钩子；
+重启策略；start/stop 超时；环境变量；工作目录。依赖覆盖 After、Before、
+Requires、Wants、Conflicts。
 
-cgroups, namespaces, mounts, device management, network configuration, host
-clock/hostname management, reboot syscalls, polkit, SELinux, and PAM are outside
-the scope. Parsing a non-goal setting emits one warning and leaves the unit
-loadable. No resource controller or cgroup process enumeration is emulated.
+cgroup、命名空间、挂载、设备管理、网络配置、宿主时钟/主机名管理、reboot
+系统调用、polkit、SELinux、PAM 均不在范围内。解析到非目标设置时输出一条
+警告，unit 仍保持可加载。不模拟任何资源控制器或 cgroup 进程枚举。
 
 ## Manager API
 
-The manager is exported as `org.freedesktop.systemd1` at
-`/org/freedesktop/systemd1`, interface
-`org.freedesktop.systemd1.Manager`. The minimum methods are:
+管理器以 `org.freedesktop.systemd1` 之名导出在
+`/org/freedesktop/systemd1`，接口为
+`org.freedesktop.systemd1.Manager`。最小方法集合：
 
-- GetUnit, LoadUnit
-- StartUnit, StopUnit, RestartUnit, ReloadUnit, TryRestartUnit
-- ListUnits, ListUnitsByPatterns, ListUnitFiles, GetUnitFileState
-- GetUnitProcesses, Subscribe, Unsubscribe, Reload
+- GetUnit、LoadUnit
+- StartUnit、StopUnit、RestartUnit、ReloadUnit、TryRestartUnit
+- ListUnits、ListUnitsByPatterns、ListUnitFiles、GetUnitFileState
+- GetUnitProcesses、Subscribe、Unsubscribe、Reload
+- EnableUnitFiles、DisableUnitFiles、EnableUnitFilesWithFlags、
+  DisableUnitFilesWithFlags（以及 `...AndInstallInfo` 变体），
+  发出 `UnitFilesChanged` 信号并 reload unit 缓存
 
-Unimplemented methods return
-`org.freedesktop.DBus.Error.UnknownMethod`. Client compatibility must come from
-that protocol behavior, not from inspecting the client's Version string.
+enable/disable 在 unit 搜索路径中管理 `[Install]` 的
+`WantedBy=`/`RequiredBy=`/`Also=`/`DefaultInstance=` 符号链接，支持
+`--runtime`（flags 第 0 位），并拒绝 SO_PEERCRED/总线发送者 UID 既非
+管理器 UID 也非 root 的调用方。
 
-Job semantics follow the pinned `src/core/job.c` and `src/core/transaction.c`:
-identical pending requests coalesce; a restart absorbs an earlier start/stop
-request and completes only after the stop-start sequence settles; a conflicting
-request replaces the pending job and the displaced client receives
-`JobRemoved` with result `canceled`. `TryRestartUnit` on an inactive unit
-installs an immediately-completing no-op job. `ReloadUnit` without `ExecReload`
-fails with `org.freedesktop.systemd1.JobTypeNotApplicable`.
+未实现的方法返回 `org.freedesktop.DBus.Error.UnknownMethod`。客户端
+兼容性必须来自该协议行为，而不是检查客户端的 Version 字符串。
 
-On direct connections the manager answers the small
-`org.freedesktop.DBus` driver subset used by clients (Hello, AddMatch,
-RequestName, ListNames, GetId, ...). `org.freedesktop.DBus.Monitoring.BecomeMonitor`
-is accepted and followed by a `NameLost` signal for the caller's synthetic
-unique name, so `busctl monitor` works against `/run/systemd/private`.
+Job 语义遵循固定版本的 `src/core/job.c` 与 `src/core/transaction.c`：
+相同的待处理请求合并；restart 吸收先前的 start/stop 请求，并只在
+stop-start 序列完成后结束；冲突请求替换待处理 job，被顶掉的客户端收到
+result 为 `canceled` 的 `JobRemoved`。对非活跃 unit 调用 `TryRestartUnit`
+会安装一个立即完成的空操作 job。没有 `ExecReload` 时 `ReloadUnit` 以
+`org.freedesktop.systemd1.JobTypeNotApplicable` 失败。
 
-Unit paths are `/org/freedesktop/systemd1/unit/<bus_label_escape(name)>`.
-Every unit implements Unit plus its type-specific interface and standard
-Properties.Get/GetAll/PropertiesChanged. `GetAll("")` returns properties from
-all implemented interfaces. An object lookup loads a unit on demand and exposes
-not-found state when no fragment exists.
+在直连连接上，管理器应答客户端使用的 `org.freedesktop.DBus` driver 小型
+子集（Hello、AddMatch、RequestName、ListNames、GetId 等）。
+`org.freedesktop.DBus.Monitoring.BecomeMonitor` 被接受，随后对调用方的
+合成 unique name 发出 `NameLost` 信号，因此 `busctl monitor` 可以直接对
+`/run/systemd/private` 工作。
 
-Unavailable accounting values use their documented unavailable sentinel,
-normally UINT64_MAX. ControlGroup is a synthetic identifier only.
-GetUnitProcesses returns `a(sus)` from the manager's internal process table.
+Unit 对象路径为 `/org/freedesktop/systemd1/unit/<bus_label_escape(name)>`。
+每个 unit 实现 Unit 接口加其类型专属接口，以及标准的
+Properties.Get/GetAll/PropertiesChanged。`GetAll("")` 返回所有已实现接口
+的属性。对象查找会按需加载 unit，没有 fragment 时呈现 not-found 状态。
 
-## Endpoints
+不可用的 accounting 值使用文档规定的不可用哨兵值，通常为 UINT64_MAX。
+ControlGroup 只是合成标识符。GetUnitProcesses 从管理器内部进程表返回
+`a(sus)`。
 
-System scope:
+## 端点
 
-- `/run/systemd/private`: direct manager protocol, SO_PEERCRED restricted to
-  the manager UID or UID 0
-- `/run/dbus/system_bus_socket`: external bus supplied by dbus-broker; the
-  manager connects as a client and owns `org.freedesktop.systemd1`
-- `/run/systemd/notify`: sd_notify datagrams
+系统 scope：
 
-User scope:
+- `/run/systemd/private`：管理器直连协议，SO_PEERCRED 限定为管理器 UID
+  或 UID 0
+- `/run/dbus/system_bus_socket`：由 dbus-broker 提供的外部总线；管理器
+  作为客户端连接并持有 `org.freedesktop.systemd1`
+- `/run/systemd/notify`：sd_notify 数据报
+
+用户 scope：
 
 - `$XDG_RUNTIME_DIR/systemd/private`
 - `$XDG_RUNTIME_DIR/bus`
 - `$XDG_RUNTIME_DIR/systemd/notify`
 
-The same binary implements both scopes. User scope never falls back to system
-unit directories or system sockets.
+同一个二进制实现两种 scope。用户 scope 绝不回退到系统 unit 目录或系统
+socket。
 
-## Acceptance
+没有 logind/PAM 集成：只有以该用户身份、并将 `XDG_RUNTIME_DIR` 指向该
+用户拥有的目录（0700 权限，惯例为 `/run/user/<uid>`）显式启动用户
+manager 时，用户会话才存在。客户端必须导出同一个 `XDG_RUNTIME_DIR`；
+unit 文件中的 `%t` 展开为该值。系统 scope 下管理器在启动时初始化空的
+`/etc/machine-id`，因为没有 machine ID 时 dbus-broker 拒绝启动。
 
-Black-box tests invoke real systemctl and busctl. They cover status, show,
-show -p, start, stop, restart, list-units, list-unit-files, daemon-reload, and
-their user-scope equivalents. Container tests run unprivileged with no cgroup
-management and exercise PID 1 orphan reaping and graceful SIGTERM shutdown.
-The release matrix covers AlmaLinux 9 and AlmaLinux 10 clients. Static linking
-is checked with both `ldd` and ELF dynamic-section inspection.
+## 验收
+
+黑盒测试调用真实的 systemctl 和 busctl，覆盖 status、show、show -p、
+start、stop、restart、list-units、list-unit-files、daemon-reload 及其
+用户 scope 等价命令。容器测试在无特权、无 cgroup 管理的环境下运行，
+验证 PID 1 孤儿回收和优雅的 SIGTERM 关机。发布矩阵覆盖 AlmaLinux 9 与
+AlmaLinux 10 客户端。静态链接同时用 `ldd` 和 ELF 动态段检查验证。
