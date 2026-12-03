@@ -89,6 +89,41 @@ os.execvpe("/usr/bin/systemd-lite", ["systemd-lite","--user"], \
 {"HOME":pw.pw_dir,"XDG_RUNTIME_DIR":"/run/user/%d"%pw.pw_uid,"PATH":"/usr/bin:/bin"})' &
 ```
 
+### 镜像指定 USER（非 root 启动）
+
+非 root 启动时管理器自动进入用户 scope（与 `systemctl` 对非特权用户的
+默认行为一致），无需 `--user` 参数：
+
+```dockerfile
+FROM almalinux:9
+COPY systemd-lite /usr/bin/systemd-lite
+RUN useradd -m alice
+USER alice
+ENTRYPOINT ["/usr/bin/systemd-lite"]
+```
+
+`XDG_RUNTIME_DIR` 未设置时，管理器与自带 CLI 按同一规则推导：优先
+`/run/user/<uid>`（可创建且属主正确时），否则回退到
+`$HOME/.local/state/systemd-lite/runtime`。因此裸 `systemd-lite` 启动后，
+`systemd-lite show/start/stop ...` 等自带命令开箱即用，用户 unit 搜索路径
+（`~/.config/systemd/user`、`/etc/systemd/user`、`/usr/lib/systemd/user`）
+生效。显式 `--test-mode`/`--unit-path`/`SYSTEMD_LITE_RUNTIME` 仍保持系统
+scope，供测试与嵌入场景使用。
+
+原生 `systemctl --user` / `busctl --user` 客户端不会做上述推导，它们严格
+依赖 `XDG_RUNTIME_DIR`（broker 还要求非空 `/etc/machine-id` 和可写的
+`/run`）。要让这些客户端在 USER 镜像里工作，需满足：
+
+- `/run` 为可写 tmpfs（`docker run --tmpfs /run:mode=1777`，或镜像内
+  `VOLUME /run` 由运行时挂载）；
+- `/etc/machine-id` 非空（构建镜像时写入，或运行时挂载）；
+- 每个客户端 shell 导出 `XDG_RUNTIME_DIR=/run/user/$(id -u)`。
+
+满足后发行版自带的用户级 `dbus.socket`/`dbus-broker.service` 会被自动
+激活，`systemctl --user`、`busctl --user` 与用户级 enable/disable 全部
+可用（`tests/container-user.sh` 覆盖这两种形态）。不满足时管理器仍可
+运行并通过自带 CLI 管理服务，只是没有用户总线。
+
 ## 验收测试
 
 `meson test -C build` 在非特权的 user+PID 命名空间里，用真实的
@@ -127,4 +162,6 @@ tests/matrix-container.sh build/src/systemd-lite   # AlmaLinux 9 (252) + 10 (257
 tests/pid1-container.sh   build/src/systemd-lite   # 真实 PID 1 冷启动 + 关机
 tests/container-bus.sh    build/src/systemd-lite   # machine-id、dbus-broker 激活、
                                                    # enable/disable、非特权用户 manager + 用户总线
+tests/container-user.sh   build/src/systemd-lite   # USER 镜像：非 root 自动用户 scope、
+                                                   # 运行时目录回退，以及可写 /run 下的用户总线
 ```

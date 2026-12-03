@@ -84,6 +84,18 @@ manager 时，用户会话才存在。客户端必须导出同一个 `XDG_RUNTIM
 unit 文件中的 `%t` 展开为该值。系统 scope 下管理器在启动时初始化空的
 `/etc/machine-id`，因为没有 machine ID 时 dbus-broker 拒绝启动。
 
+非 root 进程（例如镜像 `USER` 指令）默认进入用户 scope，与 systemctl
+对非特权客户端的默认一致；显式 `--test-mode`、`--unit-path` 或
+`SYSTEMD_LITE_RUNTIME` 保持系统 scope。`XDG_RUNTIME_DIR` 未设置时，
+管理器与自带 CLI 按同一确定性规则推导（`/run/user/<uid>` 可用则用之，
+否则 `$HOME/.local/state/systemd-lite/runtime`）；原生 systemctl/busctl
+客户端不做该推导，仍要求显式导出 `XDG_RUNTIME_DIR`。
+
+没有 journald 时（非 root 容器，或 journald 尚未启动），管理器在
+`/run/systemd/journal/socket` 绑定一个丢弃日志的排水 socket，因为
+dbus-broker-launch 在该路径缺失时直接以 ENOENT 退出；journald 启动后
+会重新绑定该路径。
+
 ## 验收
 
 黑盒测试调用真实的 systemctl 和 busctl，覆盖 status、show、show -p、

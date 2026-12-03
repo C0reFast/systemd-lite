@@ -19,8 +19,10 @@
 #include "io-util.h"
 #include "log.h"
 #include "manager.h"
+#include "mkdir.h"
 #include "path-util.h"
 #include "signal-util.h"
+#include "socket-util.h"
 #include "string-util.h"
 #include "strv.h"
 
@@ -51,6 +53,52 @@ static int manager_setup_machine_id(void) {
         if (r < 0)
                 return r;
         log_info("Initialized machine ID from random generator.");
+        return 0;
+}
+
+static int on_journal_drain(sd_event_source *s, int fd, uint32_t revents, void *userdata) {
+        char buf[8192];
+
+        /* Discard broker log datagrams; nothing consumes them without journald. */
+        while (recv(fd, buf, sizeof buf, MSG_DONTWAIT) >= 0)
+                ;
+        return 0;
+}
+
+static int manager_setup_journal_drain(Manager *m) {
+        static const char path[] = "/run/systemd/journal/socket";
+        _cleanup_close_ int fd = -EBADF;
+        sd_event_source *source = NULL;
+        union sockaddr_union sa = { .un.sun_family = AF_UNIX };
+        int r;
+
+        /* dbus-broker-launch hardcodes /run/systemd/journal/socket as its log
+         * target and exits with ENOENT when it is absent. Without journald
+         * (non-root container, or boot before journald starts), bind a drain
+         * socket so the broker can come up. journald re-binds the path when
+         * it starts; the stale inode then simply goes unused. When /run is
+         * not writable (plain USER image), the broker cannot log there at
+         * all; that environment needs a writable /run (tmpfs) for a bus. */
+        if (access(path, F_OK) >= 0)
+                return 0;
+        r = mkdir_parents(path, 0755);
+        if (r < 0 && r != -EEXIST)
+                return r;
+        strcpy(sa.un.sun_path, path);
+        fd = socket(AF_UNIX, SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK, 0);
+        if (fd < 0)
+                return -errno;
+        if (bind(fd, &sa.sa, offsetof(struct sockaddr_un, sun_path) + strlen(path) + 1) < 0)
+                return -errno;
+        (void) chmod(path, 0666);
+        r = sd_event_add_io(m->event, &source, fd, EPOLLIN, on_journal_drain, NULL);
+        if (r < 0) {
+                (void) unlink(path);
+                return r;
+        }
+        (void) sd_event_source_set_floating(source, true);
+        /* The event source owns the fd from here on. */
+        TAKE_FD(fd);
         return 0;
 }
 
@@ -133,6 +181,8 @@ int manager_run_daemon(Manager *m) {
                 if (r < 0)
                         log_warning_errno(r, "Failed to initialize machine ID: %m");
         }
+
+        (void) manager_setup_journal_drain(m);
 
         r = bus_context_new(m);
         if (r < 0)

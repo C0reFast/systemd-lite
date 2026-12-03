@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "alloc-util.h"
@@ -15,6 +16,8 @@
 #include "fd-util.h"
 #include "log.h"
 #include "manager.h"
+#include "mkdir.h"
+#include "path-util.h"
 #include "string-util.h"
 #include "strv.h"
 #include "unit-name.h"
@@ -117,7 +120,6 @@ static int cli_list_unit_files(Manager *m) {
         printf("%-40s %s\n", "UNIT FILE", "STATE");
         STRV_FOREACH(dir, m->unit_paths) {
                 _cleanup_closedir_ DIR *d = opendir(*dir);
-                struct dirent *de;
 
                 if (!d)
                         continue;
@@ -260,6 +262,51 @@ int main(int argc, char *argv[]) {
                 if (strv_extend(&units, argv[i]) < 0)
                         return log_oom();
 
+        /* Mirror systemctl: an unprivileged client talks to the user scope.
+         * A container image with USER set starts the manager as that user,
+         * so plain `systemd-lite` (PID 1) and bare CLI verbs must behave
+         * like their --user forms. Explicit test/embedded configurations
+         * (--test-mode, --unit-path, SYSTEMD_LITE_RUNTIME) keep system mode
+         * so the black-box suites can run unprivileged. */
+        if (!user_mode && geteuid() != 0 && !test_mode &&
+            strv_isempty(unit_paths) && !getenv("SYSTEMD_LITE_RUNTIME"))
+                user_mode = true;
+
+        /* Containers have no logind to provision $XDG_RUNTIME_DIR. Default
+         * it to the documented /run/user/<uid> location for both daemon and
+         * clients so they agree without any session setup. When that path
+         * cannot be created (plain USER image: /run or /run/user is root-
+         * owned), fall back to a directory under the user's home; the same
+         * rule runs in every client, so they still agree. */
+        if (user_mode && !getenv("XDG_RUNTIME_DIR")) {
+                _cleanup_free_ char *runtime = NULL;
+                bool usable = false;
+                if (asprintf(&runtime, "/run/user/" UID_FMT, geteuid()) < 0)
+                        return log_oom();
+                struct stat st;
+                if (stat(runtime, &st) >= 0)
+                        usable = S_ISDIR(st.st_mode) && st.st_uid == geteuid();
+                else if (errno == ENOENT) {
+                        /* Probe with the real mkdir chain: access(W_OK) lies
+                         * for root-owned dirs on some overlay setups. */
+                        if (mkdir_parents(runtime, 0755) >= 0 || errno == EEXIST)
+                                usable = mkdir(runtime, 0700) >= 0 || errno == EEXIST;
+                }
+                if (!usable) {
+                        const char *home = getenv("HOME");
+                        if (!home || home[0] != '/')
+                                return log_error_errno(SYNTHETIC_ERRNO(ENOTDIR),
+                                                       "Cannot derive XDG_RUNTIME_DIR: /run/user/" UID_FMT " is not usable and $HOME is not set; set XDG_RUNTIME_DIR explicitly.",
+                                                       geteuid());
+                        free(runtime);
+                        runtime = path_join(home, ".local/state/systemd-lite/runtime");
+                        if (!runtime)
+                                return log_oom();
+                }
+                if (setenv("XDG_RUNTIME_DIR", runtime, 0) < 0)
+                        return log_error_errno(errno, "Failed to set XDG_RUNTIME_DIR: %m");
+        }
+
         r = manager_new(&m, user_mode, test_mode, unit_paths);
         if (r < 0)
                 return log_error_errno(r, "Failed to allocate manager: %m");
@@ -273,6 +320,6 @@ int main(int argc, char *argv[]) {
                 return -EINVAL;
         }
 
-        r = run_cli(m, verb, units, properties, /* daemon= */ getpid() == 1 || test_mode);
+        r = run_cli(m, verb, units, properties, /* daemon= */ getpid() == 1 || test_mode || user_mode);
         return r < 0 ? EXIT_FAILURE : EXIT_SUCCESS;
 }
