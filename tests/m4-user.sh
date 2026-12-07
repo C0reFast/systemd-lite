@@ -51,7 +51,14 @@ printf '%s\n' \
     "ExecStart=/bin/sh -c 'printf started >$root/started'" \
     "ExecStop=/bin/sh -c 'printf stopped >$root/stopped'" \
     >"$units/demo.service"
-printf '%s\n' '[Unit]' 'Wants=demo.service' >"$units/default.target"
+# Mirror the distro default.target (systemd.special(7)): basic.target pulls
+# in sockets.target, whose wants include the distro dbus.socket, so the
+# distro user bus binds $XDG_RUNTIME_DIR/bus. Without this chain the distro
+# bus never starts and the fallback launcher below is not reliable across
+# distros (observed failing on Ubuntu 22.04). When the distro socket wins
+# the bind race the launcher exits quietly.
+printf '%s\n' '[Unit]' 'Wants=demo.service' 'Requires=basic.target' 'After=basic.target' \
+    >"$units/default.target"
 # A system-scope unit with the same name must NOT be visible in user scope.
 system_units="${SL_NO_NS:+$root/system-units}"
 system_units="${system_units:-/run/systemd/system}"

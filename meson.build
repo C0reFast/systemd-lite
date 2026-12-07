@@ -2,7 +2,7 @@ project('systemd-lite', 'c',
         version: '0.1.0',
         license: 'LGPL-2.1-or-later',
         default_options: ['c_std=gnu11', 'warning_level=2', 'werror=false'],
-        meson_version: '>=1.0.0')
+        meson_version: '>=0.61.0')
 
 cc = meson.get_compiler('c')
 python = find_program('python3')
@@ -124,7 +124,10 @@ foreach type : [
         ['struct dirent64', '#include <dirent.h>'],
         ['struct sched_attr', '#include <sched.h>\n#include <linux/sched/types.h>'],
         ['struct statx', '#include <sys/stat.h>'],
-        ['struct mount_attr', '#include <sys/mount.h>'],
+        # Probe with <linux/mount.h>, matching the TUs that use struct
+        # mount_attr: RHEL 9 backported it into <linux/mount.h> (pulled in
+        # by <linux/fs.h>), while <sys/mount.h> gained it only in glibc 2.36.
+        ['struct mount_attr', '#include <sys/mount.h>\n#include <linux/mount.h>'],
         ['char32_t', '#include <uchar.h>'],
         ['char16_t', '#include <uchar.h>'],
 ]
@@ -147,6 +150,7 @@ conf.set10('HAVE_PIDFD_OPEN', cc.has_header_symbol('sys/pidfd.h', 'pidfd_open', 
 conf.set10('HAVE_WSTRINGOP_TRUNCATION', cc.has_argument('-Wstringop-truncation'))
 conf.set10('USE_SYS_RANDOM_H', cc.has_header('sys/random.h'))
 conf.set10('WANT_LINUX_STAT_H', cc.has_header('linux/stat.h'))
+conf.set10('WANT_LINUX_FS_H', cc.has_header('linux/fs.h'))
 
 config_h = configure_file(output: 'config.h', configuration: conf)
 version_h = configure_file(input: 'vendor/systemd/src/version/version.h.in',
@@ -160,6 +164,8 @@ vendor_c_args = ['-include', meson.current_build_dir() / 'config.h',
                  '-Wno-missing-field-initializers', '-Wno-sign-compare',
                  '-Wno-type-limits', '-Wno-unused-function']
 vendor_includes = include_directories(
+        # Vendored libcap headers so the build never needs libcap-devel.
+        'vendor/libcap/libcap/include',
         'vendor/systemd/src/basic',
         'vendor/systemd/src/fundamental',
         'vendor/systemd/src/systemd',

@@ -22,6 +22,27 @@ vendored 的 `capability-util.c` 所需的 libcap 库核心以源码形式放在
 `vendor/libcap` 下（来源说明见其 README.md）并静态构建，因为 RHEL 不提供
 `libcap.a`。
 
+构建依赖：meson >= 0.61、ninja、gcc/clang（C11）、gperf、python3、
+awk、bash，以及 libc 的静态库。头文件全部来自 vendored 源码与系统
+libc/kernel 头，不需要 libcap-devel。各发行版安装示例：
+
+```sh
+# AlmaLinux 9 / Rocky 9 / RHEL 9（meson、ninja、glibc-static 在 CRB 仓库）
+dnf install gcc gawk gperf python3 binutils
+dnf install --enablerepo=crb meson ninja-build glibc-static
+
+# Debian 12 / Ubuntu 22.04+
+apt-get install gcc meson ninja-build gperf python3 gawk binutils libc6-dev
+```
+
+黑盒测试（`meson test`）另需发行版的 `systemd`（systemctl/busctl 客户端）
+与 `dbus-broker`；Debian/Ubuntu 的用户 scope 测试还需 `dbus-user-session`。
+测试用 `unshare` 建非特权命名空间，在 Docker 里跑需
+`--security-opt seccomp=unconfined --security-opt systempaths=unconfined`
+（或 `--privileged`）。已在 AlmaLinux 9（gcc 11 / glibc 2.34 / meson 0.63）、
+Debian 12（gcc 12 / glibc 2.36 / meson 1.0）、Ubuntu 22.04（gcc 11 /
+glibc 2.35 / meson 0.61）与 RHEL 10 宿主上验证全部 10 项测试通过。
+
 ## 运行
 
 ```sh
