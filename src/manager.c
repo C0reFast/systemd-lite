@@ -283,29 +283,43 @@ static char **unit_build_environment(Unit *u) {
         }
 
         /* systemd.exec(5) "Environment Variables Set or Propagated by the
-         * Service Manager": the user manager propagates $XDG_RUNTIME_DIR and
-         * generates $USER/$LOGNAME/$HOME/$SHELL from its own passwd entry,
-         * regardless of what its inherited environment carries. Unit
+         * Service Manager": identity variables come from the passwd entry of
+         * the user the process runs as (User=, else the manager's euid),
+         * regardless of what the inherited environment carries. Unit
          * Environment=/EnvironmentFile= assignments above keep precedence. */
+        struct passwd *pw = u->user ? getpwnam(u->user) : getpwuid(geteuid());
+        if (u->user && !pw)
+                log_warning("Cannot resolve passwd entry for user '%s', not setting $USER/$LOGNAME/$HOME/$SHELL.", u->user);
+        if (pw) {
+                if ((pw->pw_name && !strv_env_get(env, "USER") &&
+                     strv_extendf(&env, "USER=%s", pw->pw_name) < 0) ||
+                    (pw->pw_name && !strv_env_get(env, "LOGNAME") &&
+                     strv_extendf(&env, "LOGNAME=%s", pw->pw_name) < 0) ||
+                    (pw->pw_dir && !strv_env_get(env, "HOME") &&
+                     strv_extendf(&env, "HOME=%s", pw->pw_dir) < 0) ||
+                    (pw->pw_shell && !strv_env_get(env, "SHELL") &&
+                     strv_extendf(&env, "SHELL=%s", pw->pw_shell) < 0))
+                        return NULL;
+        }
         if (u->manager->user_mode) {
                 if (!strv_env_get(env, "XDG_RUNTIME_DIR")) {
                         const char *xrd = getenv("XDG_RUNTIME_DIR");
                         if (xrd && strv_extendf(&env, "XDG_RUNTIME_DIR=%s", xrd) < 0)
                                 return NULL;
                 }
-                struct passwd *pw = getpwuid(geteuid());
-                if (pw) {
-                        if ((pw->pw_name && !strv_env_get(env, "USER") &&
-                             strv_extendf(&env, "USER=%s", pw->pw_name) < 0) ||
-                            (pw->pw_name && !strv_env_get(env, "LOGNAME") &&
-                             strv_extendf(&env, "LOGNAME=%s", pw->pw_name) < 0) ||
-                            (pw->pw_dir && !strv_env_get(env, "HOME") &&
-                             strv_extendf(&env, "HOME=%s", pw->pw_dir) < 0) ||
-                            (pw->pw_shell && !strv_env_get(env, "SHELL") &&
-                             strv_extendf(&env, "SHELL=%s", pw->pw_shell) < 0))
-                                return NULL;
-                } else
-                        log_warning_errno(errno, "Cannot resolve passwd entry for uid " UID_FMT ", not setting $USER/$LOGNAME/$HOME/$SHELL.", geteuid());
+                /* The user manager's session bus address, so clients inside
+                 * the service (and shells it spawns) reach the right bus. */
+                if (!strv_env_get(env, "DBUS_SESSION_BUS_ADDRESS")) {
+                        const char *xrd = getenv("XDG_RUNTIME_DIR");
+                        _cleanup_free_ char *address = NULL;
+                        if (xrd) {
+                                address = path_join(xrd, "bus");
+                                if (!address)
+                                        return NULL;
+                                if (strv_extendf(&env, "DBUS_SESSION_BUS_ADDRESS=unix:path=%s", address) < 0)
+                                        return NULL;
+                        }
+                }
         }
 
         STRV_FOREACH(name, u->unset_environment)
@@ -498,6 +512,16 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
                                 child_fail(exec_write_fd);
                 }
 
+                /* StandardError=null: discard stderr (systemd.exec(5)). */
+                if (u->standard_error && streq(u->standard_error, "null")) {
+                        int null_fd = open("/dev/null", O_WRONLY|O_CLOEXEC);
+                        if (null_fd < 0)
+                                child_fail(exec_write_fd);
+                        if (dup2(null_fd, STDERR_FILENO) < 0)
+                                child_fail(exec_write_fd);
+                        safe_close(null_fd);
+                }
+
                 /* Merge the configured environment into the inherited one. */
                 merged = strv_copy(environ);
                 if (!merged)
@@ -534,6 +558,11 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
                 u->main_pid_external = false;
                 u->start_timestamp = now(CLOCK_REALTIME);
                 u->start_timestamp_monotonic = now(CLOCK_MONOTONIC);
+                /* Type=dbus: readiness is the bus name appearing, not the
+                 * exec itself; watch it from spawn so a fast owner is not
+                 * missed. */
+                if (phase == PHASE_START && u->service_kind == SERVICE_DBUS)
+                        (void) bus_unit_watch_name(u);
         } else
                 u->control_pid = pid;
 
@@ -600,6 +629,10 @@ int unit_spawn_next(Unit *u, CommandPhase phase) {
 
 static void unit_set_phase_state(Unit *u, CommandPhase phase) {
         switch (phase) {
+        case PHASE_CONDITION:
+                u->phase = PHASE_CONTROL;
+                unit_set_state(u, UNIT_ACTIVATING, "condition");
+                break;
         case PHASE_START_PRE:
                 u->phase = PHASE_CONTROL;
                 unit_set_state(u, UNIT_ACTIVATING, "start-pre");
@@ -663,7 +696,9 @@ static int unit_restart_handler(sd_event_source *s, uint64_t usec, void *userdat
         u->n_restarts++;
         u->stop_requested = false;
         unit_set_result(u, "success");
-        r = unit_begin_phase(u, PHASE_START_PRE);
+        r = unit_begin_phase(u, PHASE_CONDITION);
+        if (r == -ENOENT)
+                r = unit_begin_phase(u, PHASE_START_PRE);
         if (r == -ENOENT)
                 r = unit_begin_phase(u, PHASE_START);
         if (r < 0)
@@ -713,6 +748,10 @@ static void unit_enter_running(Unit *u) {
         manager_finish_job(u->manager, u, "done");
 }
 
+void unit_enter_running_public(Unit *u) {
+        unit_enter_running(u);
+}
+
 static void unit_enter_dead(Unit *u, bool success) {
         u->phase = PHASE_IDLE;
         u->running_command = NULL;
@@ -721,6 +760,9 @@ static void unit_enter_dead(Unit *u, bool success) {
         u->control_pid = 0;
         u->running_pid = 0;
         u->main_pid_external = false;
+
+        if (u->service_kind == SERVICE_DBUS)
+                bus_unit_unwatch_name(u);
 
         if (u->type == UNIT_SOCKET)
                 socket_close_fds(u);
@@ -745,6 +787,31 @@ static int unit_control_done(Unit *u, CommandPhase phase, bool success) {
         int r;
 
         switch (phase) {
+        case PHASE_CONDITION:
+                /* systemd.service(5): ExecCondition= exit 1..254 skips the
+                 * unit (condition failed, job still "done"); 255 or an
+                 * abnormal exit fails the unit. */
+                if (!success) {
+                        if (u->exit_code == CLD_EXITED && u->exit_status >= 1 && u->exit_status <= 254) {
+                                u->condition_result = false;
+                                u->condition_failed = true;
+                                unit_set_result(u, "condition");
+                                unit_enter_dead(u, true);
+                                return 0;
+                        }
+                        unit_mark_failed(u, u->result);
+                        return 0;
+                }
+                r = unit_spawn_next(u, PHASE_CONDITION);
+                if (r != -ENOENT)
+                        return r < 0 ? (unit_mark_failed(u, "resources"), r) : 0;
+                if (u->commands[PHASE_START_PRE])
+                        r = unit_begin_phase(u, PHASE_START_PRE);
+                else
+                        r = unit_begin_phase(u, PHASE_START);
+                if (r < 0)
+                        unit_mark_failed(u, "resources");
+                return 0;
         case PHASE_START_PRE:
                 if (!success) {
                         unit_mark_failed(u, u->result);
@@ -1524,6 +1591,29 @@ static int path_arm(Unit *u) {
 
 /* --- transactions ---------------------------------------------------------- */
 
+/* Evaluate the supported condition kinds. Trigger ("|") conditions never
+ * fail the start on their own; at least one trigger must be met when any
+ * trigger is present (systemd.unit(5) semantics). */
+static bool unit_conditions_met(Unit *u) {
+        bool has_trigger = false, trigger_met = false;
+
+        for (UnitCondition *c = u->conditions; c; c = c->next) {
+                bool met;
+                if (streq(c->kind, "ConditionPathExists")) {
+                        met = access(c->argument, F_OK) >= 0;
+                        if (c->negate)
+                                met = !met;
+                } else
+                        met = true; /* unsupported kinds are non-goals: treat as met */
+                if (c->trigger) {
+                        has_trigger = true;
+                        trigger_met = trigger_met || met;
+                } else if (!met)
+                        return false;
+        }
+        return !has_trigger || trigger_met;
+}
+
 static int unit_start_now(Unit *u) {
         int r;
 
@@ -1541,6 +1631,22 @@ static int unit_start_now(Unit *u) {
         u->start_requested = false;
         u->post_done = false;
         unit_set_result(u, "success");
+
+        /* systemd.unit(5): conditions are checked at start time. An unmet
+         * non-trigger condition skips the unit (job succeeds, unit stays
+         * inactive); ExecCondition= runs as a control phase before
+         * ExecStartPre=. */
+        if (u->type == UNIT_SERVICE) {
+                u->condition_failed = false;
+                u->condition_result = unit_conditions_met(u);
+                u->conditions_checked = true;
+                if (!u->condition_result) {
+                        log_info("%s: starting was skipped because of an unmet condition check.", u->name);
+                        unit_set_result(u, "condition");
+                        unit_enter_dead(u, true);
+                        return 0;
+                }
+        }
 
         if (u->type == UNIT_TARGET) {
                 unit_enter_running(u);
@@ -1580,7 +1686,9 @@ static int unit_start_now(Unit *u) {
                 return 0;
         }
         if (u->type == UNIT_SERVICE) {
-                if (u->commands[PHASE_START_PRE])
+                if (u->commands[PHASE_CONDITION])
+                        r = unit_begin_phase(u, PHASE_CONDITION);
+                else if (u->commands[PHASE_START_PRE])
                         r = unit_begin_phase(u, PHASE_START_PRE);
                 else
                         r = unit_begin_phase(u, PHASE_START);
@@ -1656,6 +1764,10 @@ static int unit_stop_now(Unit *u) {
         return 0;
 }
 
+int unit_stop_now_public(Unit *u) {
+        return unit_stop_now(u);
+}
+
 static void mark_start_closure(Unit *u, Set **seen) {
         if (set_contains(*seen, u->name))
                 return;
@@ -1727,6 +1839,15 @@ int manager_apply_job(Manager *m, Unit *u, JobKind kind) {
 
         mark_start_closure(u, &seen);
         seen = set_free(seen);
+
+        /* An already-settled unit completes its start job immediately
+         * (upstream job_install: a start on an active unit is a no-op that
+         * still finishes the job); otherwise the pending job would never
+         * be dispatched and the client would hang. */
+        if (kind == JOB_START && u->active_state == UNIT_ACTIVE && u->phase == PHASE_IDLE) {
+                u->start_requested = false;
+                manager_finish_job(m, u, "done");
+        }
 
         for (Dependency *d = u->dependencies; d; d = d->next)
                 if (d->kind == DEP_CONFLICTS) {

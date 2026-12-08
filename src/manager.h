@@ -7,6 +7,7 @@
 #include <sys/types.h>
 
 #include "sd-event.h"
+#include "sd-bus.h"
 #include "unit-def.h"
 #include "time-util.h"
 #include "calendarspec.h"
@@ -44,6 +45,7 @@ typedef enum ServiceKind {
         SERVICE_FORKING,
         SERVICE_NOTIFY,
         SERVICE_ONESHOT,
+        SERVICE_DBUS,
 } ServiceKind;
 
 typedef enum RestartPolicy {
@@ -57,6 +59,7 @@ typedef enum RestartPolicy {
 } RestartPolicy;
 
 typedef enum CommandPhase {
+        PHASE_CONDITION,
         PHASE_START_PRE,
         PHASE_START,
         PHASE_START_POST,
@@ -115,6 +118,14 @@ typedef struct PathSpec {
         struct PathSpec *next;
 } PathSpec;
 
+typedef struct UnitCondition {
+        char *kind;                  /* e.g. "ConditionPathExists" */
+        char *argument;              /* specifier-expanded path */
+        bool trigger;                /* negated ("|") conditions are triggers */
+        bool negate;
+        struct UnitCondition *next;
+} UnitCondition;
+
 typedef struct TimerSpec {
         char *kind;
         char *value;
@@ -162,6 +173,8 @@ struct Unit {
         bool socket_triggered;
         bool post_done;
         bool condition_failed;
+        bool conditions_checked;
+        bool condition_result;
         Dependency *dependencies;
         Job *job;
 
@@ -185,6 +198,11 @@ struct Unit {
         char **exec_search_path;
         char *user;
         char *group;
+        char *bus_name;
+        bool bus_name_owned;
+        sd_bus_slot *bus_name_slot;
+        char *standard_error;
+        UnitCondition *conditions;
         char **sockets;
         bool sockets_set;
         Command *commands[_PHASE_MAX];
@@ -287,6 +305,8 @@ void unit_set_state(Unit *u, UnitActiveState active, const char *substate);
 void unit_set_result(Unit *u, const char *result);
 void unit_set_status(Unit *u, const char *status);
 void unit_mark_failed(Unit *u, const char *result);
+void unit_enter_running_public(Unit *u);
+int unit_stop_now_public(Unit *u);
 int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process);
 void unit_child_exited(Unit *u, pid_t pid, int code, int status);
 void unit_exec_ready(Unit *u, pid_t pid);
@@ -321,6 +341,8 @@ void bus_context_free(Manager *m);
 void bus_unit_send_change(Unit *u);
 void bus_job_removed(Manager *m, Job *j);
 void bus_job_new(Manager *m, Job *j);
+int bus_unit_watch_name(Unit *u);
+void bus_unit_unwatch_name(Unit *u);
 void manager_jobs_gc(Manager *m);
 Unit *unit_new(Manager *m, const char *name);
 void unit_free(Unit *u);

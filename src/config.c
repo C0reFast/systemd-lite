@@ -417,6 +417,8 @@ static int parse_service_kind(const char *unit, const char *filename, unsigned l
                 u->service_kind = SERVICE_NOTIFY;
         else if (streq(rvalue, "oneshot"))
                 u->service_kind = SERVICE_ONESHOT;
+        else if (streq(rvalue, "dbus"))
+                u->service_kind = SERVICE_DBUS;
         else {
                 log_syntax(unit, LOG_WARNING, filename, line, 0,
                            "Unsupported service type '%s'; using simple.", rvalue);
@@ -603,6 +605,82 @@ static int parse_path_setting(const char *unit, const char *filename, unsigned l
         return 0;
 }
 
+/* systemd.unit(5) conditions: "!" negates, "|" marks a trigger condition.
+ * Only ConditionPathExists= is evaluated; other condition kinds remain
+ * non-goals (warned once, treated as met). */
+static int parse_condition(const char *unit, const char *filename, unsigned line,
+                           const char *section, unsigned section_line, const char *lvalue,
+                           int ltype, const char *rvalue, void *data, void *userdata) {
+        Unit *u = ASSERT_PTR(userdata);
+        UnitCondition **list = &u->conditions;
+        _cleanup_free_ char *argument = NULL;
+        bool trigger = false, negate = false;
+        int r;
+
+        if (isempty(rvalue)) {
+                while (*list) {
+                        UnitCondition *dead = *list;
+                        *list = dead->next;
+                        free(dead->kind);
+                        free(dead->argument);
+                        free(dead);
+                }
+                return 0;
+        }
+        for (;;) {
+                if (*rvalue == '|')
+                        trigger = true;
+                else if (*rvalue == '!')
+                        negate = true;
+                else
+                        break;
+                rvalue++;
+        }
+        r = unit_specifier_printf(u, rvalue, PATH_MAX, &argument);
+        if (r < 0) {
+                log_syntax(unit, LOG_WARNING, filename, line, r,
+                           "Failed to resolve specifiers in %s, ignoring: %s", lvalue, rvalue);
+                return 0;
+        }
+        UnitCondition *c = new0(UnitCondition, 1);
+        if (!c)
+                return -ENOMEM;
+        *c = (UnitCondition) {
+                .kind = strdup(lvalue),
+                .argument = TAKE_PTR(argument),
+                .trigger = trigger,
+                .negate = negate,
+        };
+        if (!c->kind) {
+                free(c->argument);
+                free(c);
+                return -ENOMEM;
+        }
+        /* Append: evaluation order must match file order. */
+        UnitCondition **tail = list;
+        while (*tail)
+                tail = &(*tail)->next;
+        *tail = c;
+        return 0;
+}
+
+static int parse_standard_error(const char *unit, const char *filename, unsigned line,
+                                const char *section, unsigned section_line, const char *lvalue,
+                                int ltype, const char *rvalue, void *data, void *userdata) {
+        Unit *u = ASSERT_PTR(userdata);
+
+        if (isempty(rvalue) || streq(rvalue, "inherit")) {
+                u->standard_error = mfree(u->standard_error);
+                return 0;
+        }
+        if (!streq(rvalue, "null")) {
+                log_syntax(unit, LOG_WARNING, filename, line, 0,
+                           "Unsupported StandardError= value '%s'; only null/inherit are supported, ignoring.", rvalue);
+                return 0;
+        }
+        return free_and_strdup(&u->standard_error, rvalue) < 0 ? -ENOMEM : 0;
+}
+
 static int ignore_setting(const char *unit, const char *filename, unsigned line,
                           const char *section, unsigned section_line, const char *lvalue,
                           int ltype, const char *rvalue, void *data, void *userdata) {
@@ -641,7 +719,7 @@ static const ConfigTableItem config_items[] = {
         { "Unit", "DefaultDependencies", parse_boolean_setting, 0, UNIT_OFFSET(default_dependencies) },
         { "Unit", "StartLimitBurst", parse_unsigned_setting, 0, UNIT_OFFSET(restart_burst) },
         { "Unit", "StartLimitIntervalSec", parse_usec_setting, 0, UNIT_OFFSET(restart_interval_usec) },
-        { "Unit", "ConditionPathExists", ignore_setting, 0, 0 },
+        { "Unit", "ConditionPathExists", parse_condition, 0, 0 },
         { "Unit", "ConditionPathIsDirectory", ignore_setting, 0, 0 },
         { "Unit", "AssertPathExists", ignore_setting, 0, 0 },
         { "Unit", "OnFailure", ignore_setting, 0, 0 },
@@ -660,6 +738,7 @@ static const ConfigTableItem config_items[] = {
         { "Unit", "SourcePath", ignore_setting, 0, 0 },
 
         { "Service", "Type", parse_service_kind, 0, 0 },
+        { "Service", "ExecCondition", parse_command, PHASE_CONDITION, 0 },
         { "Service", "ExecStartPre", parse_command, PHASE_START_PRE, 0 },
         { "Service", "ExecStart", parse_command, PHASE_START, 0 },
         { "Service", "ExecStartPost", parse_command, PHASE_START_POST, 0 },
@@ -683,7 +762,7 @@ static const ConfigTableItem config_items[] = {
         { "Service", "ExecSearchPath", parse_strv_setting, 0, UNIT_OFFSET(exec_search_path) },
         { "Service", "Sockets", parse_service_sockets, 0, 0 },
         { "Service", "NotifyAccess", parse_notify_access, 0, 0 },
-        { "Service", "BusName", ignore_setting, 0, 0 },
+        { "Service", "BusName", parse_string, 0, UNIT_OFFSET(bus_name) },
         { "Service", "WatchdogSec", ignore_setting, 0, 0 },
         { "Service", "RuntimeMaxSec", ignore_setting, 0, 0 },
         { "Service", "RestartMode", ignore_setting, 0, 0 },
@@ -697,7 +776,7 @@ static const ConfigTableItem config_items[] = {
         { "Service", "OOMPolicy", ignore_setting, 0, 0 },
         { "Service", "FileDescriptorStoreMax", ignore_setting, 0, 0 },
         { "Service", "StandardOutput", ignore_setting, 0, 0 },
-        { "Service", "StandardError", ignore_setting, 0, 0 },
+        { "Service", "StandardError", parse_standard_error, 0, 0 },
         { "Service", "SyslogIdentifier", ignore_setting, 0, 0 },
         { "Service", "UMask", ignore_setting, 0, 0 },
         { "Service", "Nice", ignore_setting, 0, 0 },
@@ -909,6 +988,11 @@ int unit_load(Unit *u) {
         if (u->type == UNIT_SERVICE && u->service_kind == SERVICE_NOTIFY &&
             u->notify_access == NOTIFY_NONE)
                 u->notify_access = NOTIFY_MAIN; /* upstream default for Type=notify */
+        if (u->type == UNIT_SERVICE && u->service_kind == SERVICE_DBUS && !u->bus_name) {
+                u->load_state = UNIT_BAD_SETTING;
+                u->load_error = strdup("Service has no BusName= setting");
+                return -ENOEXEC;
+        }
         if (u->type == UNIT_SOCKET) {
                 if (!u->listen) {
                         u->load_state = UNIT_BAD_SETTING;

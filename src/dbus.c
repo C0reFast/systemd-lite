@@ -450,7 +450,7 @@ static int unit_prop_bool(sd_bus *bus, const char *path, const char *interface,
         else if (streq(property, "NeedDaemonReload"))
                 b = u->need_daemon_reload;
         else if (streq(property, "ConditionResult") || streq(property, "AssertResult"))
-                b = true;
+                b = streq(property, "AssertResult") ? true : u->condition_result;
         else if (streq(property, "GuessMainPID"))
                 b = true;
         else if (streq(property, "Accept"))
@@ -644,6 +644,7 @@ static CommandPhase exec_phase_from_property(const char *property) {
                 const char *name;
                 CommandPhase phase;
         } table[] = {
+                { "ExecCondition", PHASE_CONDITION },
                 { "ExecStartPre", PHASE_START_PRE },
                 { "ExecStart", PHASE_START },
                 { "ExecStartPost", PHASE_START_POST },
@@ -838,6 +839,13 @@ static int unit_prop_const_s(sd_bus *bus, const char *path, const char *interfac
         } else if (streq(property, "Slice"))
                 v = "system.slice";
         return sd_bus_message_append(reply, "s", v);
+}
+
+static int unit_prop_bus_name(sd_bus *bus, const char *path, const char *interface,
+                              const char *property, sd_bus_message *reply,
+                              void *userdata, sd_bus_error *error) {
+        Unit *u = ASSERT_PTR(userdata);
+        return sd_bus_message_append(reply, "s", strempty(u->bus_name));
 }
 
 /* --- unit methods ----------------------------------------------------------- */
@@ -1853,7 +1861,7 @@ static const sd_bus_vtable bus_service_vtable[] = {
         UNIT_PROP("SuccessExitStatus", "(aiai)", unit_prop_exit_status_set, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("MainPID", "u", unit_prop_u, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
         UNIT_PROP("ControlPID", "u", unit_prop_u, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
-        UNIT_PROP("BusName", "s", unit_prop_empty_s, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("BusName", "s", unit_prop_bus_name, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("FileDescriptorStoreMax", "u", unit_prop_u, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("NFileDescriptorStore", "u", unit_prop_u, 0),
         UNIT_PROP("FileDescriptorStorePreserve", "s", unit_prop_const_s, 0),
@@ -2461,4 +2469,95 @@ void bus_job_removed(Manager *m, Job *j) {
 void bus_job_new(Manager *m, Job *j) {
         bus_emit_all(m, "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager",
                      "JobNew", "uos", j->id, j->path, j->unit->name);
+}
+
+/* --- Type=dbus name tracking ------------------------------------------------
+ *
+ * Readiness of a Type=dbus service is the appearance of its BusName= on the
+ * message bus (service_enter_running on BUS_NAME_ACQUIRED in the pinned
+ * src/core/service.c). Watch NameOwnerChanged on the API connection and ask
+ * for the current owner once, so a name acquired before the watch was
+ * installed is not missed. Losing the name deactivates the service. */
+
+static void bus_name_acquired(Unit *u) {
+        if (u->bus_name_owned)
+                return;
+        u->bus_name_owned = true;
+        if (u->type == UNIT_SERVICE && u->service_kind == SERVICE_DBUS &&
+            u->active_state == UNIT_ACTIVATING && u->main_pid > 0) {
+                u->timeout_source = sd_event_source_disable_unref(u->timeout_source);
+                unit_enter_running_public(u);
+        }
+}
+
+static void bus_name_lost(Unit *u) {
+        if (!u->bus_name_owned)
+                return;
+        u->bus_name_owned = false;
+        if (u->type == UNIT_SERVICE && u->service_kind == SERVICE_DBUS &&
+            u->active_state == UNIT_ACTIVE && !u->stop_requested)
+                unit_stop_now_public(u);
+}
+
+static int on_name_owner_changed(sd_bus_message *message, void *userdata, sd_bus_error *error) {
+        Unit *u = ASSERT_PTR(userdata);
+        const char *name, *old_owner, *new_owner;
+        int r;
+
+        r = sd_bus_message_read(message, "sss", &name, &old_owner, &new_owner);
+        if (r < 0)
+                return r;
+        if (!streq_ptr(name, u->bus_name))
+                return 0;
+        if (isempty(new_owner))
+                bus_name_lost(u);
+        else
+                bus_name_acquired(u);
+        return 0;
+}
+
+static int on_get_name_owner(sd_bus_message *message, void *userdata, sd_bus_error *error) {
+        Unit *u = ASSERT_PTR(userdata);
+        const char *owner;
+        int r;
+
+        if (sd_bus_message_is_method_error(message, NULL))
+                return 0; /* NameHasNoOwner: not acquired yet */
+        r = sd_bus_message_read(message, "s", &owner);
+        if (r < 0)
+                return r;
+        if (!isempty(owner))
+                bus_name_acquired(u);
+        return 0;
+}
+
+int bus_unit_watch_name(Unit *u) {
+        BusContext *c = u->manager->bus;
+        _cleanup_(sd_bus_slot_unrefp) sd_bus_slot *slot = NULL;
+        int r;
+
+        if (!c || !c->api_bus || !u->bus_name)
+                return -ENOTCONN;
+        if (u->bus_name_slot)
+                return 0;
+
+        r = sd_bus_match_signal_async(c->api_bus, &slot, "org.freedesktop.DBus",
+                                      "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                                      "NameOwnerChanged", on_name_owner_changed, NULL, u);
+        if (r < 0)
+                return r;
+        /* Filter by name in the callback: sd-bus matches cannot express arg0
+         * for NameOwnerChanged without a full match string. */
+        r = sd_bus_call_method_async(c->api_bus, NULL, "org.freedesktop.DBus",
+                                     "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                                     "GetNameOwner", on_get_name_owner, u, "s", u->bus_name);
+        if (r < 0)
+                return r;
+        u->bus_name_slot = TAKE_PTR(slot);
+        return 0;
+}
+
+void bus_unit_unwatch_name(Unit *u) {
+        u->bus_name_slot = sd_bus_slot_unref(u->bus_name_slot);
+        u->bus_name_owned = false;
 }

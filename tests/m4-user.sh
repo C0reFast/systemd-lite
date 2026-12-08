@@ -63,7 +63,7 @@ printf '%s\n' \
 # passwd database and propagates $XDG_RUNTIME_DIR, independent of whatever
 # its own environment happens to carry.
 printf '%s\n' '[Service]' 'Type=oneshot' \
-    "ExecStart=/bin/sh -c 'printf \"USER=[%%s] LOGNAME=[%%s] HOME=[%%s] SHELL=[%%s] XRD=[%%s]\\n\" \"\$USER\" \"\$LOGNAME\" \"\$HOME\" \"\$SHELL\" \"\$XDG_RUNTIME_DIR\" >$root/uenv.out'" \
+    "ExecStart=/bin/sh -c 'printf \"USER=[%%s] LOGNAME=[%%s] HOME=[%%s] SHELL=[%%s] XRD=[%%s] DBA=[%%s]\\n\" \"\$USER\" \"\$LOGNAME\" \"\$HOME\" \"\$SHELL\" \"\$XDG_RUNTIME_DIR\" \"\$DBUS_SESSION_BUS_ADDRESS\" >$root/uenv.out'" \
     >"$units/uenv.service"
 # Unit Environment= wins over the manager-generated identity variables.
 printf '%s\n' '[Service]' 'Type=oneshot' \
@@ -184,6 +184,8 @@ grep -q 'LOGNAME=\[root\]' "$root/uenv.out"
 grep -q 'HOME=\[/root\]' "$root/uenv.out"
 grep -q "SHELL=\\[$pw_shell\\]" "$root/uenv.out"
 grep -q "XRD=\\[$XDG_RUNTIME_DIR\\]" "$root/uenv.out"
+# The user manager propagates the session bus address (systemd.exec(5)).
+grep -q "DBA=\\[unix:path=$XDG_RUNTIME_DIR/bus\\]" "$root/uenv.out"
 sc start uenv-override.service
 for _ in $(seq 1 50); do [[ -e "$root/uenv2.out" ]] && break; sleep 0.1; done
 grep -q 'HOME=\[/unit-wins\]' "$root/uenv2.out"

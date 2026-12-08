@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <pwd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -64,6 +65,16 @@ static void path_spec_free(PathSpec *p) {
         }
 }
 
+static void unit_condition_free(UnitCondition *c) {
+        while (c) {
+                UnitCondition *next = c->next;
+                free(c->kind);
+                free(c->argument);
+                free(c);
+                c = next;
+        }
+}
+
 static void timer_spec_free(TimerSpec *t) {
         while (t) {
                 TimerSpec *next = t->next;
@@ -104,6 +115,10 @@ void unit_free(Unit *u) {
         strv_free(u->exec_search_path);
         free(u->user);
         free(u->group);
+        free(u->bus_name);
+        free(u->standard_error);
+        unit_condition_free(u->conditions);
+        sd_bus_slot_unref(u->bus_name_slot);
         strv_free(u->sockets);
         for (CommandPhase p = 0; p < _PHASE_MAX; p++)
                 command_free(u->commands[p]);
@@ -144,6 +159,7 @@ Unit *unit_new(Manager *m, const char *name) {
                 .substate = strdup("dead"),
                 .result = strdup("success"),
                 .default_dependencies = true,
+                .condition_result = true,
                 .timeout_start_usec = 90 * USEC_PER_SEC,
                 .timeout_stop_usec = 90 * USEC_PER_SEC,
                 .restart_usec = 100 * USEC_PER_MSEC,
@@ -189,6 +205,10 @@ void unit_reset_config(Unit *u) {
         u->exec_search_path = NULL;
         u->user = mfree(u->user);
         u->group = mfree(u->group);
+        u->bus_name = mfree(u->bus_name);
+        u->standard_error = mfree(u->standard_error);
+        unit_condition_free(u->conditions);
+        u->conditions = NULL;
         u->aliases = strv_free(u->aliases);
         u->wanted_by = strv_free(u->wanted_by);
         u->required_by = strv_free(u->required_by);
@@ -306,6 +326,7 @@ const char *service_kind_to_string(ServiceKind kind) {
                 [SERVICE_FORKING] = "forking",
                 [SERVICE_NOTIFY] = "notify",
                 [SERVICE_ONESHOT] = "oneshot",
+                [SERVICE_DBUS] = "dbus",
         };
         return kind < ELEMENTSOF(names) ? names[kind] : "simple";
 }
@@ -397,19 +418,41 @@ int unit_specifier_printf(Unit *u, const char *format, size_t max_length, char *
                 case 't':
                         replacement = u->manager->runtime_root;
                         break;
-                case 'h':
-                        replacement = getenv("HOME") ?: "/root";
+                case 'h': {
+                        /* systemd.unit(5): %h/%U/%G resolve against the user
+                         * the unit runs as (User=), not the manager itself. */
+                        struct passwd *pw = u->user ? getpwnam(u->user) : getpwuid(geteuid());
+                        if (u->user && !pw)
+                                return -ENOENT;
+                        replacement = (pw && pw->pw_dir) ? pw->pw_dir : "/root";
                         break;
-                case 'U':
-                        if (asprintf(&value, UID_FMT, geteuid()) < 0)
+                }
+                case 'U': {
+                        uid_t uid = geteuid();
+                        if (u->user) {
+                                struct passwd *pw = getpwnam(u->user);
+                                if (!pw)
+                                        return -ENOENT;
+                                uid = pw->pw_uid;
+                        }
+                        if (asprintf(&value, UID_FMT, uid) < 0)
                                 return -ENOMEM;
                         replacement = value;
                         break;
-                case 'G':
-                        if (asprintf(&value, GID_FMT, getegid()) < 0)
+                }
+                case 'G': {
+                        gid_t gid = getegid();
+                        if (u->user) {
+                                struct passwd *pw = getpwnam(u->user);
+                                if (!pw)
+                                        return -ENOENT;
+                                gid = pw->pw_gid;
+                        }
+                        if (asprintf(&value, GID_FMT, gid) < 0)
                                 return -ENOMEM;
                         replacement = value;
                         break;
+                }
                 default:
                         return -EBADSLT;
                 }

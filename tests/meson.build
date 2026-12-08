@@ -62,3 +62,9 @@ test('m7-socket-boot',
      args: systemd_lite,
      suite: 'black-box',
      timeout: 180)
+
+test('m8-usability',
+     find_program('m8-usability.sh'),
+     args: systemd_lite,
+     suite: 'black-box',
+     timeout: 180)
