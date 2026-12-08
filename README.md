@@ -176,6 +176,9 @@ scope，供测试与嵌入场景使用。
   顺序构造为服务先于其 socket 被扫描；服务必须在启动时继承全部监听 fd。
   同时覆盖回归：`READY=1` 先于 exec 确认到达时，不得给已运行的服务重挂
   启动超时。
+- `m8-usability`：`Type=dbus`/`BusName=` 就绪与超时、`ExecCondition=`
+  跳过/失败边界、`ConditionPathExists=`（含取反）、`User=` 目标用户的
+  `%h/%U/%G` 与身份变量、`StandardError=null`。
 
 受限测试环境的环境变量开关：`SL_NO_NS=1` 跳过 user/PID 命名空间包装
 （改为在容器内运行）；`SYSTEMD_LITE_RUNTIME` 重定位系统模式运行时根目录

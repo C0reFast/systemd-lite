@@ -33,6 +33,22 @@ passwd 条目生成 `USER`/`LOGNAME`/`HOME`/`SHELL`（不信任继承环境中�
 尚未实现；两种 scope 目前都整体继承管理器自身环境，系统 scope 的
 白名单继承（使 `PassEnvironment=` 真正生效）亦为已知差距。
 
+身份变量（`USER`/`LOGNAME`/`HOME`/`SHELL`）与 `%h`/`%U`/`%G` 说明符按
+进程实际运行用户解析：配置 `User=` 时取该用户的 passwd 条目，否则取
+管理器 euid 的条目；两种 scope 一致。用户 scope 另注入
+`DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus`（unit 显式
+赋值优先）。
+
+`Type=dbus` 与 `BusName=` 已实现：服务就绪以总线名出现为准（监听
+`NameOwnerChanged` 并查询当前属主），`After=` 该服务即保证名就绪；
+名丢失触发停止，`TimeoutStartSec=` 内名未出现则启动超时失败。
+`ExecCondition=` 按 systemd.service(5) 语义执行：退出码 1..254 跳过
+启动（unit 保持 inactive，`ConditionResult=no`，job 仍为 done），
+255 或异常退出（含 exec 失败）使 unit 失败。`ConditionPathExists=`
+（含 `!` 取反与 `|` 触发条件）在启动时求值，未满足则跳过；配合 path
+unit 可声明式等待文件出现。`StandardError=null` 将子进程 stderr 重定向
+到 /dev/null。
+
 `WorkingDirectory=~` 解析为目标用户（配置了 `User=` 时为该用户，否则为
 管理器 euid）的 passwd home，而非管理器继承环境中的 `$HOME`；`-` 前缀
 对缺失（ENOENT）或不可进入（EACCES）的目录均不视为致命。

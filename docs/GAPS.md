@@ -21,7 +21,7 @@ systemd 257 及 `vendor/systemd` 固定版本源码（版本记录见
 | `PassEnvironment=` | 系统 scope 下决定哪些管理器变量传入 | 解析并读取，但因上一条整体继承而实际无效果 | 简化 |
 | `$PATH` | 管理器固定值（系统 scope 为 `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin`，用户 scope 可由发行版配置） | 继承管理器自身 `$PATH`，不做固定化 | 缺失 |
 | `$LANG` 及 locale | 管理器配置生成 | 仅继承 | 简化 |
-| `$USER/$LOGNAME/$HOME/$SHELL` | 按运行用户 passwd 生成（含 `User=` 切换后） | 用户 scope 已按管理器 euid 的 passwd 生成（manager.c `unit_build_environment`）；系统 scope 未生成；配置 `User=` 时不按目标用户改写 | 简化 |
+| `$USER/$LOGNAME/$HOME/$SHELL` | 按运行用户 passwd 生成（含 `User=` 切换后） | 已按运行用户 passwd 生成（manager.c `unit_build_environment`，两种 scope 一致）；`User=` 目标用户不存在时仅告警 | — |
 | `$INVOCATION_ID` | 每次调用随机 ID | 未生成 | 缺失 |
 | `$MANAGERPID`（用户 scope） | 管理器 PID | 未生成 | 缺失 |
 | `$SYSTEMD_EXEC_PID` | exec 成功的进程 PID | 未生成 | 缺失 |
@@ -32,13 +32,14 @@ systemd 257 及 `vendor/systemd` 固定版本源码（版本记录见
 | `$RUNTIME_DIRECTORY` 等目录变量、`$CREDENTIALS_DIRECTORY` | 对应 `*Directory=`/`LoadCredential=` 启用时 | 未生成（目录/凭据管理非目标） | 非目标 |
 | `$TERM` | `TTYPath=` 等场景 | 未生成 | 非目标 |
 | `DefaultEnvironment=`、`systemctl set-environment` | 管理器全局环境块 | 未实现；Manager `Environment` 属性恒为空（dbus.c `mgr_prop_environment`） | 缺失 |
-| `%h/%U/%G` 说明符 | 按运行用户解析 | 取管理器进程的 HOME/euid/egid（unit.c `unit_specifier_printf`），`User=` 时不一致 | 简化 |
+| `%h/%U/%G` 说明符 | 按运行用户解析 | 已按运行用户（`User=` 或管理器 euid）的 passwd 条目解析（unit.c `unit_specifier_printf`） | — |
 | 说明符集合 | 完整集（`%a %b %m %H %l %s %v %T %V %C %L %S %E %y %f` 等） | 仅 `%n %p %N %i %j %t %h %U %G %%`；未知说明符按设置警告忽略 | 简化 |
 
 已对齐（不再列为差异）：`Environment=` 加载时展开说明符、`$VAR` 字面
 量、Exec* 参数 `$VAR` 展开、`:`/`@`/`-`/`;` 前缀与多命令串行、
 `WorkingDirectory=` 说明符与 `~`（passwd home，`-` 容忍 ENOENT/EACCES）、
-用户 scope `XDG_RUNTIME_DIR` 传播、`NOTIFY_SOCKET`/`LISTEN_*` 注入。
+用户 scope `XDG_RUNTIME_DIR` 与 `DBUS_SESSION_BUS_ADDRESS` 传播、
+`NOTIFY_SOCKET`/`LISTEN_*` 注入。
 
 ## 2. 依赖与 job 语义（systemd.unit(5)、src/core/transaction.c）
 
@@ -65,9 +66,9 @@ systemd 257 及 `vendor/systemd` 固定版本源码（版本记录见
 | 项 | 标准 systemd | systemd-lite | 类别 |
 | --- | --- | --- | --- |
 | `Type=notify-reload` | reload 时向服务发 SIGHUP 并等 `RELOADING=1/READY=1` | 与 `notify` 同型（config.c `parse_service_kind`）；reload 只跑 ExecReload，不发 SIGHUP、不等待协议 | 简化 |
-| `Type=dbus`（`BusName=`） | 以总线名出现判定就绪 | `BusName=` 警告忽略，无 dbus 型 | 非目标 |
+| `Type=dbus`（`BusName=`） | 以总线名出现判定就绪 | 已实现（dbus.c `bus_unit_watch_name`）；依赖管理器已连上消息总线，无总线时启动超时 | — |
 | `Type=idle` | 延迟到其他 job 完成 | 未列入表，按未知键警告忽略后默认 simple | 缺失 |
-| `ExecCondition=` | 条件命令 | 未知键警告忽略 | 非目标 |
+| `ExecCondition=` | 条件命令 | 已实现（1..254 跳过、255/异常失败）；`SuccessExitStatus=` 仍不支持 | — |
 | `ExitType=cgroup` | 以 cgroup 空判定退出 | 无 cgroup，仅主进程 | 非目标 |
 | `Restart=on-watchdog` | watchdog 超时触发 | 策略解析，但无 watchdog，永不触发 | 非目标 |
 | `on-abnormal` vs `on-abort` | 信号集合不同（abnormal 含 timeout/watchdog/coredump；abort 仅未捕获信号） | 两者均按非正常退出（被信号终止）处理（manager.c `restart_policy_matches`），timeout 不触发 on-abnormal | 简化 |
@@ -82,7 +83,7 @@ systemd 257 及 `vendor/systemd` 固定版本源码（版本记录见
 | `User=/Group=` | 完整凭据切换（initgroups、PAM 可选） | `setgroups(0)+setgid+setuid`（manager.c），无 supplementary groups 按目标用户初始化、无 PAM | 简化 |
 | `SupplementaryGroups=/DynamicUser=` 等 | 支持 | 未知键忽略/非目标 | 非目标 |
 | `UMask=/Nice=/Limit*=/IOScheduling*=/CPUScheduling*=` | 进程属性 | 警告忽略，继承管理器值 | 非目标 |
-| `StandardOutput=/StandardError=` | journal/file/fd 等重定向 | 警告忽略；子进程恒继承管理器 stdio | 非目标 |
+| `StandardOutput=/StandardError=` | journal/file/fd 等重定向 | `StandardError=null` 已实现；其余值警告忽略，子进程继承管理器 stdio | 简化 |
 | `RootDirectory=/RootImage=`、`MountAPIVFS=` | chroot/镜像 | 警告忽略 | 非目标 |
 | 沙箱设置（`PrivateTmp=`、`ProtectSystem=`、`SystemCallFilter=`、`CapabilityBoundingSet=`、`NoNewPrivileges=` 等） | 命名空间/seccomp/caps | 警告忽略，进程不受限 | 非目标 |
 | `OOMPolicy=/OOMScoreAdjust=` | OOM 策略 | 警告忽略 | 非目标 |
@@ -113,7 +114,7 @@ systemd 257 及 `vendor/systemd` 固定版本源码（版本记录见
 
 | 项 | 标准 systemd | systemd-lite | 类别 |
 | --- | --- | --- | --- |
-| 条件/断言（`ConditionPathExists=`、`AssertPathExists=` 等） | 不满足则跳过（condition）或失败（assert） | 警告忽略，恒视为满足；`ConditionResult/AssertResult` 属性恒 true（dbus.c） | 非目标 |
+| 条件/断言（`ConditionPathExists=`、`AssertPathExists=` 等） | 不满足则跳过（condition）或失败（assert） | `ConditionPathExists=` 已实现（含 `!`/`|`）；其余条件与全部断言仍警告忽略、恒视为满足 | 简化 |
 | unit 搜索路径 | 完整优先级表（/etc、/run、/usr、user 各层） | 系统：/etc/systemd/system、/run/systemd/system、/usr/lib/systemd/system；用户：$XDG_CONFIG_HOME/systemd/user、/etc/systemd/user、/usr/lib/systemd/user（manager.c `default_unit_paths`）。缺 /usr/local/lib、/lib 别名层与 `$XDG_RUNTIME_DIR/systemd/user` 等 | 简化 |
 | drop-in | `foo.service.d/*.conf` 与类型级 `service.d/` | 实例级已实现；类型级共享 drop-in 未实现 | 简化 |
 | `.wants/.requires` 目录 | 加载时并入依赖 | 已实现（config.c `unit_load`） | — |
