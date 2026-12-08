@@ -368,30 +368,6 @@ static int parse_command(const char *unit, const char *filename, unsigned line,
                         free(command);
                         return -ENOMEM;
                 }
-                /* Resolve % specifiers in the whole command line, like
-                 * upstream load-time unit_full_printf(); $VAR expansion is
-                 * deferred to spawn. */
-                _cleanup_free_ char *path = NULL;
-                r = unit_specifier_printf(u, command->path, PATH_MAX, &path);
-                if (r < 0) {
-                        log_syntax(unit, LOG_WARNING, filename, line, r,
-                                   "Failed to resolve specifiers in executable path, ignoring: %s", command->path);
-                        free(command->path);
-                        strv_free(command->argv);
-                        free(command);
-                        continue;
-                }
-                free_and_replace(command->path, path);
-                STRV_FOREACH(a, command->argv) {
-                        _cleanup_free_ char *arg = NULL;
-                        r = unit_specifier_printf(u, *a, SIZE_MAX, &arg);
-                        if (r < 0) {
-                                log_syntax(unit, LOG_WARNING, filename, line, r,
-                                           "Failed to resolve specifiers in argument, ignoring: %s", *a);
-                                continue;
-                        }
-                        free_and_replace(*a, arg);
-                }
                 /* Append: execution order must match file order. */
                 Command **tail = list;
                 while (*tail)
@@ -881,6 +857,36 @@ static int parse_one_file(Unit *u, const char *path) {
                             CONFIG_PARSE_WARN, u, NULL);
 }
 
+/* Resolve % specifiers in Exec* command lines after the whole unit
+ * (fragment + drop-ins) is loaded: User= from a drop-in must be visible to
+ * %h/%U/%G, matching upstream's post-load expansion. $VAR expansion stays
+ * deferred to spawn. */
+static void unit_expand_commands(Unit *u) {
+        for (CommandPhase p = 0; p < _PHASE_MAX; p++)
+                for (Command *c = u->commands[p]; c; c = c->next) {
+                        _cleanup_free_ char *path = NULL;
+                        int r;
+
+                        r = unit_specifier_printf(u, c->path, PATH_MAX, &path);
+                        if (r < 0) {
+                                log_warning_errno(r, "%s: failed to resolve specifiers in executable path, ignoring: %s",
+                                                  u->name, c->path);
+                                continue;
+                        }
+                        free_and_replace(c->path, path);
+                        STRV_FOREACH(a, c->argv) {
+                                _cleanup_free_ char *arg = NULL;
+                                r = unit_specifier_printf(u, *a, SIZE_MAX, &arg);
+                                if (r < 0) {
+                                        log_warning_errno(r, "%s: failed to resolve specifiers in argument, ignoring: %s",
+                                                          u->name, *a);
+                                        continue;
+                                }
+                                free_and_replace(*a, arg);
+                        }
+                }
+}
+
 static int find_fragment(Unit *u) {
         STRV_FOREACH(path, u->manager->unit_paths) {
                 _cleanup_free_ char *candidate = NULL;
@@ -959,6 +965,8 @@ int unit_load(Unit *u) {
                 if (r < 0)
                         goto bad;
         }
+
+        unit_expand_commands(u);
 
         r = unit_file_find_dropin_paths(NULL, u->manager->unit_paths, NULL,
                                         ".wants", NULL, u->name, NULL, &dropins);

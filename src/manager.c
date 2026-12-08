@@ -283,21 +283,30 @@ static char **unit_build_environment(Unit *u) {
         }
 
         /* systemd.exec(5) "Environment Variables Set or Propagated by the
-         * Service Manager": identity variables come from the passwd entry of
-         * the user the process runs as (User=, else the manager's euid),
-         * regardless of what the inherited environment carries. Unit
-         * Environment=/EnvironmentFile= assignments above keep precedence. */
+         * Service Manager": identity variables are generated from the passwd
+         * entry of the user the process runs as (User=, else the manager's
+         * euid), but the manager's own environment block takes precedence
+         * over generated values (source order in systemd.exec(5)), and unit
+         * Environment=/EnvironmentFile= assignments take precedence over
+         * both. */
         struct passwd *pw = u->user ? getpwnam(u->user) : getpwuid(geteuid());
         if (u->user && !pw)
                 log_warning("Cannot resolve passwd entry for user '%s', not setting $USER/$LOGNAME/$HOME/$SHELL.", u->user);
         if (pw) {
+                /* With User= the generated identity describes the target
+                 * user and wins over the manager's inherited environment;
+                 * without User= the inherited value (if any) wins. */
                 if ((pw->pw_name && !strv_env_get(env, "USER") &&
+                     (u->user || !secure_getenv("USER")) &&
                      strv_extendf(&env, "USER=%s", pw->pw_name) < 0) ||
                     (pw->pw_name && !strv_env_get(env, "LOGNAME") &&
+                     (u->user || !secure_getenv("LOGNAME")) &&
                      strv_extendf(&env, "LOGNAME=%s", pw->pw_name) < 0) ||
                     (pw->pw_dir && !strv_env_get(env, "HOME") &&
+                     (u->user || !secure_getenv("HOME")) &&
                      strv_extendf(&env, "HOME=%s", pw->pw_dir) < 0) ||
                     (pw->pw_shell && !strv_env_get(env, "SHELL") &&
+                     (u->user || !secure_getenv("SHELL")) &&
                      strv_extendf(&env, "SHELL=%s", pw->pw_shell) < 0))
                         return NULL;
         }

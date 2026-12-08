@@ -25,9 +25,11 @@ Exec* 命令行参数上；可执行路径的 `:` 前缀禁用整条命令行的
 
 用户 scope 下管理器按 systemd.exec(5) "Environment Variables Set or
 Propagated by the Service Manager" 传播 `XDG_RUNTIME_DIR`，并按自身
-passwd 条目生成 `USER`/`LOGNAME`/`HOME`/`SHELL`（不信任继承环境中的同名
-值）；unit 的 `Environment=`/`EnvironmentFile=` 优先于这些生成值，
-`UnsetEnvironment=` 仍可将其移除。`NOTIFY_SOCKET` 与
+passwd 条目生成 `USER`/`LOGNAME`/`HOME`/`SHELL`。优先级遵循该节的来源
+顺序：unit 的 `Environment=`/`EnvironmentFile=` > 管理器自身环境块 >
+passwd 生成值；即启动管理器时传入的 `USER=`/`HOME=` 等会原样传给未配置
+`User=` 的服务（`docker run -e USER=...` 可用），配置 `User=` 时按目标
+用户生成并覆盖继承值。`UnsetEnvironment=` 仍可将其移除。`NOTIFY_SOCKET` 与
 `LISTEN_FDS`/`LISTEN_PID`/`LISTEN_FDNAMES` 照常注入。其余管理器生成变量
 （`INVOCATION_ID`、`MANAGERPID`、`JOURNAL_STREAM`、watchdog、目录类等）
 尚未实现；两种 scope 目前都整体继承管理器自身环境，系统 scope 的
@@ -38,6 +40,10 @@ passwd 条目生成 `USER`/`LOGNAME`/`HOME`/`SHELL`（不信任继承环境中�
 管理器 euid 的条目；两种 scope 一致。用户 scope 另注入
 `DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus`（unit 显式
 赋值优先）。
+
+Exec* 命令行的 `%` 说明符在整个 unit（fragment 与全部 drop-in）加载
+完成后展开，drop-in 提供的 `User=` 对 `%h`/`%U`/`%G` 可见；`$VAR`
+展开仍发生在 spawn 时。
 
 `Type=dbus` 与 `BusName=` 已实现：服务就绪以总线名出现为准（监听
 `NameOwnerChanged` 并查询当前属主），`After=` 该服务即保证名就绪；

@@ -21,7 +21,7 @@ systemd 257 及 `vendor/systemd` 固定版本源码（版本记录见
 | `PassEnvironment=` | 系统 scope 下决定哪些管理器变量传入 | 解析并读取，但因上一条整体继承而实际无效果 | 简化 |
 | `$PATH` | 管理器固定值（系统 scope 为 `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin`，用户 scope 可由发行版配置） | 继承管理器自身 `$PATH`，不做固定化 | 缺失 |
 | `$LANG` 及 locale | 管理器配置生成 | 仅继承 | 简化 |
-| `$USER/$LOGNAME/$HOME/$SHELL` | 按运行用户 passwd 生成（含 `User=` 切换后） | 已按运行用户 passwd 生成（manager.c `unit_build_environment`，两种 scope 一致）；`User=` 目标用户不存在时仅告警 | — |
+| `$USER/$LOGNAME/$HOME/$SHELL` | 按运行用户 passwd 生成（含 `User=` 切换后），管理器环境块优先 | 已对齐：unit 赋值 > 管理器环境 > passwd 生成；`User=` 时按目标用户生成并覆盖继承值（manager.c `unit_build_environment`） | — |
 | `$INVOCATION_ID` | 每次调用随机 ID | 未生成 | 缺失 |
 | `$MANAGERPID`（用户 scope） | 管理器 PID | 未生成 | 缺失 |
 | `$SYSTEMD_EXEC_PID` | exec 成功的进程 PID | 未生成 | 缺失 |

@@ -59,21 +59,26 @@ printf '%s\n' \
     "ExecStop=/bin/sh -c 'printf stopped >$root/stopped'" \
     >"$units/demo.service"
 # systemd.exec(5) "Environment Variables Set or Propagated by the Service
-# Manager": the user manager generates $USER/$LOGNAME/$HOME/$SHELL from the
-# passwd database and propagates $XDG_RUNTIME_DIR, independent of whatever
-# its own environment happens to carry.
+# Manager": the user manager propagates $XDG_RUNTIME_DIR and the session bus
+# address, and generates $USER/$LOGNAME/$HOME/$SHELL from passwd only when
+# its own environment does not already carry them (manager environment
+# precedence, see the inherited-identity unit below).
 printf '%s\n' '[Service]' 'Type=oneshot' \
     "ExecStart=/bin/sh -c 'printf \"USER=[%%s] LOGNAME=[%%s] HOME=[%%s] SHELL=[%%s] XRD=[%%s] DBA=[%%s]\\n\" \"\$USER\" \"\$LOGNAME\" \"\$HOME\" \"\$SHELL\" \"\$XDG_RUNTIME_DIR\" \"\$DBUS_SESSION_BUS_ADDRESS\" >$root/uenv.out'" \
     >"$units/uenv.service"
+# Inherited identity wins over passwd generation (upstream source order).
+printf '%s\n' '[Service]' 'Type=oneshot' \
+    "ExecStart=/bin/sh -c 'printf \"USER=[%%s] HOME=[%%s]\\n\" \"\$USER\" \"\$HOME\" >$root/uenv-inherit.out'" \
+    >"$units/uenv-inherit.service"
 # Unit Environment= wins over the manager-generated identity variables.
 printf '%s\n' '[Service]' 'Type=oneshot' \
     'Environment=HOME=/unit-wins' \
     "ExecStart=/bin/sh -c 'printf \"HOME=[%%s] USER=[%%s]\\n\" \"\$HOME\" \"\$USER\" >$root/uenv2.out'" \
     >"$units/uenv-override.service"
-# WorkingDirectory=~ resolves to the passwd home the manager puts in $HOME,
-# not to the (deliberately hostile) inherited manager environment. A
-# private mount namespace lets us bind a writable directory over the real
-# home, which is often inaccessible inside the user namespace.
+# WorkingDirectory=~ resolves to the passwd home of the running user, not
+# to the sentinel $HOME in the manager environment. A private mount
+# namespace lets us bind a writable directory over the real home, which is
+# often inaccessible inside the user namespace.
 pw_home=$(getent passwd "$(id -u)" | cut -d: -f6)
 tilde_ok=1
 if [[ "${SL_IN_NS:-}" = 1 && "${SL_TILDE_NS:-}" != 1 ]]; then
@@ -123,9 +128,9 @@ cat >"$root/broker.conf" <<EOF
 </busconfig>
 EOF
 # The launcher connects to the scope's systemd private socket on startup.
-# Deliberately hostile inherited environment: the manager must still
-# generate the identity variables from passwd, not trust these values.
-USER=bogus LOGNAME=bogus HOME=/nonexistent-home SHELL=/nonexistent-shell \
+# Sentinel identity in the manager environment: inherited values must be
+# propagated as-is (upstream manager-environment precedence).
+USER=sentinel-user LOGNAME=sentinel-user HOME="$root/sentinel-home" SHELL=/sentinel-shell \
     "$binary" --user --test-mode >"$root/daemon.log" 2>&1 &
 daemon_pid=$!
 for _ in $(seq 1 100); do
@@ -175,30 +180,33 @@ wait_state() {
 
 wait_state demo.service active
 sc status demo.service | grep -q 'M4 user demo'
-# Identity variables come from the passwd entry of the manager's uid.
-pw_shell=$(getent passwd "$(id -u)" | cut -d: -f7)
+# Identity variables: the inherited sentinel values win over passwd.
 sc start uenv.service
 for _ in $(seq 1 50); do [[ -e "$root/uenv.out" ]] && break; sleep 0.1; done
-grep -q 'USER=\[root\]' "$root/uenv.out"
-grep -q 'LOGNAME=\[root\]' "$root/uenv.out"
-grep -q 'HOME=\[/root\]' "$root/uenv.out"
-grep -q "SHELL=\\[$pw_shell\\]" "$root/uenv.out"
+grep -q 'USER=\[sentinel-user\]' "$root/uenv.out"
+grep -q 'LOGNAME=\[sentinel-user\]' "$root/uenv.out"
+grep -q "HOME=\\[$root/sentinel-home\\]" "$root/uenv.out"
+grep -q 'SHELL=\[/sentinel-shell\]' "$root/uenv.out"
 grep -q "XRD=\\[$XDG_RUNTIME_DIR\\]" "$root/uenv.out"
 # The user manager propagates the session bus address (systemd.exec(5)).
 grep -q "DBA=\\[unix:path=$XDG_RUNTIME_DIR/bus\\]" "$root/uenv.out"
+sc start uenv-inherit.service
+for _ in $(seq 1 50); do [[ -e "$root/uenv-inherit.out" ]] && break; sleep 0.1; done
+grep -q 'USER=\[sentinel-user\]' "$root/uenv-inherit.out"
+grep -q "HOME=\\[$root/sentinel-home\\]" "$root/uenv-inherit.out"
 sc start uenv-override.service
 for _ in $(seq 1 50); do [[ -e "$root/uenv2.out" ]] && break; sleep 0.1; done
 grep -q 'HOME=\[/unit-wins\]' "$root/uenv2.out"
-grep -q 'USER=\[root\]' "$root/uenv2.out"
+grep -q 'USER=\[sentinel-user\]' "$root/uenv2.out"
 sc start tilde.service
 for _ in $(seq 1 50); do [[ -e "$root/tilde.out" ]] && break; sleep 0.1; done
 if [[ $tilde_ok = 1 ]]; then
     test "$(cat "$root/tilde.out")" = "$pw_home"
 else
-    # Fallback path: at minimum "~" must not resolve to the hostile $HOME
+    # Fallback path: at minimum "~" must not resolve to the sentinel $HOME
     # and the "-" prefix must keep an inaccessible home non-fatal.
     test -e "$root/tilde.out"
-    test "$(cat "$root/tilde.out")" != /nonexistent-home
+    test "$(cat "$root/tilde.out")" != "$root/sentinel-home"
 fi
 sc show demo.service -p ActiveState -p SubState -p MainPID | grep -q 'ActiveState=active'
 sc show demo.service -p FragmentPath | grep -q "$units/demo.service"

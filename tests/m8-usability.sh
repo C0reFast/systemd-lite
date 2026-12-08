@@ -100,7 +100,25 @@ printf '%s\n' '[Service]' 'Type=oneshot' 'RemainAfterExit=yes' 'StandardError=nu
     "ExecStart=/bin/sh -c 'echo visible; echo hidden >&2'" \
     >"$units/stderr-null.service"
 
-printf '%s\n' '[Unit]' 'Wants=cond-ok.service execcond-ok.service userenv.service stderr-null.service' \
+# --- Inherited identity wins over passwd generation --------------------------
+# The manager is started with USER/HOME/LOGNAME/SHELL set to sentinel values
+# (see daemon launch below); services without User= must see those values,
+# matching upstream's manager-environment precedence.
+printf '%s\n' '[Service]' 'Type=oneshot' 'RemainAfterExit=yes' \
+    "ExecStart=/bin/sh -c 'printf \"USER=[%%s] HOME=[%%s] LOGNAME=[%%s] SHELL=[%%s]\\n\" \"\$USER\" \"\$HOME\" \"\$LOGNAME\" \"\$SHELL\" >$root/inherit.out'" \
+    >"$units/inherit.service"
+
+# --- Exec* specifiers resolve after drop-ins ---------------------------------
+# fragment has no User=; the drop-in supplies it. %h in ExecStart must expand
+# to the drop-in user's home, not the manager's.
+printf '%s\n' '[Service]' 'Type=oneshot' 'RemainAfterExit=yes' \
+    "ExecStart=/bin/sh -c 'printf \"H=[%%s]\\n\" \"\$1\" >$root/dropin.out' sh %h" \
+    >"$units/dropin-user.service"
+mkdir -p "$units/dropin-user.service.d"
+printf '%s\n' '[Service]' "User=$pw_name" \
+    >"$units/dropin-user.service.d/user.conf"
+
+printf '%s\n' '[Unit]' 'Wants=cond-ok.service execcond-ok.service userenv.service stderr-null.service inherit.service dropin-user.service' \
     >"$units/default.target"
 
 # System-scope message bus for Type=dbus: dbus-broker on the standard
@@ -169,7 +187,10 @@ printf '%s\n' '[Service]' 'Type=dbus' 'BusName=org.example.SlNever' 'TimeoutStar
     'ExecStart=/bin/sleep 300' \
     >"$units/osd-never.service"
 
-HOME="$root/home" "$binary" --test-mode --unit-path="$units" >"$root/daemon.log" 2>&1 &
+# Sentinel identity in the manager environment: inherited values must win
+# over passwd generation for units without User= (upstream precedence).
+USER=sentinel-user LOGNAME=sentinel-user HOME="$root/home" SHELL=/sentinel-shell \
+    "$binary" --test-mode --unit-path="$units" >"$root/daemon.log" 2>&1 &
 daemon_pid=$!
 for _ in $(seq 1 100); do [[ -S /run/systemd/private ]] && break; sleep 0.1; done
 test -S /run/systemd/private
@@ -216,6 +237,17 @@ grep -q visible "$root/daemon.log"
 if grep -q hidden "$root/daemon.log"; then
     echo "StandardError=null must silence stderr" >&2; exit 1
 fi
+
+wait_state inherit.service active
+wait_for 50 "$root/inherit.out"
+grep -q 'USER=\[sentinel-user\]' "$root/inherit.out"
+grep -q 'LOGNAME=\[sentinel-user\]' "$root/inherit.out"
+grep -q "HOME=\\[$root/home\\]" "$root/inherit.out"
+grep -q 'SHELL=\[/sentinel-shell\]' "$root/inherit.out"
+
+wait_state dropin-user.service active
+wait_for 50 "$root/dropin.out"
+grep -q "H=\\[$pw_home\\]" "$root/dropin.out"
 
 # Type=dbus: the dependent unit only runs once the name is owned.
 sc start osd-dep.service
