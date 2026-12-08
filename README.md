@@ -4,7 +4,8 @@
 container）。它提供未经修改的 `systemctl` 和 `systemctl --user` 所需的
 systemd 进程管理子集；它不是完整的 systemd 替代品。
 
-仓库规则见 `AGENTS.md`，协议与验收契约见 `docs/COMPATIBILITY.md`。
+仓库规则见 `AGENTS.md`，协议与验收契约见 `docs/COMPATIBILITY.md`，
+与标准 systemd 的逐项行为差异见 `docs/GAPS.md`。
 各发行版（Alma、Rocky、Debian）的 Dockerfile 示例见 `examples/`。
 
 ## 构建
@@ -37,11 +38,12 @@ apt-get install gcc meson ninja-build gperf python3 gawk binutils libc6-dev
 
 黑盒测试（`meson test`）另需发行版的 `systemd`（systemctl/busctl 客户端）
 与 `dbus-broker`；Debian/Ubuntu 的用户 scope 测试还需 `dbus-user-session`。
-测试用 `unshare` 建非特权命名空间，在 Docker 里跑需
+测试用 `unshare` 建非特权命名空间，在 Docker 中运行需
 `--security-opt seccomp=unconfined --security-opt systempaths=unconfined`
-（或 `--privileged`）。已在 AlmaLinux 9（gcc 11 / glibc 2.34 / meson 0.63）、
-Debian 12（gcc 12 / glibc 2.36 / meson 1.0）、Ubuntu 22.04（gcc 11 /
-glibc 2.35 / meson 0.61）与 RHEL 10 宿主上验证全部 10 项测试通过。
+（或 `--privileged`）。发布验证覆盖 AlmaLinux 9（gcc 11 / glibc 2.34 /
+meson 0.63）、Debian 12（gcc 12 / glibc 2.36 / meson 1.0）、Ubuntu 22.04
+（gcc 11 / glibc 2.35 / meson 0.61）与 AlmaLinux 10 / RHEL 10
+（systemd 257 客户端），全部测试套件通过。
 
 ## 运行
 
@@ -52,7 +54,7 @@ glibc 2.35 / meson 0.61）与 RHEL 10 宿主上验证全部 10 项测试通过�
 # 用户 scope，同一个二进制
 XDG_RUNTIME_DIR=/run/user/$UID /usr/lib/systemd-lite --user
 
-# 非特权的本地冒烟运行（非 PID 1）
+# 非特权冒烟运行（非 PID 1）
 systemd-lite --test-mode --unit-path=/path/to/units
 ```
 
@@ -72,14 +74,14 @@ ENTRYPOINT ["/usr/bin/systemd-lite"]
 ```
 
 启动时管理器会初始化空的 `/etc/machine-id`（没有 machine ID 时
-dbus-broker 拒绝启动），以真正的 socket 激活方式拉起发行版自带的
+dbus-broker 拒绝启动），以真正的 socket 激活方式启动发行版自带的
 `dbus.socket` / `dbus.service`，并支持
 `systemctl enable`/`disable`（`EnableUnitFiles`/`DisableUnitFiles`）。
 
 ### 容器里的用户 scope
 
-容器里没有 PAM/logind，不会自动创建用户会话；在用户 manager 运行、且每个
-客户端 shell 都设置了 `XDG_RUNTIME_DIR` 之前，`systemctl --user` 会一直报
+容器里没有 PAM/logind，不会自动创建用户会话；在用户管理器运行、且每个
+客户端 shell 都设置了 `XDG_RUNTIME_DIR` 之前，`systemctl --user` 会持续报
 "Failed to connect to bus"。以 root 执行：
 
 ```sh
@@ -98,8 +100,8 @@ systemctl --user status
 systemctl --user enable --now myservice.service
 ```
 
-用户 manager 会在 `$XDG_RUNTIME_DIR/bus` 上拉起自己的 dbus-broker
-（`%t` 展开为 `XDG_RUNTIME_DIR`），因此 `busctl --user` 也能用。
+用户管理器会在 `$XDG_RUNTIME_DIR/bus` 上启动专属的 dbus-broker
+（`%t` 展开为 `XDG_RUNTIME_DIR`），因此 `busctl --user` 同样可用。
 
 在没有 `runuser`/`su`/`setpriv` 的镜像上（例如 AlmaLinux 10 最小镜像），
 可用任何等价机制降权，例如：
@@ -126,8 +128,8 @@ ENTRYPOINT ["/usr/bin/systemd-lite"]
 
 `XDG_RUNTIME_DIR` 未设置时，管理器与自带 CLI 按同一规则推导：优先
 `/run/user/<uid>`（可创建且属主正确时），否则回退到
-`$HOME/.local/state/systemd-lite/runtime`。因此裸 `systemd-lite` 启动后，
-`systemd-lite show/start/stop ...` 等自带命令开箱即用，用户 unit 搜索路径
+`$HOME/.local/state/systemd-lite/runtime`。因此直接运行 `systemd-lite`
+后，`systemd-lite show/start/stop ...` 等自带命令即可使用，用户 unit 搜索路径
 （`~/.config/systemd/user`、`/etc/systemd/user`、`/usr/lib/systemd/user`）
 生效。显式 `--test-mode`/`--unit-path`/`SYSTEMD_LITE_RUNTIME` 仍保持系统
 scope，供测试与嵌入场景使用。
@@ -155,12 +157,15 @@ scope，供测试与嵌入场景使用。
   （simple/exec/forking/notify/oneshot、钩子、重启、超时、环境变量、
   工作目录、`ExecReload` 与 `RELOADING=1`/`READY=1` 自 reload）、
   依赖排序与 `Conflicts`、孤儿进程回收、SIGTERM 关机。
+- `m1-specifiers`：`Environment=`/Exec*/`WorkingDirectory=` 的 `%`
+  说明符展开、`$VAR` 字面量与命令行展开边界、`:` 前缀语义。
 - `m2-dbus`：Manager/Unit API、`GetAll("")`、not-found 语义、
   `UnknownMethod` 回退。
 - `m3-activation`：socket 激活（`LISTEN_FDS`/`LISTEN_PID`）、通过
   `systemd-notify` 的 `sd_notify`、target 事务。
 - `m4-user`：`--user` scope，在 `$XDG_RUNTIME_DIR/bus` 上运行真实的
-  dbus-broker。
+  dbus-broker；管理器生成的 `USER`/`LOGNAME`/`HOME`/`SHELL`/
+  `XDG_RUNTIME_DIR` 与 `WorkingDirectory=~` 的 passwd 解析。
 - `m5-timer-path`：单调/日历定时器、`Persistent=` 借助 stamp 文件补触发
   （`/var/lib/systemd/timers`，stop 时删除）、`PathExists`、
   `PathChanged`、`DirectoryNotEmpty`。
@@ -168,7 +173,7 @@ scope，供测试与嵌入场景使用。
   `WantedBy=`、`RequiredBy=`、`Also=`、`DefaultInstance=`，以及
   `Service.Sockets=` 直接启动时的 fd 继承。
 - `m7-socket-boot`：多个 socket 绑定同一个 notify 服务的冷启动，且加载
-  顺序刻意让服务先于其 socket 被扫描；服务必须在启动时继承全部监听 fd。
+  顺序构造为服务先于其 socket 被扫描；服务必须在启动时继承全部监听 fd。
   同时覆盖回归：`READY=1` 先于 exec 确认到达时，不得给已运行的服务重挂
   启动超时。
 
@@ -183,7 +188,7 @@ scope，供测试与嵌入场景使用。
 tests/matrix-container.sh build/src/systemd-lite   # AlmaLinux 9 (252) + 10 (257) 客户端
 tests/pid1-container.sh   build/src/systemd-lite   # 真实 PID 1 冷启动 + 关机
 tests/container-bus.sh    build/src/systemd-lite   # machine-id、dbus-broker 激活、
-                                                   # enable/disable、非特权用户 manager + 用户总线
+                                                   # enable/disable、非特权用户管理器 + 用户总线
 tests/container-user.sh   build/src/systemd-lite   # USER 镜像：非 root 自动用户 scope、
                                                    # 运行时目录回退，以及可写 /run 下的用户总线
 ```

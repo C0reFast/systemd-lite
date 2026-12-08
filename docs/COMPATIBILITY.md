@@ -11,9 +11,35 @@ simple、exec、forking、notify、oneshot 执行方式；有序的 start/stop �
 重启策略；start/stop 超时；环境变量；工作目录。依赖覆盖 After、Before、
 Requires、Wants、Conflicts。
 
-cgroup、命名空间、挂载、设备管理、网络配置、宿主时钟/主机名管理、reboot
+cgroup、命名空间、挂载、设备管理、网络配置、主机时钟/主机名管理、reboot
 系统调用、polkit、SELinux、PAM 均不在范围内。解析到非目标设置时输出一条
 警告，unit 仍保持可加载。不模拟任何资源控制器或 cgroup 进程枚举。
+
+说明符与环境变量展开遵循 systemd.exec(5)/systemd.service(5)：
+`Environment=`、`WorkingDirectory=`、Exec* 命令行及依赖名、`Sockets=`、
+`Listen*=` 在加载时展开 `%` 说明符（支持 `%n %p %N %i %j %t %h %U %G`，
+`%%` 转义为 `%`）；无法解析的说明符按设置项警告并忽略。`Environment=` 与
+`EnvironmentFile=` 中的 `$VAR` 保持字面量，`$VAR`/`${VAR}` 展开只发生在
+Exec* 命令行参数上；可执行路径的 `:` 前缀禁用整条命令行的变量展开，
+`@` 前缀设置独立 argv[0]。`show -p Environment` 报告展开后的赋值。
+
+用户 scope 下管理器按 systemd.exec(5) "Environment Variables Set or
+Propagated by the Service Manager" 传播 `XDG_RUNTIME_DIR`，并按自身
+passwd 条目生成 `USER`/`LOGNAME`/`HOME`/`SHELL`（不信任继承环境中的同名
+值）；unit 的 `Environment=`/`EnvironmentFile=` 优先于这些生成值，
+`UnsetEnvironment=` 仍可将其移除。`NOTIFY_SOCKET` 与
+`LISTEN_FDS`/`LISTEN_PID`/`LISTEN_FDNAMES` 照常注入。其余管理器生成变量
+（`INVOCATION_ID`、`MANAGERPID`、`JOURNAL_STREAM`、watchdog、目录类等）
+尚未实现；两种 scope 目前都整体继承管理器自身环境，系统 scope 的
+白名单继承（使 `PassEnvironment=` 真正生效）亦为已知差距。
+
+`WorkingDirectory=~` 解析为目标用户（配置了 `User=` 时为该用户，否则为
+管理器 euid）的 passwd home，而非管理器继承环境中的 `$HOME`；`-` 前缀
+对缺失（ENOENT）或不可进入（EACCES）的目录均不视为致命。
+
+与标准 systemd 的逐项行为差异（含代码位置与验证依据）见
+[GAPS.md](GAPS.md)。本文件只描述已实现的契约；尚未对齐的部分记录于
+GAPS.md，对齐后从该清单移除并在此增补。
 
 ## Manager API
 
@@ -80,7 +106,7 @@ socket。
 
 没有 logind/PAM 集成：只有以该用户身份、并将 `XDG_RUNTIME_DIR` 指向该
 用户拥有的目录（0700 权限，惯例为 `/run/user/<uid>`）显式启动用户
-manager 时，用户会话才存在。客户端必须导出同一个 `XDG_RUNTIME_DIR`；
+管理器时，用户会话才存在。客户端必须导出同一个 `XDG_RUNTIME_DIR`；
 unit 文件中的 `%t` 展开为该值。系统 scope 下管理器在启动时初始化空的
 `/etc/machine-id`，因为没有 machine ID 时 dbus-broker 拒绝启动。
 
