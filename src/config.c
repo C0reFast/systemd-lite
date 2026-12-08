@@ -162,6 +162,7 @@ static int parse_dependencies(const char *unit, const char *filename, unsigned l
 static int parse_environment_setting(const char *unit, const char *filename, unsigned line,
                                      const char *section, unsigned section_line, const char *lvalue,
                                      int ltype, const char *rvalue, void *data, void *userdata) {
+        Unit *u = ASSERT_PTR(userdata);
         char ***env = ASSERT_PTR(data);
 
         if (isempty(rvalue)) {
@@ -170,6 +171,7 @@ static int parse_environment_setting(const char *unit, const char *filename, uns
         }
         for (const char *p = rvalue;;) {
                 _cleanup_free_ char *word = NULL;
+                _cleanup_free_ char *expanded = NULL;
                 int r;
 
                 r = extract_first_word(&p, &word, NULL, EXTRACT_CUNESCAPE|EXTRACT_UNQUOTE);
@@ -179,11 +181,19 @@ static int parse_environment_setting(const char *unit, const char *filename, uns
                         log_syntax(unit, LOG_WARNING, filename, line, r, "Invalid environment list, ignoring: %s", rvalue);
                         break;
                 }
-                if (!env_assignment_is_valid(word)) {
+                /* systemd.exec(5): specifier expansion is performed on
+                 * Environment= assignments; $VAR stays literal. */
+                r = unit_specifier_printf(u, word, SIZE_MAX, &expanded);
+                if (r < 0) {
+                        log_syntax(unit, LOG_WARNING, filename, line, r,
+                                   "Failed to resolve specifiers, ignoring: %s", word);
+                        continue;
+                }
+                if (!env_assignment_is_valid(expanded)) {
                         log_syntax(unit, LOG_WARNING, filename, line, 0, "Invalid environment assignment, ignoring: %s", word);
                         continue;
                 }
-                if (strv_env_replace_consume(env, TAKE_PTR(word)) < 0)
+                if (strv_env_replace_consume(env, TAKE_PTR(expanded)) < 0)
                         return -ENOMEM;
         }
         return 0;
@@ -358,6 +368,30 @@ static int parse_command(const char *unit, const char *filename, unsigned line,
                         free(command);
                         return -ENOMEM;
                 }
+                /* Resolve % specifiers in the whole command line, like
+                 * upstream load-time unit_full_printf(); $VAR expansion is
+                 * deferred to spawn. */
+                _cleanup_free_ char *path = NULL;
+                r = unit_specifier_printf(u, command->path, PATH_MAX, &path);
+                if (r < 0) {
+                        log_syntax(unit, LOG_WARNING, filename, line, r,
+                                   "Failed to resolve specifiers in executable path, ignoring: %s", command->path);
+                        free(command->path);
+                        strv_free(command->argv);
+                        free(command);
+                        continue;
+                }
+                free_and_replace(command->path, path);
+                STRV_FOREACH(a, command->argv) {
+                        _cleanup_free_ char *arg = NULL;
+                        r = unit_specifier_printf(u, *a, SIZE_MAX, &arg);
+                        if (r < 0) {
+                                log_syntax(unit, LOG_WARNING, filename, line, r,
+                                           "Failed to resolve specifiers in argument, ignoring: %s", *a);
+                                continue;
+                        }
+                        free_and_replace(*a, arg);
+                }
                 /* Append: execution order must match file order. */
                 Command **tail = list;
                 while (*tail)
@@ -422,6 +456,7 @@ static int parse_working_directory(const char *unit, const char *filename, unsig
                                    int ltype, const char *rvalue, void *data, void *userdata) {
         Unit *u = ASSERT_PTR(userdata);
         bool missing_ok = false;
+        int r;
 
         if (isempty(rvalue)) {
                 u->working_directory = mfree(u->working_directory);
@@ -436,7 +471,14 @@ static int parse_working_directory(const char *unit, const char *filename, unsig
                 log_syntax(unit, LOG_WARNING, filename, line, 0, "WorkingDirectory= must be absolute, ignoring: %s", rvalue);
                 return 0;
         }
-        if (free_and_strdup(&u->working_directory, rvalue) < 0)
+        _cleanup_free_ char *expanded = NULL;
+        r = unit_specifier_printf(u, rvalue, PATH_MAX, &expanded);
+        if (r < 0) {
+                log_syntax(unit, LOG_WARNING, filename, line, r,
+                           "Failed to resolve specifiers in WorkingDirectory=, ignoring: %s", rvalue);
+                return 0;
+        }
+        if (free_and_strdup(&u->working_directory, expanded) < 0)
                 return -ENOMEM;
         u->working_directory_missing_ok = missing_ok;
         return 0;

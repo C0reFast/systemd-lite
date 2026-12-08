@@ -258,7 +258,7 @@ void unit_mark_failed(Unit *u, const char *result) {
 /* --- process supervision -------------------------------------------------- */
 
 static char **unit_build_environment(Unit *u) {
-        _cleanup_strv_free_ char **env = NULL, **expanded = NULL;
+        _cleanup_strv_free_ char **env = NULL;
 
         if (strv_extend_strv(&env, u->environment, true) < 0)
                 return NULL;
@@ -281,28 +281,44 @@ static char **unit_build_environment(Unit *u) {
                 if (v && strv_extendf(&env, "%s=%s", *name, v) < 0)
                         return NULL;
         }
+
+        /* systemd.exec(5) "Environment Variables Set or Propagated by the
+         * Service Manager": the user manager propagates $XDG_RUNTIME_DIR and
+         * generates $USER/$LOGNAME/$HOME/$SHELL from its own passwd entry,
+         * regardless of what its inherited environment carries. Unit
+         * Environment=/EnvironmentFile= assignments above keep precedence. */
+        if (u->manager->user_mode) {
+                if (!strv_env_get(env, "XDG_RUNTIME_DIR")) {
+                        const char *xrd = getenv("XDG_RUNTIME_DIR");
+                        if (xrd && strv_extendf(&env, "XDG_RUNTIME_DIR=%s", xrd) < 0)
+                                return NULL;
+                }
+                struct passwd *pw = getpwuid(geteuid());
+                if (pw) {
+                        if ((pw->pw_name && !strv_env_get(env, "USER") &&
+                             strv_extendf(&env, "USER=%s", pw->pw_name) < 0) ||
+                            (pw->pw_name && !strv_env_get(env, "LOGNAME") &&
+                             strv_extendf(&env, "LOGNAME=%s", pw->pw_name) < 0) ||
+                            (pw->pw_dir && !strv_env_get(env, "HOME") &&
+                             strv_extendf(&env, "HOME=%s", pw->pw_dir) < 0) ||
+                            (pw->pw_shell && !strv_env_get(env, "SHELL") &&
+                             strv_extendf(&env, "SHELL=%s", pw->pw_shell) < 0))
+                                return NULL;
+                } else
+                        log_warning_errno(errno, "Cannot resolve passwd entry for uid " UID_FMT ", not setting $USER/$LOGNAME/$HOME/$SHELL.", geteuid());
+        }
+
         STRV_FOREACH(name, u->unset_environment)
                 strv_env_unset(env, *name);
 
-        /* Expand $VAR / ${VAR} in the configured assignments themselves. */
-        STRV_FOREACH(e, env) {
-                _cleanup_free_ char *copy = NULL;
-                if (replace_env(*e, env, REPLACE_ENV_ALLOW_BRACELESS, &copy) < 0) {
-                        copy = strdup(*e);
-                        if (!copy)
-                                return NULL;
-                }
-                if (strv_consume(&expanded, TAKE_PTR(copy)) < 0)
+        /* systemd.exec(5): assignments keep $VAR literal; expansion happens
+         * only on Exec* command lines (replace_env_argv at spawn). */
+        if (!env) {
+                env = new0(char*, 1);
+                if (!env)
                         return NULL;
         }
-
-        /* An empty configured environment is valid and distinct from OOM. */
-        if (!expanded) {
-                expanded = new0(char*, 1);
-                if (!expanded)
-                        return NULL;
-        }
-        return TAKE_PTR(expanded);
+        return TAKE_PTR(env);
 }
 
 static int unit_child_handler(sd_event_source *s, const siginfo_t *si, void *userdata) {
@@ -442,14 +458,11 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
                                 child_fail(exec_write_fd);
                 }
 
-                if (u->working_directory) {
-                        const char *wd = u->working_directory;
-                        if (streq(wd, "~"))
-                                wd = getenv("HOME") ?: "/";
-                        if (chdir(wd) < 0 && !(u->working_directory_missing_ok && errno == ENOENT))
-                                child_fail(exec_write_fd);
-                }
-
+                /* Resolve credentials before chdir: WorkingDirectory=~ is
+                 * the home of the user the process will run as, taken from
+                 * passwd (systemd.exec(5)), never from the manager's own
+                 * inherited $HOME. */
+                const char *creds_home = NULL;
                 if (u->user || u->group) {
                         gid_t gid = getgid();
                         uid_t uid = getuid();
@@ -464,10 +477,24 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
                                 if (!pw)
                                         child_fail(exec_write_fd);
                                 uid = pw->pw_uid;
+                                creds_home = pw->pw_dir;
                                 if (!u->group)
                                         gid = pw->pw_gid;
                         }
                         if (maybe_setgroups(0, NULL) < 0 || setgid(gid) < 0 || setuid(uid) < 0)
+                                child_fail(exec_write_fd);
+                }
+
+                if (u->working_directory) {
+                        const char *wd = u->working_directory;
+                        if (streq(wd, "~")) {
+                                if (!creds_home) {
+                                        struct passwd *pw = getpwuid(geteuid());
+                                        creds_home = pw ? pw->pw_dir : NULL;
+                                }
+                                wd = creds_home ?: "/";
+                        }
+                        if (chdir(wd) < 0 && !(u->working_directory_missing_ok && IN_SET(errno, ENOENT, EACCES)))
                                 child_fail(exec_write_fd);
                 }
 
@@ -556,6 +583,14 @@ int unit_spawn_next(Unit *u, CommandPhase phase) {
         r = unit_spawn(u, c, phase, phase == PHASE_START);
         if (r < 0)
                 return r;
+
+        /* systemd.service(5): multiple commands per Exec* setting run
+         * serially; later ones are control processes, only the first is
+         * the main process (upstream service_enter_start_next). */
+        if (phase == PHASE_START && u->running_command != c) {
+                u->control_pid = u->main_pid;
+                u->main_pid = 0;
+        }
 
         timeout = IN_SET(phase, PHASE_STOP, PHASE_STOP_POST) ? u->timeout_stop_usec : u->timeout_start_usec;
         if (timeout > 0 && timeout != USEC_INFINITY)
@@ -849,6 +884,18 @@ void unit_child_exited(Unit *u, pid_t pid, int code, int status) {
         }
 
         if (main) {
+                /* oneshot: run the remaining ExecStart= commands serially
+                 * before ExecStartPost (upstream service_enter_start_next). */
+                if (u->type == UNIT_SERVICE && u->service_kind == SERVICE_ONESHOT &&
+                    phase == PHASE_START && success && !u->stop_requested) {
+                        r = unit_spawn_next(u, PHASE_START);
+                        if (r < 0 && r != -ENOENT) {
+                                unit_mark_failed(u, "resources");
+                                return;
+                        }
+                        if (r == 0)
+                                return;
+                }
                 /* ExecStartPost runs after the main process exits for oneshot,
                  * and right after execve() for simple/exec (service_enter_start_post). */
                 if (u->type == UNIT_SERVICE && success && u->commands[PHASE_START_POST] && !u->stop_requested &&

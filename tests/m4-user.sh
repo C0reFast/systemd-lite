@@ -36,7 +36,14 @@ cleanup() {
 }
 trap cleanup EXIT
 
-export XDG_RUNTIME_DIR="${SL_NO_NS:+/tmp/sl-user-run-$$}"; export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/0}"; [[ "${SL_NO_NS:-}" != 1 ]] || mkdir -p "$XDG_RUNTIME_DIR"
+# Inside the fresh namespace /run is a new tmpfs: never inherit the host's
+# XDG_RUNTIME_DIR (bind would hit the live host bus with EADDRINUSE).
+if [[ "${SL_NO_NS:-}" = 1 ]]; then
+    export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/sl-user-run-$$}"
+else
+    export XDG_RUNTIME_DIR=/run/user/0
+fi
+[[ "${SL_NO_NS:-}" != 1 ]] || mkdir -p "$XDG_RUNTIME_DIR"
 export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
 export XDG_CONFIG_HOME="$root/config"
 export HOME="$root/home"
@@ -51,6 +58,39 @@ printf '%s\n' \
     "ExecStart=/bin/sh -c 'printf started >$root/started'" \
     "ExecStop=/bin/sh -c 'printf stopped >$root/stopped'" \
     >"$units/demo.service"
+# systemd.exec(5) "Environment Variables Set or Propagated by the Service
+# Manager": the user manager generates $USER/$LOGNAME/$HOME/$SHELL from the
+# passwd database and propagates $XDG_RUNTIME_DIR, independent of whatever
+# its own environment happens to carry.
+printf '%s\n' '[Service]' 'Type=oneshot' \
+    "ExecStart=/bin/sh -c 'printf \"USER=[%%s] LOGNAME=[%%s] HOME=[%%s] SHELL=[%%s] XRD=[%%s]\\n\" \"\$USER\" \"\$LOGNAME\" \"\$HOME\" \"\$SHELL\" \"\$XDG_RUNTIME_DIR\" >$root/uenv.out'" \
+    >"$units/uenv.service"
+# Unit Environment= wins over the manager-generated identity variables.
+printf '%s\n' '[Service]' 'Type=oneshot' \
+    'Environment=HOME=/unit-wins' \
+    "ExecStart=/bin/sh -c 'printf \"HOME=[%%s] USER=[%%s]\\n\" \"\$HOME\" \"\$USER\" >$root/uenv2.out'" \
+    >"$units/uenv-override.service"
+# WorkingDirectory=~ resolves to the passwd home the manager puts in $HOME,
+# not to the (deliberately hostile) inherited manager environment. A
+# private mount namespace lets us bind a writable directory over the real
+# home, which is often inaccessible inside the user namespace.
+pw_home=$(getent passwd "$(id -u)" | cut -d: -f6)
+tilde_ok=1
+if [[ "${SL_IN_NS:-}" = 1 && "${SL_TILDE_NS:-}" != 1 ]]; then
+    mkdir -p "$root/pwhome"
+    if unshare --mount bash -c 'mount --bind "$1" "$2" && cd "$2"' _ "$root/pwhome" "$pw_home" 2>/dev/null; then
+        exec unshare --mount env SL_TILDE_NS=1 bash -c '
+            mount --bind "$1" "$2" || exit 1
+            exec bash "$0" "$3"' "$0" "$root/pwhome" "$pw_home" "$binary"
+    fi
+    # Cannot shadow the home (no mount privileges): fall back to asserting
+    # the non-fatal "-" form below instead of the exact directory.
+    tilde_ok=0
+fi
+printf '%s\n' '[Service]' 'Type=oneshot' \
+    "WorkingDirectory=$([[ $tilde_ok = 1 ]] || printf -- -)~" \
+    "ExecStart=/bin/sh -c 'pwd >$root/tilde.out'" \
+    >"$units/tilde.service"
 # Mirror the distro default.target (systemd.special(7)): basic.target pulls
 # in sockets.target, whose wants include the distro dbus.socket, so the
 # distro user bus binds $XDG_RUNTIME_DIR/bus. Without this chain the distro
@@ -83,7 +123,10 @@ cat >"$root/broker.conf" <<EOF
 </busconfig>
 EOF
 # The launcher connects to the scope's systemd private socket on startup.
-"$binary" --user --test-mode >"$root/daemon.log" 2>&1 &
+# Deliberately hostile inherited environment: the manager must still
+# generate the identity variables from passwd, not trust these values.
+USER=bogus LOGNAME=bogus HOME=/nonexistent-home SHELL=/nonexistent-shell \
+    "$binary" --user --test-mode >"$root/daemon.log" 2>&1 &
 daemon_pid=$!
 for _ in $(seq 1 100); do
     [[ -S "$XDG_RUNTIME_DIR/systemd/private" && -S "$XDG_RUNTIME_DIR/systemd/notify" ]] && break
@@ -132,6 +175,29 @@ wait_state() {
 
 wait_state demo.service active
 sc status demo.service | grep -q 'M4 user demo'
+# Identity variables come from the passwd entry of the manager's uid.
+pw_shell=$(getent passwd "$(id -u)" | cut -d: -f7)
+sc start uenv.service
+for _ in $(seq 1 50); do [[ -e "$root/uenv.out" ]] && break; sleep 0.1; done
+grep -q 'USER=\[root\]' "$root/uenv.out"
+grep -q 'LOGNAME=\[root\]' "$root/uenv.out"
+grep -q 'HOME=\[/root\]' "$root/uenv.out"
+grep -q "SHELL=\\[$pw_shell\\]" "$root/uenv.out"
+grep -q "XRD=\\[$XDG_RUNTIME_DIR\\]" "$root/uenv.out"
+sc start uenv-override.service
+for _ in $(seq 1 50); do [[ -e "$root/uenv2.out" ]] && break; sleep 0.1; done
+grep -q 'HOME=\[/unit-wins\]' "$root/uenv2.out"
+grep -q 'USER=\[root\]' "$root/uenv2.out"
+sc start tilde.service
+for _ in $(seq 1 50); do [[ -e "$root/tilde.out" ]] && break; sleep 0.1; done
+if [[ $tilde_ok = 1 ]]; then
+    test "$(cat "$root/tilde.out")" = "$pw_home"
+else
+    # Fallback path: at minimum "~" must not resolve to the hostile $HOME
+    # and the "-" prefix must keep an inaccessible home non-fatal.
+    test -e "$root/tilde.out"
+    test "$(cat "$root/tilde.out")" != /nonexistent-home
+fi
 sc show demo.service -p ActiveState -p SubState -p MainPID | grep -q 'ActiveState=active'
 sc show demo.service -p FragmentPath | grep -q "$units/demo.service"
 sc show system-only.service -p LoadState | grep -q 'LoadState=not-found'

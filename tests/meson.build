@@ -15,6 +15,12 @@ test('m1-service',
      suite: 'black-box',
      timeout: 180)
 
+test('m1-specifiers',
+     find_program('m1-specifiers.sh'),
+     args: systemd_lite,
+     suite: 'black-box',
+     timeout: 60)
+
 test('m1-daemon',
      find_program('m1-daemon.sh'),
      args: systemd_lite,
