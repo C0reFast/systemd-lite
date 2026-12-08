@@ -58,6 +58,12 @@ unit 可声明式等待文件出现。`StandardError=null` 将子进程 stderr �
 `WorkingDirectory=~` 解析为目标用户（配置了 `User=` 时为该用户，否则为
 管理器 euid）的 passwd home，而非管理器继承环境中的 `$HOME`；`-` 前缀
 对缺失（ENOENT）或不可进入（EACCES）的目录均不视为致命。
+`WorkingDirectory=` 的绝对路径校验在 `%` 说明符展开之后进行（`%h`、
+`%t` 等展开为绝对路径的设置可用）。
+
+`UnsetEnvironment=` 作用于子进程最终合并环境（execve 前），因此也能
+移除管理器自身继承的变量（如 `docker run -e` 传入的敏感值），与上游
+exec_child 的 unset_env 语义一致。
 
 与标准 systemd 的逐项行为差异（含代码位置与验证依据）见
 [GAPS.md](GAPS.md)。本文件只描述已实现的契约；尚未对齐的部分记录于

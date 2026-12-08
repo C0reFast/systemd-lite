@@ -331,9 +331,6 @@ static char **unit_build_environment(Unit *u) {
                 }
         }
 
-        STRV_FOREACH(name, u->unset_environment)
-                strv_env_unset(env, *name);
-
         /* systemd.exec(5): assignments keep $VAR literal; expansion happens
          * only on Exec* command lines (replace_env_argv at spawn). */
         if (!env) {
@@ -539,6 +536,11 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
                         strv_env_unset(merged, *e);
                 if (strv_extend_strv(&merged, env, false) < 0)
                         child_fail(exec_write_fd);
+                /* UnsetEnvironment= applies to the final merged environment
+                 * (upstream exec_child), so it also strips variables the
+                 * manager itself inherited (e.g. docker -e secrets). */
+                STRV_FOREACH(name, u->unset_environment)
+                        strv_env_unset(merged, *name);
 
                 if (main_process && u->type == UNIT_SERVICE) {
                         _cleanup_free_ char *notify_path = path_join(u->manager->runtime_root, "systemd/notify");

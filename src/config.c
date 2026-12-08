@@ -445,15 +445,17 @@ static int parse_working_directory(const char *unit, const char *filename, unsig
                 missing_ok = true;
                 rvalue++;
         }
-        if (!path_is_absolute(rvalue) && !streq(rvalue, "~")) {
-                log_syntax(unit, LOG_WARNING, filename, line, 0, "WorkingDirectory= must be absolute, ignoring: %s", rvalue);
-                return 0;
-        }
         _cleanup_free_ char *expanded = NULL;
         r = unit_specifier_printf(u, rvalue, PATH_MAX, &expanded);
         if (r < 0) {
                 log_syntax(unit, LOG_WARNING, filename, line, r,
                            "Failed to resolve specifiers in WorkingDirectory=, ignoring: %s", rvalue);
+                return 0;
+        }
+        /* Validate after specifier expansion: %h and friends expand to
+         * absolute paths but do not start with '/'. */
+        if (!path_is_absolute(expanded) && !streq(expanded, "~")) {
+                log_syntax(unit, LOG_WARNING, filename, line, 0, "WorkingDirectory= must be absolute, ignoring: %s", rvalue);
                 return 0;
         }
         if (free_and_strdup(&u->working_directory, expanded) < 0)

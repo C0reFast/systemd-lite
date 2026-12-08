@@ -118,7 +118,23 @@ mkdir -p "$units/dropin-user.service.d"
 printf '%s\n' '[Service]' "User=$pw_name" \
     >"$units/dropin-user.service.d/user.conf"
 
-printf '%s\n' '[Unit]' 'Wants=cond-ok.service execcond-ok.service userenv.service stderr-null.service inherit.service dropin-user.service' \
+# --- UnsetEnvironment= removes inherited manager variables ------------------
+# The manager is started with SL_SECRET=leaked (see launch below); the unit
+# must be able to strip it from the child's final environment.
+printf '%s\n' '[Service]' 'Type=oneshot' 'RemainAfterExit=yes' \
+    'UnsetEnvironment=SL_SECRET' \
+    "ExecStart=/bin/sh -c 'printf \"SECRET=[%%s] KEPT=[%%s]\\n\" \"\${SL_SECRET:-unset}\" \"\${SL_KEPT:-unset}\" >$root/unset.out'" \
+    >"$units/unset-env.service"
+
+# --- WorkingDirectory= with specifiers --------------------------------------
+# %t expands to the runtime root (an absolute path not starting with '/'
+# in the raw setting); the absolute-path check must run after expansion.
+printf '%s\n' '[Service]' 'Type=oneshot' 'RemainAfterExit=yes' \
+    'WorkingDirectory=%t' \
+    "ExecStart=/bin/sh -c 'pwd >$root/wd-spec.out'" \
+    >"$units/wd-spec.service"
+
+printf '%s\n' '[Unit]' 'Wants=cond-ok.service execcond-ok.service userenv.service stderr-null.service inherit.service dropin-user.service unset-env.service wd-spec.service' \
     >"$units/default.target"
 
 # System-scope message bus for Type=dbus: dbus-broker on the standard
@@ -190,6 +206,7 @@ printf '%s\n' '[Service]' 'Type=dbus' 'BusName=org.example.SlNever' 'TimeoutStar
 # Sentinel identity in the manager environment: inherited values must win
 # over passwd generation for units without User= (upstream precedence).
 USER=sentinel-user LOGNAME=sentinel-user HOME="$root/home" SHELL=/sentinel-shell \
+    SL_SECRET=leaked SL_KEPT=kept \
     "$binary" --test-mode --unit-path="$units" >"$root/daemon.log" 2>&1 &
 daemon_pid=$!
 for _ in $(seq 1 100); do [[ -S /run/systemd/private ]] && break; sleep 0.1; done
@@ -248,6 +265,15 @@ grep -q 'SHELL=\[/sentinel-shell\]' "$root/inherit.out"
 wait_state dropin-user.service active
 wait_for 50 "$root/dropin.out"
 grep -q "H=\\[$pw_home\\]" "$root/dropin.out"
+
+wait_state unset-env.service active
+wait_for 50 "$root/unset.out"
+grep -q 'SECRET=\[unset\]' "$root/unset.out"
+grep -q 'KEPT=\[kept\]' "$root/unset.out"
+
+wait_state wd-spec.service active
+wait_for 50 "$root/wd-spec.out"
+test "$(cat "$root/wd-spec.out")" = /run
 
 # Type=dbus: the dependent unit only runs once the name is owned.
 sc start osd-dep.service
