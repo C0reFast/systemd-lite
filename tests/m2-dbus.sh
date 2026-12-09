@@ -167,6 +167,93 @@ if bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
 fi
 grep -qE 'org.freedesktop.systemd1.NoSuchUnit|Unit never-loaded.service not loaded' "$root/get.err"
 
+# masked / bad-setting load errors: bus_unit_validate_load_state() in the
+# pinned src/core/dbus-unit.c. A /dev/null mask must read as UnitMasked
+# ("is masked"), not NoSuchUnit; a unit with a bad setting as BadUnitSetting.
+ln -s /dev/null "$units/masked.service"
+printf '%s\n' '[Service]' 'Type=oneshot' >"$units/bad-setting.service"
+sc show masked.service -p LoadState -p LoadError | grep -q 'LoadState=masked'
+sc show masked.service -p LoadError | grep -q 'UnitMasked'
+if sc start masked.service >"$root/masked.out" 2>&1; then
+    echo "start of a masked unit should fail" >&2
+    exit 1
+fi
+grep -q 'is masked' "$root/masked.out"
+if bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+      org.freedesktop.systemd1.Manager StartUnit ss masked.service replace >/dev/null 2>"$root/masked.err"; then
+    echo "StartUnit of a masked unit should fail" >&2
+    exit 1
+fi
+grep -qE 'org.freedesktop.systemd1.UnitMasked|Unit masked.service is masked' "$root/masked.err"
+# LoadUnit only loads: it returns the path of a masked unit too (upstream
+# method_load_unit -> manager_load_unit + reply_unit_path); the load state is
+# read through LoadState/LoadError, and StartUnit is what reports UnitMasked.
+bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+   org.freedesktop.systemd1.Manager LoadUnit s masked.service | grep -q 'masked_2eservice'
+# LoadUnit returns the object path for a not-found unit too (the load state
+# is reported through LoadState/LoadError); only invalid names are errors.
+bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+   org.freedesktop.systemd1.Manager LoadUnit s never-loaded.service | grep -q 'never_2dloaded_2eservice'
+if bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+      org.freedesktop.systemd1.Manager LoadUnit s not-a-unit >/dev/null 2>&1; then
+    echo "LoadUnit of an invalid name should fail" >&2
+    exit 1
+fi
+sc show bad-setting.service -p LoadState | grep -q 'LoadState=bad-setting'
+if sc start bad-setting.service >"$root/bad.out" 2>&1; then
+    echo "start of a bad-setting unit should fail" >&2
+    exit 1
+fi
+grep -q 'bad unit file setting' "$root/bad.out"
+# Stopping a unit that was never loaded is NoSuchUnit as well.
+if bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+      org.freedesktop.systemd1.Manager StopUnit ss never-loaded.service replace >/dev/null 2>"$root/stop.err"; then
+    echo "StopUnit of a never-loaded unit should fail" >&2
+    exit 1
+fi
+grep -qE 'NoSuchUnit|not loaded' "$root/stop.err"
+
+# Manager environment block: SetEnvironment / UnsetEnvironment /
+# UnsetAndSetEnvironment (man/org.freedesktop.systemd1.xml). The block is
+# reported by the Environment property and systemctl show-environment, and
+# reaches services spawned afterwards.
+bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+   org.freedesktop.systemd1.Manager SetEnvironment as 2 M2_ENV=one M2_KEEP=yes >/dev/null
+bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+   org.freedesktop.DBus.Properties Get ss org.freedesktop.systemd1.Manager Environment |
+   grep -q '"M2_ENV=one" "M2_KEEP=yes"'
+sc show-environment | grep -q '^M2_ENV=one$'
+bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+   org.freedesktop.systemd1.Manager UnsetEnvironment as 1 M2_ENV >/dev/null
+bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+   org.freedesktop.systemd1.Manager UnsetAndSetEnvironment asas 1 M2_KEEP 1 M2_ENV=two >/dev/null
+sc show-environment | grep -q '^M2_ENV=two$'
+if sc show-environment | grep -q '^M2_KEEP='; then
+    echo "UnsetAndSetEnvironment must unset M2_KEEP" >&2
+    exit 1
+fi
+if bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+      org.freedesktop.systemd1.Manager SetEnvironment as 1 'not an assignment' >/dev/null 2>&1; then
+    echo "SetEnvironment must reject invalid assignments" >&2
+    exit 1
+fi
+printf '%s\n' '[Service]' 'Type=oneshot' 'RemainAfterExit=yes' \
+    "ExecStart=/bin/sh -c 'printf \"M2_ENV=[%%s]\\n\" \"\${M2_ENV:-unset}\" >$root/m2env.out'" \
+    >"$units/m2env.service"
+sc daemon-reload
+sc start m2env.service
+wait_for_file() { local i; for i in $(seq 1 100); do [[ -e "$1" ]] && return 0; sleep 0.1; done; echo "timed out: $1" >&2; return 1; }
+wait_for_file "$root/m2env.out"
+grep -q 'M2_ENV=\[two\]' "$root/m2env.out"
+# systemctl set-environment / unset-environment go through the same methods.
+sc set-environment M2_CLI=cli
+sc show-environment | grep -q '^M2_CLI=cli$'
+sc unset-environment M2_CLI
+if sc show-environment | grep -q '^M2_CLI='; then
+    echo "unset-environment must remove M2_CLI" >&2
+    exit 1
+fi
+
 # PropertiesChanged must arrive on the private connection while the unit
 # transitions; busctl monitor renders the signal payload.
 (busctl --address="unix:path=/run/systemd/private" monitor \

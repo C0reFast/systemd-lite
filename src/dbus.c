@@ -6,8 +6,11 @@
 
 #include <errno.h>
 #include <dirent.h>
+#include <fcntl.h>
 #include <fnmatch.h>
+#include <grp.h>
 #include <inttypes.h>
+#include <pwd.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,7 +30,10 @@
 #include "bus-internal.h"
 #include "bus-label.h"
 #include "dirent-util.h"
+#include "env-file.h"
+#include "env-util.h"
 #include "fd-util.h"
+#include "fileio.h"
 #include "format-util.h"
 #include "glob-util.h"
 #include "log.h"
@@ -35,11 +41,14 @@
 #include "mkdir.h"
 #include "parse-util.h"
 #include "path-util.h"
+#include "process-util.h"
 #include "set.h"
 #include "socket-util.h"
 #include "string-util.h"
 #include "strv.h"
+#include "time-util.h"
 #include "unit-name.h"
+#include "user-util.h"
 
 typedef struct BusContext {
         Manager *manager;
@@ -51,9 +60,14 @@ typedef struct BusContext {
         sd_bus_track *subscribed;
         uint64_t next_peer_id;       /* synthetic unique names for Hello */
         uint64_t *peer_ids;          /* per-connection Hello id (parallel to connections) */
+        struct PeerWatch *peers;     /* per-connection disconnect callbacks */
+        sd_event_source *api_reconnect;
 } BusContext;
 
 static int bus_setup_vtables(BusContext *c, sd_bus *bus);
+static int bus_connect_api(BusContext *c);
+static int on_api_reconnect(sd_event_source *s, uint64_t usec, void *userdata);
+static int on_api_disconnected(sd_bus_message *message, void *userdata, sd_bus_error *error);
 static void bus_emit_all(Manager *m, const char *path, const char *interface,
                          const char *member, const char *types, ...);
 
@@ -223,6 +237,34 @@ PROP_GETTER(unit_prop_pid_file, u->pid_file)
 PROP_GETTER(unit_prop_working_directory, u->working_directory)
 PROP_GETTER(unit_prop_type, service_kind_to_string(u->service_kind))
 PROP_GETTER(unit_prop_restart, restart_policy_to_string(u->restart_policy))
+PROP_GETTER(unit_prop_user, u->user)
+PROP_GETTER(unit_prop_group, u->group)
+PROP_GETTER(unit_prop_notify_access, notify_access_to_string(u->notify_access))
+
+static int unit_prop_strv(sd_bus *bus, const char *path, const char *interface,
+                          const char *property, sd_bus_message *reply,
+                          void *userdata, sd_bus_error *error) {
+        Unit *u = ASSERT_PTR(userdata);
+        char *const *l = NULL;
+
+        if (streq(property, "PassEnvironment"))
+                l = u->pass_environment;
+        else if (streq(property, "UnsetEnvironment"))
+                l = u->unset_environment;
+        return append_strv(reply, l);
+}
+
+static int unit_prop_refs(sd_bus *bus, const char *path, const char *interface,
+                          const char *property, sd_bus_message *reply,
+                          void *userdata, sd_bus_error *error) {
+        Unit *u = ASSERT_PTR(userdata);
+        _cleanup_strv_free_ char **refs = NULL;
+
+        for (const char *n = sd_bus_track_first(u->refs); n; n = sd_bus_track_next(u->refs))
+                if (strv_extend(&refs, n) < 0)
+                        return -ENOMEM;
+        return append_strv(reply, refs);
+}
 
 static int unit_prop_unit_file_state(sd_bus *bus, const char *path, const char *interface,
                                      const char *property, sd_bus_message *reply,
@@ -256,9 +298,35 @@ static int unit_prop_load_error(sd_bus *bus, const char *path, const char *inter
         case UNIT_BAD_SETTING:
                 return sd_bus_message_append(reply, "(ss)", BUS_ERROR_BAD_UNIT_SETTING,
                                              u->load_error ?: "Bad unit setting.");
+        case UNIT_ERROR:
+                return sd_bus_message_append(reply, "(ss)", SD_BUS_ERROR_FAILED,
+                                             u->load_error ?: "Unit failed to load.");
         default:
                 return sd_bus_message_append(reply, "(ss)", BUS_ERROR_NO_SUCH_UNIT,
                                              u->load_error ?: "Unit failed to load.");
+        }
+}
+
+/* bus_unit_validate_load_state() in the pinned src/core/dbus-unit.c: the
+ * documented error name per load state, so clients (and dbus-broker) see
+ * "is masked" instead of "not found" for a /dev/null mask. */
+static int unit_validate_load_state(Unit *u, sd_bus_error *error) {
+        switch (u->load_state) {
+        case UNIT_LOADED:
+                return 0;
+        case UNIT_NOT_FOUND:
+                return sd_bus_error_setf(error, BUS_ERROR_NO_SUCH_UNIT, "Unit %s not found.", u->name);
+        case UNIT_BAD_SETTING:
+                return sd_bus_error_setf(error, BUS_ERROR_BAD_UNIT_SETTING,
+                                         "Unit %s has a bad unit file setting.", u->name);
+        case UNIT_ERROR:
+                return sd_bus_error_set_errnof(error, u->load_error ? EIO : 0,
+                                               "Unit %s failed to load properly, please adjust/correct and reload service manager: %s",
+                                               u->name, strempty(u->load_error));
+        case UNIT_MASKED:
+                return sd_bus_error_setf(error, BUS_ERROR_UNIT_MASKED, "Unit %s is masked.", u->name);
+        default:
+                return sd_bus_error_setf(error, BUS_ERROR_NO_SUCH_UNIT, "Unexpected load state of unit %s", u->name);
         }
 }
 
@@ -465,6 +533,8 @@ static int unit_prop_bool(sd_bus *bus, const char *path, const char *interface,
                 b = u->timer_remain_after_elapse;
         else if (streq(property, "MakeDirectory"))
                 b = u->path_make_directory;
+        else if (streq(property, "Transient"))
+                b = u->transient;
         return sd_bus_message_append(reply, "b", b);
 }
 
@@ -504,6 +574,32 @@ static int unit_prop_u(sd_bus *bus, const char *path, const char *interface,
                 v = u->path_directory_mode;
         else if (STR_IN_SET(property, "UID", "GID"))
                 v = UID_INVALID;
+        return sd_bus_message_append(reply, "u", v);
+}
+
+/* property_get_uid()/property_get_gid() in the pinned src/core/dbus-service.c:
+ * the configured User=/Group= resolved through passwd, UINT32_MAX if unset. */
+static int unit_prop_identity_u(sd_bus *bus, const char *path, const char *interface,
+                                const char *property, sd_bus_message *reply,
+                                void *userdata, sd_bus_error *error) {
+        Unit *u = ASSERT_PTR(userdata);
+        uint32_t v = UID_INVALID;
+        const char *name = streq(property, "UID") ? u->user : u->group;
+
+        if (!isempty(name)) {
+                uid_t uid;
+                if (parse_uid(name, &uid) >= 0)
+                        v = uid;
+                else if (streq(property, "UID")) {
+                        struct passwd *pw = getpwnam(name);
+                        if (pw)
+                                v = pw->pw_uid;
+                } else {
+                        struct group *gr = getgrnam(name);
+                        if (gr)
+                                v = gr->gr_gid;
+                }
+        }
         return sd_bus_message_append(reply, "u", v);
 }
 
@@ -807,9 +903,10 @@ static int unit_prop_const_s(sd_bus *bus, const char *path, const char *interfac
                 v = "running";
         else if (streq(property, "UnitFilePreset"))
                 v = "disabled";
-        else if (streq(property, "CollectMode"))
-                v = "inactive";
-        else if (streq(property, "OnSuccessJobMode") || streq(property, "OnFailureJobMode"))
+        else if (streq(property, "CollectMode")) {
+                Unit *u = ASSERT_PTR(userdata);
+                v = u->collect_inactive_or_failed ? "inactive-or-failed" : "inactive";
+        } else if (streq(property, "OnSuccessJobMode") || streq(property, "OnFailureJobMode"))
                 v = "fail";
         else if (streq(property, "JobTimeoutAction"))
                 v = "none";
@@ -820,8 +917,6 @@ static int unit_prop_const_s(sd_bus *bus, const char *path, const char *interfac
                 v = "main";
         else if (streq(property, "RestartMode"))
                 v = "normal";
-        else if (streq(property, "NotifyAccess"))
-                v = "none";
         else if (streq(property, "TimeoutStartFailureMode") || streq(property, "TimeoutStopFailureMode"))
                 v = "terminate";
         else if (streq(property, "FileDescriptorStorePreserve"))
@@ -860,6 +955,9 @@ static int unit_find(sd_bus *bus, const char *path, const char *interface,
         r = unit_name_from_dbus_path(path, &name);
         if (r < 0)
                 return 0;
+        /* find_unit() in the pinned src/core/dbus.c always loads through
+         * manager_load_unit_from_dbus_path(): a name without a fragment is a
+         * not-found stub whose properties (LoadState/LoadError) are readable. */
         u = manager_load_unit(m, name);
         if (!u)
                 return 0;
@@ -947,8 +1045,13 @@ static int unit_method_start_generic(sd_bus_message *message, Unit *u, JobKind k
                         "ignore-dependencies", "ignore-requirements", "triggering"))
                 return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "Job mode %s is invalid.", mode);
 
-        if (u->load_state != UNIT_LOADED)
+        /* bus_unit_queue_job_one(): stopping an unloaded unit is NoSuchUnit;
+         * every other job validates the load state (UnitMasked etc.). */
+        if (kind == JOB_STOP && u->load_state != UNIT_LOADED && u->active_state == UNIT_INACTIVE)
                 return sd_bus_error_setf(error, BUS_ERROR_NO_SUCH_UNIT, "Unit %s not loaded.", u->name);
+        r = unit_validate_load_state(u, error);
+        if (r < 0)
+                return r;
         /* unit_job_is_applicable() in the pinned src/core/unit.c: reload
          * requires ExecReload=; the client must get an immediate error
          * instead of a job that can never complete. */
@@ -956,7 +1059,8 @@ static int unit_method_start_generic(sd_bus_message *message, Unit *u, JobKind k
                 return sd_bus_error_setf(error, BUS_ERROR_JOB_TYPE_NOT_APPLICABLE,
                                          "Job type reload is not applicable for unit %s.", u->name);
         if ((kind == JOB_START && u->refuse_manual_start) ||
-            (kind == JOB_STOP && u->refuse_manual_stop))
+            (kind == JOB_STOP && u->refuse_manual_stop) ||
+            (IN_SET(kind, JOB_RESTART, JOB_TRY_RESTART) && (u->refuse_manual_start || u->refuse_manual_stop)))
                 return sd_bus_error_setf(error, BUS_ERROR_ONLY_BY_DEPENDENCY,
                                          "Operation refused, unit %s may be requested by dependency only.", u->name);
 
@@ -997,6 +1101,22 @@ static int unit_method_reset_failed(sd_bus_message *message, void *userdata, sd_
 }
 
 static int unit_method_ref(sd_bus_message *message, void *userdata, sd_bus_error *error) {
+        Unit *u = ASSERT_PTR(userdata);
+        int r;
+
+        r = bus_unit_add_ref(u, message);
+        if (r < 0)
+                return sd_bus_error_set_errnof(error, r, "Failed to reference unit: %m");
+        return sd_bus_reply_method_return(message, NULL);
+}
+
+static int unit_method_unref(sd_bus_message *message, void *userdata, sd_bus_error *error) {
+        Unit *u = ASSERT_PTR(userdata);
+        int r;
+
+        r = bus_unit_remove_ref(u, message);
+        if (r < 0)
+                return sd_bus_error_set_errnof(error, r, "Failed to unreference unit: %m");
         return sd_bus_reply_method_return(message, NULL);
 }
 
@@ -1085,8 +1205,6 @@ static int method_load_unit(sd_bus_message *message, void *userdata, sd_bus_erro
         u = manager_load_unit(m, name);
         if (!u)
                 return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "Invalid unit name %s.", name);
-        if (u->load_state != UNIT_LOADED)
-                return sd_bus_error_setf(error, BUS_ERROR_NO_SUCH_UNIT, "Unit %s not found.", name);
         return sd_bus_reply_method_return(message, "o", u->bus_path);
 }
 
@@ -1100,8 +1218,8 @@ static int method_start_unit_generic(sd_bus_message *message, Manager *m, JobKin
         if (r < 0)
                 return r;
         u = manager_load_unit(m, name);
-        if (!u || u->load_state != UNIT_LOADED)
-                return sd_bus_error_setf(error, BUS_ERROR_NO_SUCH_UNIT, "Unit %s not found.", name);
+        if (!u)
+                return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "Invalid unit name %s.", name);
         return unit_method_start_generic(message, u, kind, error);
 }
 
@@ -1357,6 +1475,841 @@ static int method_reload(sd_bus_message *message, void *userdata, sd_bus_error *
 static int method_get_default_target(sd_bus_message *message, void *userdata, sd_bus_error *error) {
         Manager *m = ASSERT_PTR(userdata);
         return sd_bus_reply_method_return(message, "s", m->default_target ?: "multi-user.target");
+}
+
+/* --- manager environment block ----------------------------------------------
+ * method_set_environment()/method_unset_environment()/
+ * method_unset_and_set_environment() in the pinned src/core/dbus-manager.c.
+ * The block is passed to services spawned afterwards (manager.c
+ * unit_build_environment) and reported by the Environment property. */
+
+static int method_set_environment(sd_bus_message *message, void *userdata, sd_bus_error *error) {
+        Manager *m = ASSERT_PTR(userdata);
+        _cleanup_strv_free_ char **plus = NULL;
+        int r;
+
+        r = sd_bus_message_read_strv(message, &plus);
+        if (r < 0)
+                return r;
+        if (!strv_env_is_valid(plus))
+                return sd_bus_error_set(error, SD_BUS_ERROR_INVALID_ARGS, "Invalid environment assignments");
+        r = manager_environment_modify(m, NULL, plus);
+        if (r < 0)
+                return r;
+        return sd_bus_reply_method_return(message, NULL);
+}
+
+static int method_unset_environment(sd_bus_message *message, void *userdata, sd_bus_error *error) {
+        Manager *m = ASSERT_PTR(userdata);
+        _cleanup_strv_free_ char **minus = NULL;
+        int r;
+
+        r = sd_bus_message_read_strv(message, &minus);
+        if (r < 0)
+                return r;
+        if (!strv_env_name_or_assignment_is_valid(minus))
+                return sd_bus_error_set(error, SD_BUS_ERROR_INVALID_ARGS,
+                                        "Invalid environment variable names or assignments");
+        r = manager_environment_modify(m, minus, NULL);
+        if (r < 0)
+                return r;
+        return sd_bus_reply_method_return(message, NULL);
+}
+
+static int method_unset_and_set_environment(sd_bus_message *message, void *userdata, sd_bus_error *error) {
+        Manager *m = ASSERT_PTR(userdata);
+        _cleanup_strv_free_ char **minus = NULL, **plus = NULL;
+        int r;
+
+        r = sd_bus_message_read_strv(message, &minus);
+        if (r < 0)
+                return r;
+        r = sd_bus_message_read_strv(message, &plus);
+        if (r < 0)
+                return r;
+        if (!strv_env_name_or_assignment_is_valid(minus))
+                return sd_bus_error_set(error, SD_BUS_ERROR_INVALID_ARGS,
+                                        "Invalid environment variable names or assignments");
+        if (!strv_env_is_valid(plus))
+                return sd_bus_error_set(error, SD_BUS_ERROR_INVALID_ARGS, "Invalid environment assignments");
+        r = manager_environment_modify(m, minus, plus);
+        if (r < 0)
+                return r;
+        return sd_bus_reply_method_return(message, NULL);
+}
+
+static int method_set_activation_environment(sd_bus_message *message, void *userdata, sd_bus_error *error) {
+        int r;
+
+        /* No activation is performed by the manager itself; accept and
+         * discard so the broker's forwarding call does not fail. */
+        r = sd_bus_message_skip(message, "a{ss}");
+        if (r < 0)
+                return r;
+        return sd_bus_reply_method_return(message, NULL);
+}
+
+/* --- transient units ----------------------------------------------------------
+ * StartTransientUnit: method_start_transient_unit()/transient_unit_from_message()
+ * in the pinned src/core/dbus-manager.c, bus_unit_set_properties() in
+ * dbus-unit.c and the per-type setters in dbus-service.c/dbus-execute.c.
+ * Properties are validated in a first pass (sd_bus_message_rewind) and
+ * applied in a second, so an invalid property leaves no unit behind. */
+
+/* ignore_setting() in config.c: one warning per unsupported setting. */
+static void transient_warn_ignored(const char *name) {
+        static Set *warned = NULL;
+
+        if (set_contains(warned, name))
+                return;
+        if (set_put_strdup(&warned, name) < 0)
+                return;
+        log_warning("Transient property %s is outside systemd-lite's scope; ignoring.", name);
+}
+
+static bool transient_collect_mode_valid(const char *s) {
+        return STR_IN_SET(s, "inactive", "inactive-or-failed");
+}
+
+static CommandPhase transient_exec_phase(const char *name, bool *ret_ex) {
+        static const struct {
+                const char *name;
+                CommandPhase phase;
+        } table[] = {
+                { "ExecCondition", PHASE_CONDITION },
+                { "ExecStartPre", PHASE_START_PRE },
+                { "ExecStart", PHASE_START },
+                { "ExecStartPost", PHASE_START_POST },
+                { "ExecReload", PHASE_RELOAD },
+                { "ExecStop", PHASE_STOP },
+                { "ExecStopPost", PHASE_STOP_POST },
+        };
+        bool ex = endswith(name, "Ex");
+        _cleanup_free_ char *base = ex ? strndup(name, strlen(name) - 2) : NULL;
+        const char *n = ex ? base : name;
+
+        *ret_ex = ex;
+        if (!n)
+                return _PHASE_MAX;
+        for (size_t i = 0; i < ELEMENTSOF(table); i++)
+                if (streq(n, table[i].name))
+                        return table[i].phase;
+        return _PHASE_MAX;
+}
+
+static void command_append(Command **list, Command *c) {
+        while (*list)
+                list = &(*list)->next;
+        *list = c;
+}
+
+static void command_list_free(Command **list) {
+        while (*list) {
+                Command *dead = *list;
+                *list = dead->next;
+                free(dead->path);
+                strv_free(dead->argv);
+                free(dead);
+        }
+}
+
+/* bus_set_transient_exec_command() in dbus-execute.c: a(sasb) or a(sasas);
+ * an empty array resets the list. */
+static int transient_set_exec(Unit *u, const char *name, CommandPhase phase, bool ex,
+                              sd_bus_message *message, bool apply, sd_bus_error *error) {
+        _cleanup_(command_list_free) Command *pending = NULL;
+        size_t n = 0;
+        int r;
+
+        r = sd_bus_message_enter_container(message, 'a', ex ? "(sasas)" : "(sasb)");
+        if (r < 0)
+                return r;
+        while ((r = sd_bus_message_enter_container(message, 'r', ex ? "sasas" : "sasb")) > 0) {
+                _cleanup_strv_free_ char **argv = NULL, **opts = NULL;
+                _cleanup_free_ char *path = NULL;
+                const char *p;
+                int b = 0;
+                bool ignore = false, no_expand = false;
+
+                r = sd_bus_message_read(message, "s", &p);
+                if (r < 0)
+                        return r;
+                if (!path_is_absolute(p) && !filename_is_valid(p))
+                        return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS,
+                                                 "\"%s\" is neither a valid executable name nor an absolute path", p);
+                r = sd_bus_message_read_strv(message, &argv);
+                if (r < 0)
+                        return r;
+                if (strv_isempty(argv))
+                        return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "\"%s\" argv cannot be empty", name);
+                if (ex) {
+                        r = sd_bus_message_read_strv(message, &opts);
+                        if (r < 0)
+                                return r;
+                        STRV_FOREACH(o, opts) {
+                                if (streq(*o, "ignore-failure"))
+                                        ignore = true;
+                                else if (streq(*o, "no-env-expand"))
+                                        no_expand = true;
+                                else if (STR_IN_SET(*o, "privileged", "no-setuid", "ambient"))
+                                        transient_warn_ignored(*o);
+                                else
+                                        return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS,
+                                                                 "Unknown %s flag: %s", name, *o);
+                        }
+                } else {
+                        r = sd_bus_message_read(message, "b", &b);
+                        if (r < 0)
+                                return r;
+                        ignore = b;
+                }
+                r = sd_bus_message_exit_container(message);
+                if (r < 0)
+                        return r;
+                n++;
+                if (!apply)
+                        continue;
+
+                path = strdup(p);
+                if (!path)
+                        return -ENOMEM;
+                path_simplify(path);
+                Command *c = new0(Command, 1);
+                if (!c)
+                        return -ENOMEM;
+                *c = (Command) {
+                        .path = TAKE_PTR(path),
+                        .argv = TAKE_PTR(argv),
+                        .ignore_failure = ignore,
+                        .no_env_expand = no_expand,
+                };
+                command_append(&pending, c);
+        }
+        if (r < 0)
+                return r;
+        r = sd_bus_message_exit_container(message);
+        if (r < 0)
+                return r;
+        if (apply) {
+                if (n == 0)
+                        command_list_free(&u->commands[phase]);
+                else
+                        command_append(&u->commands[phase], TAKE_PTR(pending));
+        }
+        return 1;
+}
+
+static int transient_set_strv(Unit *u, const char *name, char ***list, sd_bus_message *message,
+                              bool apply, int (*valid)(char **), sd_bus_error *error) {
+        _cleanup_strv_free_ char **l = NULL;
+        int r;
+
+        r = sd_bus_message_read_strv(message, &l);
+        if (r < 0)
+                return r;
+        if (valid && !valid(l))
+                return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "Invalid %s list.", name);
+        if (apply) {
+                if (strv_isempty(l))
+                        *list = strv_free(*list);
+                else if (strv_extend_strv(list, l, false) < 0)
+                        return -ENOMEM;
+        }
+        return 1;
+}
+
+static int transient_env_valid(char **l) {
+        return strv_env_is_valid(l);
+}
+
+static int transient_env_names_valid(char **l) {
+        return strv_env_name_or_assignment_is_valid(l);
+}
+
+static int transient_set_environment(Unit *u, sd_bus_message *message, bool apply, sd_bus_error *error) {
+        _cleanup_strv_free_ char **l = NULL;
+        int r;
+
+        r = sd_bus_message_read_strv(message, &l);
+        if (r < 0)
+                return r;
+        if (!strv_env_is_valid(l))
+                return sd_bus_error_set(error, SD_BUS_ERROR_INVALID_ARGS, "Invalid environment block.");
+        if (apply) {
+                if (strv_isempty(l))
+                        u->environment = strv_free(u->environment);
+                else {
+                        /* bus_exec_context_set_transient_property(): the values
+                         * are taken verbatim; % specifiers are not expanded for
+                         * transient properties (unit_write_setting only escapes
+                         * them for the on-disk copy, which we do not keep). */
+                        char **merged = strv_env_merge(u->environment, l);
+                        if (!merged)
+                                return -ENOMEM;
+                        strv_free(u->environment);
+                        u->environment = merged;
+                }
+        }
+        return 1;
+}
+
+/* One (sv) entry. Returns 1 when handled, 0 for an unknown property,
+ * negative on error. apply=false only validates/consumes the value. */
+static int transient_set_property(Unit *u, const char *name, sd_bus_message *message,
+                                  bool apply, bool *ret_add_ref, sd_bus_error *error) {
+        const char *s;
+        int r;
+        bool b;
+        uint64_t t;
+        uint32_t u32;
+        CommandPhase phase;
+        bool ex;
+        ServiceKind kind;
+
+        /* Unit interface (bus_unit_set_transient_property / live property) */
+        if (streq(name, "Description")) {
+                r = sd_bus_message_read(message, "s", &s);
+                if (r < 0)
+                        return r;
+                if (apply && free_and_strdup(&u->description, empty_to_null(s)) < 0)
+                        return -ENOMEM;
+                return 1;
+        }
+        if (STR_IN_SET(name, "Requires", "Wants", "BindsTo", "PartOf", "Conflicts", "Before", "After",
+                       "Requisite", "RequiresOverridable")) {
+                _cleanup_strv_free_ char **l = NULL;
+                DependencyKind k = streq(name, "Requires") || streq(name, "Requisite") ||
+                                   streq(name, "RequiresOverridable") ? DEP_REQUIRES :
+                                   streq(name, "Wants") ? DEP_WANTS :
+                                   streq(name, "BindsTo") ? DEP_BINDS_TO :
+                                   streq(name, "PartOf") ? DEP_PART_OF :
+                                   streq(name, "Conflicts") ? DEP_CONFLICTS :
+                                   streq(name, "Before") ? DEP_BEFORE : DEP_AFTER;
+                r = sd_bus_message_read_strv(message, &l);
+                if (r < 0)
+                        return r;
+                STRV_FOREACH(n, l)
+                        if (!unit_name_is_valid(*n, UNIT_NAME_ANY))
+                                return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "Invalid unit name '%s'", *n);
+                if (apply) {
+                        if (strv_isempty(l)) {
+                                Dependency **p = &u->dependencies;
+                                while (*p) {
+                                        if ((*p)->kind == k) {
+                                                Dependency *dead = *p;
+                                                *p = dead->next;
+                                                free(dead->name);
+                                                free(dead);
+                                        } else
+                                                p = &(*p)->next;
+                                }
+                        } else
+                                STRV_FOREACH(n, l) {
+                                        r = unit_add_dependency(u, k, *n);
+                                        if (r < 0)
+                                                return r;
+                                }
+                }
+                return 1;
+        }
+        if (STR_IN_SET(name, "RefuseManualStart", "RefuseManualStop", "DefaultDependencies", "StopWhenUnneeded")) {
+                r = sd_bus_message_read(message, "b", &b);
+                if (r < 0)
+                        return r;
+                if (apply) {
+                        if (streq(name, "RefuseManualStart"))
+                                u->refuse_manual_start = b;
+                        else if (streq(name, "RefuseManualStop"))
+                                u->refuse_manual_stop = b;
+                        else if (streq(name, "DefaultDependencies"))
+                                u->default_dependencies = b;
+                        /* StopWhenUnneeded: parsed, no automatic stop logic */
+                }
+                return 1;
+        }
+        if (streq(name, "StartLimitBurst")) {
+                r = sd_bus_message_read(message, "u", &u32);
+                if (r < 0)
+                        return r;
+                if (apply)
+                        u->restart_burst = u32;
+                return 1;
+        }
+        if (streq(name, "StartLimitIntervalUSec")) {
+                r = sd_bus_message_read(message, "t", &t);
+                if (r < 0)
+                        return r;
+                if (apply)
+                        u->restart_interval_usec = t;
+                return 1;
+        }
+        if (streq(name, "CollectMode")) {
+                r = sd_bus_message_read(message, "s", &s);
+                if (r < 0)
+                        return r;
+                if (!transient_collect_mode_valid(s))
+                        return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "Invalid CollectMode setting: %s", s);
+                if (apply)
+                        u->collect_inactive_or_failed = streq(s, "inactive-or-failed");
+                return 1;
+        }
+        if (streq(name, "AddRef")) {
+                r = sd_bus_message_read(message, "b", &b);
+                if (r < 0)
+                        return r;
+                if (apply)
+                        *ret_add_ref = b;
+                return 1;
+        }
+        if (streq(name, "Documentation"))
+                return transient_set_strv(u, name, &u->documentation, message, apply, NULL, error);
+        if (STR_IN_SET(name, "Slice", "SourcePath", "AllowIsolate", "IgnoreOnIsolate", "JobTimeoutUSec",
+                       "JobRunningTimeoutUSec", "JobTimeoutAction", "JobTimeoutRebootArgument", "StartLimitAction",
+                       "FailureAction", "SuccessAction", "FailureActionExitStatus", "SuccessActionExitStatus",
+                       "RebootArgument", "OnSuccessJobMode", "OnFailureJobMode", "SurviveFinalKillSignal",
+                       "Conditions", "Asserts")) {
+                /* Non-goals: accepted so clients (systemd-run --slice=, --property=)
+                 * do not fail; warn once per setting. */
+                r = sd_bus_message_skip(message, NULL);
+                if (r < 0)
+                        return r;
+                transient_warn_ignored(name);
+                return 1;
+        }
+
+        /* Service interface (bus_service_set_transient_property) */
+        if (streq(name, "Type")) {
+                r = sd_bus_message_read(message, "s", &s);
+                if (r < 0)
+                        return r;
+                if (streq(s, "simple"))
+                        kind = SERVICE_SIMPLE;
+                else if (streq(s, "exec"))
+                        kind = SERVICE_EXEC;
+                else if (streq(s, "forking"))
+                        kind = SERVICE_FORKING;
+                else if (STR_IN_SET(s, "notify", "notify-reload"))
+                        kind = SERVICE_NOTIFY;
+                else if (streq(s, "oneshot"))
+                        kind = SERVICE_ONESHOT;
+                else if (streq(s, "dbus"))
+                        kind = SERVICE_DBUS;
+                else if (streq(s, "idle")) {
+                        transient_warn_ignored("Type=idle");
+                        kind = SERVICE_SIMPLE;
+                } else
+                        return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "Invalid Type setting: %s", s);
+                if (apply)
+                        u->service_kind = kind;
+                return 1;
+        }
+        if (streq(name, "Restart")) {
+                r = sd_bus_message_read(message, "s", &s);
+                if (r < 0)
+                        return r;
+                static const struct { const char *name; RestartPolicy policy; } table[] = {
+                        { "no", RESTART_NO }, { "on-success", RESTART_ON_SUCCESS },
+                        { "on-failure", RESTART_ON_FAILURE }, { "on-abnormal", RESTART_ON_ABNORMAL },
+                        { "on-watchdog", RESTART_ON_WATCHDOG }, { "on-abort", RESTART_ON_ABORT },
+                        { "always", RESTART_ALWAYS },
+                };
+                for (size_t i = 0; i < ELEMENTSOF(table); i++)
+                        if (streq(s, table[i].name)) {
+                                if (apply)
+                                        u->restart_policy = table[i].policy;
+                                return 1;
+                        }
+                return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "Invalid Restart setting: %s", s);
+        }
+        if (STR_IN_SET(name, "RemainAfterExit", "GuessMainPID", "RootDirectoryStartOnly")) {
+                r = sd_bus_message_read(message, "b", &b);
+                if (r < 0)
+                        return r;
+                if (apply && streq(name, "RemainAfterExit"))
+                        u->remain_after_exit = b;
+                return 1;
+        }
+        if (STR_IN_SET(name, "RestartUSec", "TimeoutStartUSec", "TimeoutStopUSec", "TimeoutAbortUSec")) {
+                r = sd_bus_message_read(message, "t", &t);
+                if (r < 0)
+                        return r;
+                if (apply) {
+                        if (streq(name, "RestartUSec"))
+                                u->restart_usec = t;
+                        else if (streq(name, "TimeoutStartUSec"))
+                                u->timeout_start_usec = t;
+                        else if (streq(name, "TimeoutStopUSec"))
+                                u->timeout_stop_usec = t;
+                }
+                return 1;
+        }
+        if (streq(name, "NotifyAccess")) {
+                NotifyAccess a;
+                r = sd_bus_message_read(message, "s", &s);
+                if (r < 0)
+                        return r;
+                a = notify_access_from_string(s);
+                if (a < 0)
+                        return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "Invalid NotifyAccess setting: %s", s);
+                if (apply)
+                        u->notify_access = a;
+                return 1;
+        }
+        if (streq(name, "BusName")) {
+                r = sd_bus_message_read(message, "s", &s);
+                if (r < 0)
+                        return r;
+                if (!isempty(s) && !service_name_is_valid(s))
+                        return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "Invalid BusName setting: %s", s);
+                if (apply && free_and_strdup(&u->bus_name, empty_to_null(s)) < 0)
+                        return -ENOMEM;
+                return 1;
+        }
+        if (streq(name, "PIDFile")) {
+                r = sd_bus_message_read(message, "s", &s);
+                if (r < 0)
+                        return r;
+                if (!isempty(s) && !path_is_absolute(s))
+                        return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "PIDFile= path '%s' is not valid", s);
+                if (apply && free_and_strdup(&u->pid_file, empty_to_null(s)) < 0)
+                        return -ENOMEM;
+                return 1;
+        }
+        phase = transient_exec_phase(name, &ex);
+        if (phase < _PHASE_MAX && u->type == UNIT_SERVICE)
+                return transient_set_exec(u, name, phase, ex, message, apply, error);
+        if (STR_IN_SET(name, "SendSIGHUP", "SendSIGKILL", "KillMode", "KillSignal", "FinalKillSignal",
+                       "RestartMode", "RestartSteps", "RestartMaxDelayUSec", "RuntimeMaxUSec",
+                       "RuntimeRandomizedExtraUSec", "WatchdogUSec", "FileDescriptorStoreMax",
+                       "FileDescriptorStorePreserve", "TimeoutStartFailureMode", "TimeoutStopFailureMode",
+                       "OOMPolicy", "ExitType", "ReloadSignal", "RestartPreventExitStatus",
+                       "RestartForceExitStatus", "SuccessExitStatus", "USBFunctionDescriptors",
+                       "USBFunctionStrings", "PermissionsStartOnly", "OpenFile", "ExtraFileDescriptors")) {
+                r = sd_bus_message_skip(message, NULL);
+                if (r < 0)
+                        return r;
+                transient_warn_ignored(name);
+                return 1;
+        }
+
+        /* ExecContext (bus_exec_context_set_transient_property) */
+        if (STR_IN_SET(name, "User", "Group")) {
+                r = sd_bus_message_read(message, "s", &s);
+                if (r < 0)
+                        return r;
+                if (!isempty(s) && !valid_user_group_name(s, VALID_USER_ALLOW_NUMERIC|VALID_USER_RELAX))
+                        return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "Invalid %s setting: %s", name, s);
+                if (apply) {
+                        char **p = streq(name, "User") ? &u->user : &u->group;
+                        if (free_and_strdup(p, empty_to_null(s)) < 0)
+                                return -ENOMEM;
+                }
+                return 1;
+        }
+        if (streq(name, "WorkingDirectory")) {
+                bool missing_ok = false;
+                r = sd_bus_message_read(message, "s", &s);
+                if (r < 0)
+                        return r;
+                if (!isempty(s)) {
+                        if (s[0] == '-') {
+                                missing_ok = true;
+                                s++;
+                        }
+                        if (!streq(s, "~") && !path_is_absolute(s))
+                                return sd_bus_error_set(error, SD_BUS_ERROR_INVALID_ARGS,
+                                                        "WorkingDirectory= expects an absolute path or '~'");
+                }
+                if (apply) {
+                        if (isempty(s)) {
+                                u->working_directory = mfree(u->working_directory);
+                                u->working_directory_missing_ok = false;
+                        } else {
+                                /* bus_set_transient_path(): verbatim, no specifier
+                                 * expansion for transient values ("~" is resolved at
+                                 * spawn time like in a unit file). */
+                                if (free_and_strdup(&u->working_directory, s) < 0)
+                                        return -ENOMEM;
+                                u->working_directory_missing_ok = missing_ok;
+                        }
+                }
+                return 1;
+        }
+        if (streq(name, "Environment"))
+                return transient_set_environment(u, message, apply, error);
+        if (streq(name, "UnsetEnvironment"))
+                return transient_set_strv(u, name, &u->unset_environment, message, apply, transient_env_names_valid, error);
+        if (streq(name, "PassEnvironment"))
+                return transient_set_strv(u, name, &u->pass_environment, message, apply, transient_env_names_valid, error);
+        if (streq(name, "EnvironmentFiles"))
+                return transient_set_strv(u, name, &u->environment_files, message, apply, NULL, error);
+        if (streq(name, "ExecSearchPath"))
+                return transient_set_strv(u, name, &u->exec_search_path, message, apply, NULL, error);
+        if (streq(name, "StandardError")) {
+                r = sd_bus_message_read(message, "s", &s);
+                if (r < 0)
+                        return r;
+                if (!STR_IN_SET(s, "inherit", "null"))
+                        return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS,
+                                                 "Only StandardError=inherit/null is supported, got: %s", s);
+                if (apply) {
+                        if (streq(s, "inherit"))
+                                u->standard_error = mfree(u->standard_error);
+                        else if (free_and_strdup(&u->standard_error, s) < 0)
+                                return -ENOMEM;
+                }
+                return 1;
+        }
+        if (STR_IN_SET(name, "StandardOutput", "StandardInput")) {
+                r = sd_bus_message_read(message, "s", &s);
+                if (r < 0)
+                        return r;
+                if (!STR_IN_SET(s, "inherit", "null", "journal", "journal+console", "kmsg", "tty",
+                                "socket", "truncate", "file", "append"))
+                        return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "Invalid %s setting: %s", name, s);
+                if (!STR_IN_SET(s, "inherit", "null"))
+                        transient_warn_ignored(name);
+                return 1;
+        }
+        if (STR_IN_SET(name, "StandardInputFileDescriptor", "StandardOutputFileDescriptor",
+                       "StandardErrorFileDescriptor")) {
+                int32_t fd;
+                r = sd_bus_message_read(message, "h", &fd);
+                if (r < 0)
+                        return r;
+                if (fd < 0)
+                        return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "Invalid file descriptor for %s", name);
+                if (apply) {
+                        /* bus_set_transient_std_fd() in the pinned
+                         * src/core/dbus-service.c: keep a CLOEXEC copy >= 3;
+                         * unit_spawn() connects it to the child's stdio. */
+                        int copy = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+                        if (copy < 0)
+                                return -errno;
+                        int *p = streq(name, "StandardInputFileDescriptor") ? &u->stdin_fd :
+                                 streq(name, "StandardOutputFileDescriptor") ? &u->stdout_fd : &u->stderr_fd;
+                        safe_close(*p);
+                        *p = copy;
+                }
+                return 1;
+        }
+        if (STR_IN_SET(name, "UMask", "Nice", "SyslogIdentifier", "TTYPath", "TTYReset", "TTYVHangup",
+                       "TTYVTDisallocate", "IgnoreSIGPIPE", "SetLoginEnvironment", "SupplementaryGroups",
+                       "RootDirectory", "RootImage", "MountFlags", "PAMName", "SELinuxContext", "AppArmorProfile",
+                       "SmackProcessLabel", "NoNewPrivileges", "PrivateTmp", "PrivateDevices", "PrivateNetwork",
+                       "PrivateUsers", "ProtectSystem", "ProtectHome", "ProtectKernelTunables", "ProtectKernelModules",
+                       "ProtectControlGroups", "ReadWritePaths", "ReadOnlyPaths", "InaccessiblePaths", "BindPaths",
+                       "BindReadOnlyPaths", "CapabilityBoundingSet", "AmbientCapabilities", "SystemCallFilter",
+                       "RestrictNamespaces", "DevicePolicy", "DeviceAllow", "Delegate", "CPUAccounting",
+                       "MemoryAccounting", "TasksAccounting", "IPAccounting", "CPUWeight", "CPUQuota", "MemoryMax",
+                       "MemoryHigh", "MemoryLimit", "TasksMax", "LimitNOFILE", "LimitNPROC", "IOSchedulingClass",
+                       "IOSchedulingPriority", "CPUSchedulingPolicy", "CPUSchedulingPriority", "KeyringMode",
+                       "RuntimeDirectory", "StateDirectory", "CacheDirectory", "LogsDirectory", "ConfigurationDirectory",
+                       "RuntimeDirectoryPreserve", "DynamicUser", "RemoveIPC", "MemoryDenyWriteExecute",
+                       "LockPersonality", "RestrictRealtime", "RestrictSUIDSGID", "MountAPIVFS", "PrivateIPC",
+                       "ProtectHostname", "ProtectClock", "ProtectKernelLogs", "ProtectProc", "ProcSubset",
+                       "PrivateMounts", "PrivatePIDs", "RootHash", "RootVerity", "ExtensionImages", "MountImages",
+                       "LoadCredential", "SetCredential", "ImportCredential", "NetworkNamespacePath", "IPCNamespacePath",
+                       "LogNamespace", "LogFilterPatterns", "LogLevelMax", "LogRateLimitIntervalUSec", "LogRateLimitBurst",
+                       "LogExtraFields", "SecureBits", "TimerSlackNSec", "Personality", "CoredumpReceive",
+                       "MemoryKSM", "MemoryTHPSwap", "OOMScoreAdjust", "CoredumpFilter", "NUMAPolicy", "NUMAMask",
+                       "ExecPaths", "NoExecPaths", "ExecSearchPathEx", "StateDirectoryQuota", "RootEphemeral",
+                       "RootImagePolicy", "MountImagePolicy", "ExtensionImagePolicy", "RootHashSignature",
+                       "RootImageOptions", "BindLogSockets", "PrivateBPF", "BPFDelegateCommands", "BPFDelegateMaps",
+                       "BPFDelegatePrograms", "BPFDelegateAttachments", "RestrictFileSystems", "RestrictNetworkInterfaces",
+                       "NFTSet", "DelegateSubgroup", "MemoryZSwapMax", "MemoryZSwapWriteback", "StartupMemoryLow",
+                       "StartupMemoryHigh", "StartupMemoryMax", "StartupMemorySwapMax", "StartupMemoryZSwapMax",
+                       "DefaultMemoryMin", "DefaultMemoryLow", "DefaultStartupMemoryLow", "MemoryMin", "MemoryLow",
+                       "MemorySwapMax", "ManagedOOMSwap", "ManagedOOMMemoryPressure", "ManagedOOMMemoryPressureLimit",
+                       "ManagedOOMPreference", "MemoryPressureWatch", "MemoryPressureThresholdUSec", "CPUQuotaPeriodUSec",
+                       "AllowedCPUs", "StartupAllowedCPUs", "AllowedMemoryNodes", "StartupAllowedMemoryNodes",
+                       "DisableControllers", "DelegateControllers", "IPIngressFilterPath", "IPEgressFilterPath",
+                       "SocketBindAllow", "SocketBindDeny", "StartupCPUWeight", "StartupIOWeight", "IOWeight",
+                       "IODeviceWeight", "IOReadBandwidthMax", "IOWriteBandwidthMax", "IOReadIOPSMax", "IOWriteIOPSMax",
+                       "IODeviceLatencyTargetUSec", "BlockIOWeight", "StartupBlockIOWeight", "BlockIODeviceWeight",
+                       "BlockIOReadBandwidth", "BlockIOWriteBandwidth", "TasksMaxScale", "EffectiveCPUs",
+                       "EffectiveMemoryNodes", "CPUAffinity", "CPUSchedulingResetOnFork", "LimitCPU", "LimitFSIZE",
+                       "LimitDATA", "LimitSTACK", "LimitCORE", "LimitRSS", "LimitAS", "LimitMEMLOCK", "LimitLOCKS",
+                       "LimitSIGPENDING", "LimitMSGQUEUE", "LimitNICE", "LimitRTPRIO", "LimitRTTIME")) {
+                r = sd_bus_message_skip(message, NULL);
+                if (r < 0)
+                        return r;
+                transient_warn_ignored(name);
+                return 1;
+        }
+        if (STR_IN_SET(name, "Sockets")) {
+                _cleanup_strv_free_ char **l = NULL;
+                r = sd_bus_message_read_strv(message, &l);
+                if (r < 0)
+                        return r;
+                STRV_FOREACH(n, l)
+                        if (!endswith(*n, ".socket"))
+                                return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "Invalid Sockets= unit: %s", *n);
+                if (apply) {
+                        if (strv_isempty(l)) {
+                                u->sockets = strv_free(u->sockets);
+                                u->sockets_set = false;
+                        } else {
+                                STRV_FOREACH(n, l) {
+                                        if (strv_extend(&u->sockets, *n) < 0)
+                                                return -ENOMEM;
+                                        r = unit_add_dependency(u, DEP_WANTS, *n);
+                                        if (r < 0)
+                                                return r;
+                                        r = unit_add_dependency(u, DEP_AFTER, *n);
+                                        if (r < 0)
+                                                return r;
+                                }
+                                u->sockets_set = true;
+                        }
+                }
+                return 1;
+        }
+        return 0;
+}
+
+static int transient_set_properties(Unit *u, sd_bus_message *message, bool *ret_add_ref, sd_bus_error *error) {
+        bool for_real = false;
+        int r;
+
+        r = sd_bus_message_enter_container(message, 'a', "(sv)");
+        if (r < 0)
+                return r;
+        for (;;) {
+                const char *name;
+
+                r = sd_bus_message_enter_container(message, 'r', "sv");
+                if (r < 0)
+                        return r;
+                if (r == 0) {
+                        if (for_real)
+                                break;
+                        r = sd_bus_message_rewind(message, false);
+                        if (r < 0)
+                                return r;
+                        for_real = true;
+                        continue;
+                }
+                r = sd_bus_message_read(message, "s", &name);
+                if (r < 0)
+                        return r;
+                r = sd_bus_message_enter_container(message, 'v', NULL);
+                if (r < 0)
+                        return r;
+                r = transient_set_property(u, name, message, for_real, ret_add_ref, error);
+                if (r < 0)
+                        return r;
+                if (r == 0)
+                        return sd_bus_error_setf(error, SD_BUS_ERROR_PROPERTY_READ_ONLY,
+                                                 "Cannot set property %s, or unknown property.", name);
+                r = sd_bus_message_exit_container(message);
+                if (r < 0)
+                        return r;
+                r = sd_bus_message_exit_container(message);
+                if (r < 0)
+                        return r;
+        }
+        return sd_bus_message_exit_container(message);
+}
+
+/* unit_is_pristine() in the pinned src/core/unit.c. */
+static bool unit_is_pristine(Unit *u) {
+        return IN_SET(u->load_state, UNIT_NOT_FOUND, UNIT_LOADED) &&
+               !u->fragment_path && !u->job && !u->transient;
+}
+
+static int transient_unit_from_message(Manager *m, sd_bus_message *message, const char *name,
+                                       Unit **ret, sd_bus_error *error) {
+        Unit *u;
+        bool add_ref = false;
+        int r;
+
+        if (!unit_name_is_valid(name, UNIT_NAME_PLAIN|UNIT_NAME_INSTANCE))
+                return sd_bus_error_set(error, SD_BUS_ERROR_INVALID_ARGS, "Invalid unit name or type.");
+        if (!IN_SET(unit_name_to_type(name), UNIT_SERVICE, UNIT_SOCKET, UNIT_TIMER, UNIT_PATH))
+                return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS,
+                                         "Unit type %s does not support transient units.",
+                                         unit_type_to_string(unit_name_to_type(name)));
+        u = manager_load_unit(m, name);
+        if (!u)
+                return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "Invalid unit name %s.", name);
+        if (u->load_state == UNIT_MASKED)
+                return sd_bus_error_setf(error, BUS_ERROR_UNIT_MASKED, "Unit %s is masked.", name);
+        if (!unit_is_pristine(u))
+                return sd_bus_error_setf(error, BUS_ERROR_UNIT_EXISTS,
+                                         "Unit %s was already loaded or has a fragment file.", name);
+
+        r = unit_make_transient(u);
+        if (r < 0)
+                return r;
+        r = transient_set_properties(u, message, &add_ref, error);
+        if (r < 0)
+                return r;
+        if (add_ref) {
+                r = bus_unit_add_ref(u, message);
+                if (r < 0)
+                        return r;
+        }
+        r = unit_load_transient(u);
+        if (r < 0)
+                return unit_validate_load_state(u, error);
+        bus_unit_new(u);
+        *ret = u;
+        return 0;
+}
+
+static int method_start_transient_unit(sd_bus_message *message, void *userdata, sd_bus_error *error) {
+        Manager *m = ASSERT_PTR(userdata);
+        const char *name, *mode;
+        Unit *u;
+        Job *j;
+        int r;
+
+        r = sd_bus_message_read(message, "ss", &name, &mode);
+        if (r < 0)
+                return r;
+        if (!STR_IN_SET(mode, "replace", "fail", "replace-irreversibly", "isolate",
+                        "ignore-dependencies", "ignore-requirements", "triggering"))
+                return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "Job mode %s is invalid.", mode);
+
+        r = transient_unit_from_message(m, message, name, &u, error);
+        if (r < 0)
+                return r;
+
+        /* aux: a(sa(sv)), further transient units started in the same call
+         * (systemd-run --on-active= sends the service here). */
+        r = sd_bus_message_enter_container(message, 'a', "(sa(sv))");
+        if (r < 0)
+                return r;
+        while ((r = sd_bus_message_enter_container(message, 'r', "sa(sv)")) > 0) {
+                const char *aux_name;
+                Unit *aux;
+
+                r = sd_bus_message_read(message, "s", &aux_name);
+                if (r < 0)
+                        return r;
+                r = transient_unit_from_message(m, message, aux_name, &aux, error);
+                if (r < 0)
+                        return r;
+                r = sd_bus_message_exit_container(message);
+                if (r < 0)
+                        return r;
+                j = manager_enqueue_job(m, aux, JOB_START);
+                if (!j)
+                        return -ENOMEM;
+                manager_queue_job(m, j);
+        }
+        if (r < 0)
+                return r;
+        r = sd_bus_message_exit_container(message);
+        if (r < 0)
+                return r;
+
+        j = manager_enqueue_job(m, u, JOB_START);
+        if (!j)
+                return -ENOMEM;
+        manager_queue_job(m, j);
+        return sd_bus_reply_method_return(message, "o", j->path);
 }
 
 static int method_enable_unit_files_generic(sd_bus_message *message, Manager *m,
@@ -1640,7 +2593,8 @@ static int mgr_prop_unit_path(sd_bus *bus, const char *path, const char *interfa
 static int mgr_prop_environment(sd_bus *bus, const char *path, const char *interface,
                                 const char *property, sd_bus_message *reply,
                                 void *userdata, sd_bus_error *error) {
-        return append_empty_strv(reply);
+        Manager *m = ASSERT_PTR(userdata);
+        return append_strv(reply, m->environment);
 }
 
 /* --- job object ---------------------------------------------------------------- */
@@ -1724,7 +2678,7 @@ static const sd_bus_vtable bus_unit_vtable[] = {
                                 unit_method_kill, SD_BUS_VTABLE_UNPRIVILEGED),
         SD_BUS_METHOD("ResetFailed", NULL, NULL, unit_method_reset_failed, SD_BUS_VTABLE_UNPRIVILEGED),
         SD_BUS_METHOD("Ref", NULL, NULL, unit_method_ref, SD_BUS_VTABLE_UNPRIVILEGED),
-        SD_BUS_METHOD("Unref", NULL, NULL, unit_method_ref, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_METHOD("Unref", NULL, NULL, unit_method_unref, SD_BUS_VTABLE_UNPRIVILEGED),
 
         UNIT_PROP("Id", "s", unit_prop_id, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("Names", "as", unit_prop_names, SD_BUS_VTABLE_PROPERTY_CONST),
@@ -1825,7 +2779,7 @@ static const sd_bus_vtable bus_unit_vtable[] = {
         UNIT_PROP("RebootArgument", "s", unit_prop_empty_s, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("InvocationID", "ay", unit_prop_invocation_id, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
         UNIT_PROP("CollectMode", "s", unit_prop_const_s, SD_BUS_VTABLE_PROPERTY_CONST),
-        UNIT_PROP("Refs", "as", unit_prop_empty_as, 0),
+        UNIT_PROP("Refs", "as", unit_prop_refs, 0),
         UNIT_PROP("ActivationDetails", "a(ss)", unit_prop_empty_activation_details, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
         UNIT_PROP("DebugInvocation", "b", unit_prop_bool, 0),
         SD_BUS_VTABLE_END
@@ -1838,7 +2792,7 @@ static const sd_bus_vtable bus_service_vtable[] = {
         UNIT_PROP("Restart", "s", unit_prop_restart, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("RestartMode", "s", unit_prop_const_s, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("PIDFile", "s", unit_prop_pid_file, SD_BUS_VTABLE_PROPERTY_CONST),
-        UNIT_PROP("NotifyAccess", "s", unit_prop_const_s, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+        UNIT_PROP("NotifyAccess", "s", unit_prop_notify_access, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
         UNIT_PROP("RestartUSec", "t", unit_prop_t, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("RestartSteps", "u", unit_prop_u, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("RestartMaxDelayUSec", "t", unit_prop_t, SD_BUS_VTABLE_PROPERTY_CONST),
@@ -1875,8 +2829,8 @@ static const sd_bus_vtable bus_service_vtable[] = {
         UNIT_PROP("LiveMountResult", "s", unit_prop_const_s, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
         UNIT_PROP("USBFunctionDescriptors", "s", unit_prop_empty_s, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("USBFunctionStrings", "s", unit_prop_empty_s, SD_BUS_VTABLE_PROPERTY_CONST),
-        UNIT_PROP("UID", "u", unit_prop_u, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
-        UNIT_PROP("GID", "u", unit_prop_u, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+        UNIT_PROP("UID", "u", unit_prop_identity_u, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+        UNIT_PROP("GID", "u", unit_prop_identity_u, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
         UNIT_PROP("NRestarts", "u", unit_prop_u, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
         UNIT_PROP("OOMPolicy", "s", unit_prop_const_s, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("OpenFile", "a(sst)", unit_prop_empty_triples, SD_BUS_VTABLE_PROPERTY_CONST),
@@ -1908,12 +2862,12 @@ static const sd_bus_vtable bus_service_vtable[] = {
         /* ExecContext properties (subset relevant to this manager) */
         UNIT_PROP("Environment", "as", unit_prop_environment, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("EnvironmentFiles", "a(sb)", unit_prop_environment_files, SD_BUS_VTABLE_PROPERTY_CONST),
-        UNIT_PROP("PassEnvironment", "as", unit_prop_empty_as, SD_BUS_VTABLE_PROPERTY_CONST),
-        UNIT_PROP("UnsetEnvironment", "as", unit_prop_empty_as, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("PassEnvironment", "as", unit_prop_strv, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("UnsetEnvironment", "as", unit_prop_strv, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("WorkingDirectory", "s", unit_prop_working_directory, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("RootDirectory", "s", unit_prop_empty_s, SD_BUS_VTABLE_PROPERTY_CONST),
-        UNIT_PROP("User", "s", unit_prop_empty_s, SD_BUS_VTABLE_PROPERTY_CONST),
-        UNIT_PROP("Group", "s", unit_prop_empty_s, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("User", "s", unit_prop_user, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("Group", "s", unit_prop_group, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("SupplementaryGroups", "as", unit_prop_empty_as, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("Slice", "s", unit_prop_const_s, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("ControlGroup", "s", unit_prop_control_group, 0),
@@ -2100,6 +3054,22 @@ static const sd_bus_vtable bus_manager_vtable[] = {
                                 method_get_unit_file_state, SD_BUS_VTABLE_UNPRIVILEGED),
         SD_BUS_METHOD_WITH_ARGS("GetUnitProcesses", SD_BUS_ARGS("s", name), SD_BUS_RESULT("a(sus)", processes),
                                 method_get_unit_processes, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_METHOD_WITH_ARGS("StartTransientUnit",
+                                SD_BUS_ARGS("s", name, "s", mode, "a(sv)", properties, "a(sa(sv))", aux),
+                                SD_BUS_RESULT("o", job),
+                                method_start_transient_unit, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_METHOD_WITH_ARGS("SetEnvironment", SD_BUS_ARGS("as", assignments), SD_BUS_NO_RESULT,
+                                method_set_environment, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_METHOD_WITH_ARGS("UnsetEnvironment", SD_BUS_ARGS("as", names), SD_BUS_NO_RESULT,
+                                method_unset_environment, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_METHOD_WITH_ARGS("UnsetAndSetEnvironment",
+                                SD_BUS_ARGS("as", names, "as", assignments), SD_BUS_NO_RESULT,
+                                method_unset_and_set_environment, SD_BUS_VTABLE_UNPRIVILEGED),
+        /* dbus-broker forwards org.freedesktop.DBus.UpdateActivationEnvironment
+         * here as SetActivationEnvironment(a{ss}) (launch/launcher.c);
+         * upstream systemd does not export it, accepting it is a no-op. */
+        SD_BUS_METHOD("SetActivationEnvironment", "a{ss}", NULL,
+                      method_set_activation_environment, SD_BUS_VTABLE_UNPRIVILEGED),
         SD_BUS_METHOD("GetDefaultTarget", NULL, "s", method_get_default_target, SD_BUS_VTABLE_UNPRIVILEGED),
         SD_BUS_METHOD_WITH_ARGS("EnableUnitFiles",
                                 SD_BUS_ARGS("as", files, "b", runtime, "b", force),
@@ -2180,6 +3150,250 @@ static const sd_bus_vtable bus_job_vtable[] = {
 };
 
 /* --- connection management ------------------------------------------------------ */
+
+/* Per-connection disconnect notification for direct (private socket) peers.
+ * sd_bus_track only works on bus-client connections; on a direct connection
+ * sd-bus closes the bus when the peer hangs up, so a filter watching for the
+ * local Disconnected signal is the equivalent hook. */
+typedef struct PeerWatch {
+        sd_bus *bus;
+        sd_bus_slot *slot;
+        void (*handler)(void *userdata);
+        void *userdata;
+        struct PeerWatch *next;
+} PeerWatch;
+
+static void peer_watch_free(PeerWatch *w) {
+        sd_bus_slot_unref(w->slot);
+        free(w);
+}
+
+static int on_peer_disconnected(sd_bus_message *message, void *userdata, sd_bus_error *error) {
+        PeerWatch *w = ASSERT_PTR(userdata);
+
+        if (w->handler)
+                w->handler(w->userdata);
+        return 0;
+}
+
+static void bus_context_drop_peer(BusContext *c, sd_bus *bus) {
+        PeerWatch **p = &c->peers;
+
+        while (*p) {
+                if ((*p)->bus == bus) {
+                        PeerWatch *w = *p;
+                        *p = w->next;
+                        peer_watch_free(w);
+                } else
+                        p = &(*p)->next;
+        }
+        for (size_t i = 0; i < c->n_connections; i++)
+                if (c->connections[i] == bus) {
+                        c->connections[i] = c->connections[c->n_connections - 1];
+                        c->peer_ids[i] = c->peer_ids[c->n_connections - 1];
+                        c->n_connections--;
+                        break;
+                }
+}
+
+int bus_context_watch_peer(Manager *m, sd_bus *bus, void (*handler)(void *userdata), void *userdata) {
+        BusContext *c = m->bus;
+        PeerWatch *w;
+        int r;
+
+        if (!c)
+                return -ENOTCONN;
+        w = new0(PeerWatch, 1);
+        if (!w)
+                return -ENOMEM;
+        *w = (PeerWatch) { .bus = bus, .handler = handler, .userdata = userdata };
+        r = sd_bus_match_signal(bus, &w->slot, "org.freedesktop.DBus.Local",
+                                "/org/freedesktop/DBus/Local", "org.freedesktop.DBus.Local",
+                                "Disconnected", on_peer_disconnected, w);
+        if (r < 0) {
+                free(w);
+                return r;
+        }
+        w->next = c->peers;
+        c->peers = w;
+        return 0;
+}
+
+sd_bus *bus_context_sender_bus(Manager *m, sd_bus_message *message) {
+        BusContext *c = m->bus;
+        sd_bus *bus = sd_bus_message_get_bus(message);
+
+        if (!c || !bus)
+                return NULL;
+        if (bus == c->api_bus)
+                return bus;
+        for (size_t i = 0; i < c->n_connections; i++)
+                if (c->connections[i] == bus)
+                        return bus;
+        return NULL;
+}
+
+/* --- unit references ---------------------------------------------------------
+ * bus_unit_track_add_sender()/Ref()/Unref() in the pinned src/core/dbus-unit.c.
+ * Bus clients are tracked by name; direct peers by connection lifetime. */
+
+typedef struct UnitRef {
+        Unit *unit;
+        sd_bus *bus;                 /* direct connection, or NULL for a bus name */
+        char *name;
+        unsigned n;
+        struct UnitRef *next;
+} UnitRef;
+
+static UnitRef *unit_refs;           /* all direct-connection references */
+
+static void unit_ref_drop(UnitRef *r) {
+        UnitRef **p = &unit_refs;
+        while (*p) {
+                if (*p == r) {
+                        *p = r->next;
+                        break;
+                }
+                p = &(*p)->next;
+        }
+        free(r->name);
+        free(r);
+}
+
+static void unit_ref_peer_gone(void *userdata) {
+        UnitRef *r = ASSERT_PTR(userdata);
+        Unit *u = r->unit;
+
+        unit_ref_drop(r);
+        /* The client that pinned the unit is gone: let the GC decide. */
+        manager_gc_units(u->manager);
+}
+
+static int unit_refs_ensure_track(Unit *u) {
+        BusContext *c = u->manager->bus;
+        int r;
+
+        if (u->refs || !c || !c->api_bus)
+                return 0;
+        r = sd_bus_track_new(c->api_bus, &u->refs, NULL, NULL);
+        if (r < 0)
+                return r;
+        return sd_bus_track_set_recursive(u->refs, true);
+}
+
+int bus_unit_add_ref(Unit *u, sd_bus_message *message) {
+        sd_bus *bus = bus_context_sender_bus(u->manager, message);
+        const char *sender = sd_bus_message_get_sender(message);
+        int r;
+
+        if (!bus)
+                return -ENOTCONN;
+        u->was_referenced = true;
+        if (sd_bus_is_bus_client(bus) > 0) {
+                r = unit_refs_ensure_track(u);
+                if (r < 0)
+                        return r;
+                if (!u->refs)
+                        return -ENOTCONN;
+                return sd_bus_track_add_sender(u->refs, message);
+        }
+        if (!sender)
+                return -EINVAL;
+        for (UnitRef *q = unit_refs; q; q = q->next)
+                if (q->unit == u && q->bus == bus) {
+                        q->n++;
+                        return 0;
+                }
+        UnitRef *r2 = new0(UnitRef, 1);
+        if (!r2)
+                return -ENOMEM;
+        *r2 = (UnitRef) { .unit = u, .bus = bus, .name = strdup(sender), .n = 1 };
+        if (!r2->name) {
+                free(r2);
+                return -ENOMEM;
+        }
+        r = bus_context_watch_peer(u->manager, bus, unit_ref_peer_gone, r2);
+        if (r < 0) {
+                free(r2->name);
+                free(r2);
+                return r;
+        }
+        r2->next = unit_refs;
+        unit_refs = r2;
+        return 0;
+}
+
+int bus_unit_remove_ref(Unit *u, sd_bus_message *message) {
+        sd_bus *bus = bus_context_sender_bus(u->manager, message);
+
+        if (!bus)
+                return -ENOTCONN;
+        if (sd_bus_is_bus_client(bus) > 0) {
+                if (!u->refs)
+                        return -EUNATCH;
+                return sd_bus_track_remove_sender(u->refs, message);
+        }
+        for (UnitRef *q = unit_refs; q; q = q->next)
+                if (q->unit == u && q->bus == bus) {
+                        if (q->n > 1) {
+                                q->n--;
+                                return 0;
+                        }
+                        unit_ref_drop(q);
+                        return 0;
+                }
+        return -EUNATCH;
+}
+
+int bus_unit_ref_sender(Unit *u, sd_bus_message *message) {
+        sd_bus *bus = bus_context_sender_bus(u->manager, message);
+
+        if (!bus)
+                return 0;
+        if (sd_bus_is_bus_client(bus) > 0)
+                return u->refs ? sd_bus_track_count_sender(u->refs, message) : 0;
+        for (UnitRef *q = unit_refs; q; q = q->next)
+                if (q->unit == u && q->bus == bus)
+                        return (int) q->n;
+        return 0;
+}
+
+unsigned bus_unit_ref_count(Unit *u) {
+        unsigned n = sd_bus_track_count(u->refs);
+
+        for (UnitRef *q = unit_refs; q; q = q->next)
+                if (q->unit == u)
+                        n += q->n;
+        return n;
+}
+
+static void bus_unit_release_refs(Unit *u) {
+        UnitRef **p = &unit_refs;
+
+        while (*p) {
+                UnitRef *q = *p;
+                if (q->unit == u) {
+                        *p = q->next;
+                        /* Detach the peer watcher: it must not fire on a freed unit. */
+                        BusContext *c = u->manager->bus;
+                        if (c) {
+                                PeerWatch **w = &c->peers;
+                                while (*w) {
+                                        if ((*w)->userdata == q) {
+                                                PeerWatch *dead = *w;
+                                                *w = dead->next;
+                                                peer_watch_free(dead);
+                                        } else
+                                                w = &(*w)->next;
+                                }
+                        }
+                        free(q->name);
+                        free(q);
+                } else
+                        p = &q->next;
+        }
+        u->refs = sd_bus_track_unref(u->refs);
+}
 
 static int bus_setup_vtables(BusContext *c, sd_bus *bus) {
         Manager *m = c->manager;
@@ -2339,6 +3553,11 @@ static int bus_connect_api(BusContext *c) {
                                 "Connected", on_api_connected, c);
         if (r < 0)
                 return r;
+        r = sd_bus_match_signal(bus, NULL, "org.freedesktop.DBus.Local",
+                                "/org/freedesktop/DBus/Local", "org.freedesktop.DBus.Local",
+                                "Disconnected", on_api_disconnected, c);
+        if (r < 0)
+                return r;
         c->api_bus = TAKE_PTR(bus);
         return 0;
 }
@@ -2349,6 +3568,46 @@ static int on_api_connected(sd_bus_message *message, void *userdata, sd_bus_erro
         r = sd_bus_request_name(sd_bus_message_get_bus(message), "org.freedesktop.systemd1", 0);
         if (r < 0)
                 log_warning_errno(r, "Failed to request org.freedesktop.systemd1 on the bus: %m");
+        return 0;
+}
+
+static int on_api_disconnected(sd_bus_message *message, void *userdata, sd_bus_error *error);
+
+static int bus_api_arm_reconnect(BusContext *c) {
+        int r;
+
+        if (c->api_reconnect)
+                return 0;
+        r = sd_event_add_time_relative(c->manager->event, &c->api_reconnect, CLOCK_MONOTONIC,
+                                       USEC_PER_SEC, 0, on_api_reconnect, c);
+        if (r < 0)
+                return r;
+        return sd_event_source_set_enabled(c->api_reconnect, SD_EVENT_ONESHOT);
+}
+
+static int on_api_disconnected(sd_bus_message *message, void *userdata, sd_bus_error *error) {
+        BusContext *c = ASSERT_PTR(userdata);
+
+        /* The broker went away (restart, reload): drop the dead connection
+         * and keep trying; watch_bind alone only covers the initial connect. */
+        log_info("Lost connection to the message bus; reconnecting.");
+        c->api_bus = sd_bus_close_unref(c->api_bus);
+        c->subscribed = sd_bus_track_unref(c->subscribed);
+        return bus_api_arm_reconnect(c);
+}
+
+static int on_api_reconnect(sd_event_source *s, uint64_t usec, void *userdata) {
+        BusContext *c = ASSERT_PTR(userdata);
+        int r;
+
+        c->api_reconnect = sd_event_source_disable_unref(c->api_reconnect);
+        if (c->api_bus)
+                return 0;
+        r = bus_connect_api(c);
+        if (r < 0) {
+                log_debug_errno(r, "Message bus not reachable yet: %m");
+                return bus_api_arm_reconnect(c);
+        }
         return 0;
 }
 
@@ -2407,6 +3666,12 @@ void bus_context_free(Manager *m) {
 
         if (!c)
                 return;
+        while (c->peers) {
+                PeerWatch *w = c->peers;
+                c->peers = w->next;
+                peer_watch_free(w);
+        }
+        sd_event_source_disable_unref(c->api_reconnect);
         for (size_t i = 0; i < c->n_connections; i++)
                 sd_bus_close_unref(c->connections[i]);
         free(c->connections);
@@ -2451,14 +3716,71 @@ void bus_unit_send_change(Unit *u) {
         if (!c)
                 return;
 
+        /* bus_foreach_bus() in the pinned src/core/dbus.c: the API bus gets
+         * unit signals when somebody subscribed or when the unit itself is
+         * referenced by a bus client (systemd-run --wait, dbus-broker's
+         * activation watch); neither calls Subscribe(). */
+        bool api = c->api_bus &&
+                   ((c->subscribed && sd_bus_track_count(c->subscribed) > 0) ||
+                    bus_unit_ref_count(u) > 0);
+
+        /* systemctl status / systemd-run --wait watch these: the unit result
+         * and main exit status must travel with the state change. */
         for (size_t i = 0; i < c->n_connections; i++)
                 (void) sd_bus_emit_properties_changed(c->connections[i], u->bus_path,
                                                       "org.freedesktop.systemd1.Unit",
                                                       "ActiveState", "SubState", NULL);
-        if (c->api_bus && c->subscribed && sd_bus_track_count(c->subscribed) > 0)
+        if (api)
                 (void) sd_bus_emit_properties_changed(c->api_bus, u->bus_path,
                                                       "org.freedesktop.systemd1.Unit",
                                                       "ActiveState", "SubState", NULL);
+        if (u->type == UNIT_SERVICE) {
+                static const char *const service_props[] = {
+                        "Result", "ExecMainStatus", "ExecMainCode", "ExecMainPID", "MainPID",
+                        "ExecMainExitTimestamp", "ExecMainExitTimestampMonotonic",
+                        "InactiveEnterTimestamp", "InactiveEnterTimestampMonotonic",
+                        "ActiveEnterTimestamp", "ActiveEnterTimestampMonotonic",
+                        "InactiveExitTimestamp", "InactiveExitTimestampMonotonic",
+                        "StatusText", "NRestarts", NULL,
+                };
+                /* Job lives on the Unit interface, not Service. */
+                static const char *const unit_extra_props[] = { "Job", NULL };
+                for (size_t i = 0; i < c->n_connections; i++)
+                        (void) sd_bus_emit_properties_changed_strv(c->connections[i], u->bus_path,
+                                                                   "org.freedesktop.systemd1.Service",
+                                                                   (char**) service_props);
+                if (api)
+                        (void) sd_bus_emit_properties_changed_strv(c->api_bus, u->bus_path,
+                                                                   "org.freedesktop.systemd1.Service",
+                                                                   (char**) service_props);
+                for (size_t i = 0; i < c->n_connections; i++)
+                        (void) sd_bus_emit_properties_changed_strv(c->connections[i], u->bus_path,
+                                                                   "org.freedesktop.systemd1.Unit",
+                                                                   (char**) unit_extra_props);
+                if (api)
+                        (void) sd_bus_emit_properties_changed_strv(c->api_bus, u->bus_path,
+                                                                   "org.freedesktop.systemd1.Unit",
+                                                                   (char**) unit_extra_props);
+        }
+}
+
+void bus_unit_new(Unit *u) {
+        bus_emit_all(u->manager, "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager",
+                     "UnitNew", "so", u->name, u->bus_path);
+}
+
+void bus_unit_removed(Unit *u) {
+        BusContext *c = u->manager->bus;
+
+        bus_unit_release_refs(u);
+        if (c) {
+                for (size_t i = 0; i < c->n_connections; i++)
+                        (void) sd_bus_emit_object_removed(c->connections[i], u->bus_path);
+                if (c->api_bus)
+                        (void) sd_bus_emit_object_removed(c->api_bus, u->bus_path);
+        }
+        bus_emit_all(u->manager, "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager",
+                     "UnitRemoved", "so", u->name, u->bus_path);
 }
 
 void bus_job_removed(Manager *m, Job *j) {

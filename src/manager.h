@@ -172,6 +172,9 @@ struct Unit {
         bool restart_after_stop;
         bool socket_triggered;
         bool post_done;
+        bool transient;              /* created via StartTransientUnit, no fragment on disk */
+        bool collect_inactive_or_failed; /* CollectMode=inactive-or-failed */
+        bool was_referenced;         /* a client held a Ref at some point */
         bool condition_failed;
         bool conditions_checked;
         bool condition_result;
@@ -201,7 +204,13 @@ struct Unit {
         char *bus_name;
         bool bus_name_owned;
         sd_bus_slot *bus_name_slot;
+        sd_bus_track *refs;          /* Ref()/Unref()/AddRef clients (bus only) */
         char *standard_error;
+        /* StandardInput/Output/ErrorFileDescriptor (systemd-run --pipe/--pty):
+         * client descriptors duplicated at StartTransientUnit time. */
+        int stdin_fd;
+        int stdout_fd;
+        int stderr_fd;
         UnitCondition *conditions;
         char **sockets;
         bool sockets_set;
@@ -280,6 +289,7 @@ struct Manager {
         unsigned n_jobs;
         uint32_t next_job_id;
         Job *job_queue;
+        char **environment;          /* manager environment block (SetEnvironment) */
         usec_t startup_timestamp;
         usec_t startup_monotonic;
         int notify_fd;
@@ -344,6 +354,18 @@ void bus_job_new(Manager *m, Job *j);
 int bus_unit_watch_name(Unit *u);
 void bus_unit_unwatch_name(Unit *u);
 void manager_jobs_gc(Manager *m);
+void manager_gc_units(Manager *m);
+int manager_environment_modify(Manager *m, char **minus, char **plus);
 Unit *unit_new(Manager *m, const char *name);
 void unit_free(Unit *u);
 void unit_reset_config(Unit *u);
+int unit_make_transient(Unit *u);
+int unit_load_transient(Unit *u);
+void bus_unit_new(Unit *u);
+void bus_unit_removed(Unit *u);
+int bus_unit_add_ref(Unit *u, sd_bus_message *message);
+int bus_unit_remove_ref(Unit *u, sd_bus_message *message);
+unsigned bus_unit_ref_count(Unit *u);
+int bus_unit_ref_sender(Unit *u, sd_bus_message *message);
+sd_bus *bus_context_sender_bus(Manager *m, sd_bus_message *message);
+int bus_context_watch_peer(Manager *m, sd_bus *bus, void (*handler)(void *userdata), void *userdata);

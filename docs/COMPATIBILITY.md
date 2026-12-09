@@ -77,6 +77,8 @@ GAPS.md，对齐后从该清单移除并在此增补。
 
 - GetUnit、LoadUnit
 - StartUnit、StopUnit、RestartUnit、ReloadUnit、TryRestartUnit
+- StartTransientUnit
+- SetEnvironment、UnsetEnvironment、UnsetAndSetEnvironment
 - ListUnits、ListUnitsByPatterns、ListUnitFiles、GetUnitFileState
 - GetUnitProcesses、Subscribe、Unsubscribe、Reload
 - EnableUnitFiles、DisableUnitFiles、EnableUnitFilesWithFlags、
@@ -90,6 +92,77 @@ enable/disable 在 unit 搜索路径中管理 `[Install]` 的
 
 未实现的方法返回 `org.freedesktop.DBus.Error.UnknownMethod`。客户端
 兼容性必须来自该协议行为，而不是检查客户端的 Version 字符串。
+
+`LoadUnit` 只加载并返回对象路径（含 not-found 与 masked 的 stub）；
+load 状态经 `LoadState`/`LoadError` 读取。`StartUnit` 等 job 方法按
+`bus_unit_validate_load_state()`（src/core/dbus-unit.c）报错：
+`/dev/null` mask 的 unit 为 `org.freedesktop.systemd1.UnitMasked`
+（"Unit X is masked."），坏设置为 `BadUnitSetting`，不存在为
+`NoSuchUnit`；对从未加载的 unit 调用 `StopUnit` 亦为 `NoSuchUnit`。
+dbus-broker 据此把激活失败记为 "is masked" / "could not be found"。
+
+管理器全局环境块（dbus.c `method_set_environment` 等、manager.c
+`manager_environment_modify`）由 `Environment` 属性与
+`systemctl show-environment` 报告，`systemctl set-environment`/
+`unset-environment` 走同一方法；此后 spawn 的服务在 unit 赋值之下、
+继承环境之上合入该块（manager.c `unit_build_environment`）。
+dbus-broker 收到 `org.freedesktop.DBus.UpdateActivationEnvironment`
+后转发的 `SetEnvironment(as)` 因此生效；非上游键
+`SetActivationEnvironment(a{ss})` 被接受并丢弃。
+
+### 瞬态 unit（StartTransientUnit）
+
+签名 `ssa(sv)a(sa(sv)) → o`（dbus.c `method_start_transient_unit`，
+对应 src/core/dbus-manager.c）。名称须为无 fragment、无 job 的
+service/socket/timer/path 名（`unit_is_pristine`），否则 `UnitExists`；
+masked 名为 `UnitMasked`。属性两遍处理：先校验（`sd_bus_message_rewind`）
+再应用，未知属性为 `PropertyReadOnly`（"Cannot set property X, or
+unknown property."），非法值（如 `Type=bogus`）为 `InvalidArgs`；
+service 缺 `ExecStart` 为 `BadUnitSetting`。aux 列表中的 unit 一并创建
+并入队 start job。
+
+已实现的 service 属性：`Description`、依赖（`Requires/Wants/...`）、
+`CollectMode`（`inactive`/`inactive-or-failed`）、`AddRef`、`Type`、
+`Restart`、`RemainAfterExit`、`RestartUSec/TimeoutStartUSec/TimeoutStopUSec`、
+`NotifyAccess`、`BusName`、`PIDFile`、`Exec*`/`Exec*Ex`（`a(sasb)` /
+`a(sasas)`，含 `ignore-failure`、`no-env-expand`）、`User/Group`、
+`WorkingDirectory`、`Environment/UnsetEnvironment/PassEnvironment/
+EnvironmentFiles/ExecSearchPath`、`StandardError`（inherit/null）、
+`StandardInput/Output/ErrorFileDescriptor`（`h`，dup 后接到子进程
+stdio，manager.c `unit_spawn`）、`Sockets`。非目标设置警告一次并忽略。
+瞬态属性值按上游 D-Bus 语义原样保存，不做 `%` 说明符展开。
+
+瞬态 unit 无 fragment（`FragmentPath` 为空、`Transient=yes`、
+`GetUnitFileState` 为 `transient`），不出现在 `list-unit-files`；
+`daemon-reload` 保留其配置（manager.c `manager_reload`）。停止后
+可用普通 `StartUnit/StopUnit/RestartUnit` 再次操作。
+`CollectMode=inactive-or-failed` 的 unit 在 inactive/failed 且无 job、
+无进程、无客户端引用时回收并发 `UnitRemoved`（manager.c
+`manager_gc_units`）；回收后同名对象路径重新呈现 not-found stub。
+其余瞬态 unit 停止后保留以便再次 start/restart，直到曾被持有的客户端
+引用全部释放（与上游立即回收的差异见 GAPS.md）。瞬态 unit 不写入
+`<runtime>/systemd-lite/` 状态镜像，管理器重启后不复活。
+
+`systemd-run` 服务形态可用：`--unit`、`-p`、`--setenv`、
+`--working-directory`、`--wait`（经总线监听 PropertiesChanged 并传播
+退出码）、`--pipe`（stdio fd 转发）、`--collect`。定时器/scope 形态
+（`--on-active=` 等）与 `--pty` 不可用，见 GAPS.md。
+
+Unit 对象的 `Ref`/`Unref` 与 `AddRef` 属性按发送者计数引用（总线客户端
+用 `sd_bus_track`，直连客户端按连接生命周期，dbus.c `bus_unit_add_ref`）；
+被引用的 unit 不回收，且无需 `Subscribe` 即向 API 总线发
+PropertiesChanged（`bus_unit_send_change`，对应上游 `bus_foreach_bus`），
+dbus-broker 的激活监视与 `systemd-run --wait` 依赖此路径。
+`User`/`Group` 在 Service 接口导出，`UID`/`GID` 按配置查 passwd。
+
+### D-Bus 激活（dbus-broker）
+
+带 `SystemdService=` 的 `.service` 文件：broker `LoadUnit` + `StartUnit`；
+不带时 broker 自行生成 `dbus-<unique>-<escaped(name)>@<n>.service` 并
+`StartTransientUnit`（`ExecStart` 取自 `Exec=`，`KillMode=process`、
+`CollectMode=inactive-or-failed`），管理器无需解析
+`/usr/share/dbus-1/services`。dconf、gvfs、tumbler、IBus portal 等
+无 `SystemdService=` 的服务因此可按需激活（tests/m9-transient.sh）。
 
 Job 语义遵循固定版本的 `src/core/job.c` 与 `src/core/transaction.c`：
 相同的待处理请求合并；restart 吸收先前的 start/stop 请求，并只在

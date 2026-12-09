@@ -131,6 +131,7 @@ static void socket_close_fds(Unit *u) {
 }
 
 static Unit *socket_service_unit(Unit *u) {
+        /* Cleared by manager_gc_units() when the service is collected. */
         if (u->activated_service)
                 return u->activated_service;
         if (!u->socket_service)
@@ -279,6 +280,14 @@ static char **unit_build_environment(Unit *u) {
         STRV_FOREACH(name, u->pass_environment) {
                 const char *v = secure_getenv(*name);
                 if (v && strv_extendf(&env, "%s=%s", *name, v) < 0)
+                        return NULL;
+        }
+        /* Manager environment block (SetEnvironment/UnsetEnvironment, the
+         * "environment block of the service manager" in systemd.exec(5)):
+         * above inherited/PassEnvironment values, below unit assignments. */
+        STRV_FOREACH(e, u->manager->environment) {
+                _cleanup_free_ char *copy = strdup(*e);
+                if (!copy || strv_env_replace_consume(&env, TAKE_PTR(copy)) < 0)
                         return NULL;
         }
 
@@ -444,9 +453,16 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
                 except_fds[n_except++] = socket_fds[i];
         size_t n_listen_parent = n_except;
         except_fds[n_except++] = exec_pipe[1];
-        r = safe_fork_full(u->name, NULL, except_fds, n_except,
-                           FORK_RESET_SIGNALS|FORK_CLOSE_ALL_FDS|FORK_PACK_FDS,
-                           &pid);
+        /* StandardInput/Output/ErrorFileDescriptor: connect the client's
+         * descriptors to the child's stdio (exec-invoke setup_input/output).
+         * rearrange_stdio() consumes them, so they must not be packed. */
+        int stdio_fds[3] = { u->stdin_fd, u->stdout_fd, u->stderr_fd };
+        bool have_stdio_fds = u->stdin_fd >= 0 || u->stdout_fd >= 0 || u->stderr_fd >= 0;
+        ForkFlags fork_flags = FORK_RESET_SIGNALS|FORK_CLOSE_ALL_FDS|FORK_PACK_FDS;
+        if (have_stdio_fds)
+                fork_flags |= FORK_REARRANGE_STDIO;
+        r = safe_fork_full(u->name, have_stdio_fds ? stdio_fds : NULL, except_fds, n_except,
+                           fork_flags, &pid);
         if (r < 0) {
                 safe_close_pair(exec_pipe);
                 return r;
@@ -2047,6 +2063,94 @@ int manager_run_pending(Manager *m) {
                 if (!progressed)
                         break;
         }
+        manager_gc_units(m);
+        return 0;
+}
+
+/* --- transient unit garbage collection ------------------------------------
+ * unit_may_gc()/unit_gc_sweep() in the pinned src/core/unit.c: a transient
+ * unit is released once it is inactive (or failed with
+ * CollectMode=inactive-or-failed), has no job, no processes, no client
+ * reference, and no active unit depends on it. */
+
+static bool unit_may_gc(Unit *u) {
+        if (!u->transient || u->job || u->start_requested || u->stop_requested ||
+            u->phase != PHASE_IDLE || u->main_pid > 0 || u->control_pid > 0 ||
+            u->restart_after_stop)
+                return false;
+        /* A stopped unit is kept until something releases it explicitly
+         * (CollectMode=inactive-or-failed, or the last client reference
+         * going away after one was held): systemctl stop/start/restart of a
+         * transient service must keep working after it settled. */
+        if (!u->collect_inactive_or_failed && !u->was_referenced)
+                return false;
+        if (bus_unit_ref_count(u) > 0)
+                return false;
+        if (u->collect_inactive_or_failed) {
+                if (!IN_SET(u->active_state, UNIT_INACTIVE, UNIT_FAILED))
+                        return false;
+        } else if (u->active_state != UNIT_INACTIVE)
+                return false;
+
+        for (Unit *other = u->manager->units; other; other = other->next) {
+                if (other == u || other->job || other->start_requested ||
+                    other->phase != PHASE_IDLE || other->main_pid > 0 || other->control_pid > 0)
+                        continue;
+                for (Dependency *d = other->dependencies; d; d = d->next)
+                        if (IN_SET(d->kind, DEP_REQUIRES, DEP_WANTS, DEP_BINDS_TO, DEP_PART_OF) &&
+                            streq(d->name, u->name))
+                                return false;
+        }
+        return true;
+}
+
+void manager_gc_units(Manager *m) {
+        Unit **p = &m->units;
+
+        while (*p) {
+                Unit *u = *p;
+                if (unit_may_gc(u)) {
+                        *p = u->next;
+                        u->next = NULL;
+                        /* Sockets cache the service they trigger; the pointer
+                         * must not dangle after collection. */
+                        for (Unit *other = m->units; other; other = other->next)
+                                if (other->activated_service == u)
+                                        other->activated_service = NULL;
+                        bus_unit_removed(u);
+                        unit_free(u);
+                } else
+                        p = &u->next;
+        }
+}
+
+/* manager_client_environment_modify() in the pinned src/core/manager.c. */
+int manager_environment_modify(Manager *m, char **minus, char **plus) {
+        _cleanup_strv_free_ char **l = NULL;
+
+        if (strv_isempty(minus) && strv_isempty(plus))
+                return 0;
+        if (!strv_isempty(m->environment)) {
+                l = strv_copy(m->environment);
+                if (!l)
+                        return -ENOMEM;
+        }
+        if (!strv_isempty(minus)) {
+                char **a = strv_env_delete(l, 1, minus);
+                if (!a)
+                        return -ENOMEM;
+                strv_free(l);
+                l = a;
+        }
+        if (!strv_isempty(plus)) {
+                char **b = strv_env_merge(l, plus);
+                if (!b)
+                        return -ENOMEM;
+                strv_free(l);
+                l = b;
+        }
+        strv_free(m->environment);
+        m->environment = TAKE_PTR(l);
         return 0;
 }
 
@@ -2070,6 +2174,12 @@ Unit *manager_load_unit(Manager *m, const char *name) {
                 if (!u)
                         return NULL;
         }
+        /* manager_unit_cache_should_retry_load() in the pinned
+         * src/core/manager.c: a unit whose fragment was missing is looked up
+         * on disk again, so a unit file that appeared after the last lookup
+         * can be started without daemon-reload. */
+        if (u->load_state == UNIT_NOT_FOUND && !u->transient)
+                u->load_state = UNIT_STUB;
         if (u->load_state == UNIT_STUB)
                 (void) unit_load(u);
         return u;
@@ -2210,6 +2320,7 @@ void manager_free(Manager *m) {
                 unit_free(u);
         }
         strv_free(m->unit_paths);
+        strv_free(m->environment);
         free(m->runtime_root);
         free(m->state_path);
         free(m->default_target);
@@ -2239,6 +2350,11 @@ int manager_save_state(Manager *m) {
                 _cleanup_free_ char *fn = NULL, *content = NULL;
                 int r;
 
+                /* Transient units live in memory only: a stale state file
+                 * would resurrect them as not-found stubs with old state
+                 * after a manager restart. */
+                if (u->transient)
+                        continue;
                 fn = path_join(m->state_path, u->name);
                 if (!fn)
                         return -ENOMEM;
@@ -2361,6 +2477,8 @@ int manager_reload(Manager *m) {
         for (Unit *u = m->units; u; u = u->next) {
                 int r;
 
+                if (u->transient)
+                        continue;
                 if (u->load_state == UNIT_STUB)
                         continue;
                 u->load_state = UNIT_STUB;

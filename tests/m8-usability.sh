@@ -248,6 +248,11 @@ grep -q "USER=\\[$pw_name\\]" "$root/userenv.out"
 grep -q "LOGNAME=\\[$pw_name\\]" "$root/userenv.out"
 grep -q "SHELL=\\[$pw_shell\\]" "$root/userenv.out"
 grep -q "SPEC=\\[h:$pw_home U:$pw_uid G:$pw_gid\\]" "$root/userenv.out"
+# The configured identity is exported on the Service interface too.
+sc show userenv.service -p User -p Group | grep -q "^User=$pw_name$"
+sc show userenv.service -p User -p Group | grep -q '^Group=$'
+sc show dropin-user.service -p User | grep -q "^User=$pw_name$"
+sc show stderr-null.service -p User | grep -q '^User=$'
 
 wait_state stderr-null.service active
 grep -q visible "$root/daemon.log"

@@ -10,6 +10,7 @@
 #include "alloc-util.h"
 #include "chase.h"
 #include "dirent-util.h"
+#include "env-util.h"
 #include "fs-util.h"
 #include "manager.h"
 #include "fd-util.h"
@@ -92,6 +93,7 @@ void unit_free(Unit *u) {
 
         free(u->name);
         free(u->bus_path);
+        sd_bus_track_unref(u->refs);
         free(u->substate);
         free(u->description);
         free(u->fragment_path);
@@ -130,6 +132,9 @@ void unit_free(Unit *u) {
         sd_event_source_disable_unref(u->timer_source_monotonic);
         sd_event_source_disable_unref(u->path_source);
         safe_close(u->path_inotify_fd);
+        safe_close(u->stdin_fd);
+        safe_close(u->stdout_fd);
+        safe_close(u->stderr_fd);
         if (u->exec_fd >= 0)
                 close(u->exec_fd);
         socket_listen_free(u->listen);
@@ -167,6 +172,9 @@ Unit *unit_new(Manager *m, const char *name) {
                 .restart_burst = 5,
                 .exec_fd = -EBADF,
                 .path_inotify_fd = -EBADF,
+                .stdin_fd = -EBADF,
+                .stdout_fd = -EBADF,
+                .stderr_fd = -EBADF,
                 .socket_mode = 0666,
                 .backlog = SOMAXCONN,
                 .timer_accuracy_usec = USEC_PER_SEC,
@@ -184,6 +192,10 @@ Unit *unit_new(Manager *m, const char *name) {
 }
 
 void unit_reset_config(Unit *u) {
+        /* Transient configuration lives in memory only (unit_make_transient);
+         * a reload keeps it, like upstream's MANAGER_IS_RELOADING check. */
+        if (u->transient)
+                return;
         u->description = mfree(u->description);
         strv_free(u->documentation);
         u->documentation = NULL;
@@ -252,6 +264,85 @@ void unit_reset_config(Unit *u) {
         path_spec_free(u->paths);
         u->paths = NULL;
         u->path_unit = mfree(u->path_unit);
+}
+
+/* unit_make_transient()/unit_load() for UNIT_STUB transient units in the
+ * pinned src/core/unit.c: no fragment file, configuration comes from the
+ * StartTransientUnit properties, defaults are filled in after parsing. */
+int unit_make_transient(Unit *u) {
+        unit_reset_config(u);
+        u->fragment_path = mfree(u->fragment_path);
+        u->load_error = mfree(u->load_error);
+        u->transient = true;
+        u->load_state = UNIT_STUB;
+        return 0;
+}
+
+int unit_load_transient(Unit *u) {
+        int r;
+
+        /* Transient Exec* values arrive verbatim over D-Bus
+         * (bus_set_transient_exec_command in the pinned src/core/dbus-execute.c);
+         * % specifiers are only expanded for unit-file settings. */
+        /* Same post-load rules as unit_load() in config.c for the settings a
+         * transient unit can carry. */
+        if (u->type == UNIT_SERVICE && !u->commands[PHASE_START]) {
+                u->load_state = UNIT_BAD_SETTING;
+                u->load_error = strdup("Service has no ExecStart= setting");
+                return -ENOEXEC;
+        }
+        if (u->type == UNIT_SERVICE && u->service_kind == SERVICE_NOTIFY &&
+            u->notify_access == NOTIFY_NONE)
+                u->notify_access = NOTIFY_MAIN;
+        if (u->type == UNIT_SERVICE && u->service_kind == SERVICE_DBUS && !u->bus_name) {
+                u->load_state = UNIT_BAD_SETTING;
+                u->load_error = strdup("Service has no BusName= setting");
+                return -ENOEXEC;
+        }
+        if (u->type == UNIT_SOCKET && !u->listen) {
+                u->load_state = UNIT_BAD_SETTING;
+                u->load_error = strdup("Socket has no Listen= setting");
+                return -ENOEXEC;
+        }
+        if (u->type == UNIT_SOCKET && !u->socket_service) {
+                _cleanup_free_ char *service = NULL;
+                r = unit_name_change_suffix(u->name, ".service", &service);
+                if (r < 0)
+                        return r;
+                u->socket_service = TAKE_PTR(service);
+        }
+        if (u->type == UNIT_SOCKET) {
+                r = unit_add_dependency(u, DEP_BEFORE, u->socket_service);
+                if (r < 0)
+                        return r;
+        }
+        if (u->type == UNIT_TIMER && !u->timers) {
+                u->load_state = UNIT_BAD_SETTING;
+                u->load_error = strdup("Timer has no On*= setting");
+                return -ENOEXEC;
+        }
+        if (u->type == UNIT_TIMER && !u->timer_unit) {
+                _cleanup_free_ char *service = NULL;
+                r = unit_name_change_suffix(u->name, ".service", &service);
+                if (r < 0)
+                        return r;
+                u->timer_unit = TAKE_PTR(service);
+        }
+        if (u->type == UNIT_PATH && !u->paths) {
+                u->load_state = UNIT_BAD_SETTING;
+                u->load_error = strdup("Path has no Path*= setting");
+                return -ENOEXEC;
+        }
+        if (u->type == UNIT_PATH && !u->path_unit) {
+                _cleanup_free_ char *service = NULL;
+                r = unit_name_change_suffix(u->name, ".service", &service);
+                if (r < 0)
+                        return r;
+                u->path_unit = TAKE_PTR(service);
+        }
+        u->load_state = UNIT_LOADED;
+        u->need_daemon_reload = false;
+        return 0;
 }
 
 int unit_add_dependency(Unit *u, DependencyKind kind, const char *name) {
@@ -548,7 +639,9 @@ int unit_file_state(Unit *u, char **ret) {
         const char *state;
         bool persistent = false, runtime = false;
 
-        if (u->load_state == UNIT_MASKED)
+        if (u->transient)
+                state = "transient";
+        else if (u->load_state == UNIT_MASKED)
                 state = "masked";
         else if (u->load_state == UNIT_NOT_FOUND || !u->fragment_path)
                 state = "not-found";

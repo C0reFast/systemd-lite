@@ -68,3 +68,9 @@ test('m8-usability',
      args: systemd_lite,
      suite: 'black-box',
      timeout: 180)
+
+test('m9-transient',
+     find_program('m9-transient.sh'),
+     args: systemd_lite,
+     suite: 'black-box',
+     timeout: 240)

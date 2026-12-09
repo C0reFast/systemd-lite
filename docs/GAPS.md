@@ -31,7 +31,7 @@ systemd 257 及 `vendor/systemd` 固定版本源码（版本记录见
 | `$WATCHDOG_PID/$WATCHDOG_USEC` | `WatchdogSec=` 启用时 | 未生成（watchdog 非目标） | 非目标 |
 | `$RUNTIME_DIRECTORY` 等目录变量、`$CREDENTIALS_DIRECTORY` | 对应 `*Directory=`/`LoadCredential=` 启用时 | 未生成（目录/凭据管理非目标） | 非目标 |
 | `$TERM` | `TTYPath=` 等场景 | 未生成 | 非目标 |
-| `DefaultEnvironment=`、`systemctl set-environment` | 管理器全局环境块 | 未实现；Manager `Environment` 属性恒为空（dbus.c `mgr_prop_environment`） | 缺失 |
+| `DefaultEnvironment=` | 管理器配置的全局环境块 | Manager `SetEnvironment`/`UnsetEnvironment`/`UnsetAndSetEnvironment` 与 `systemctl set-environment/show-environment` 已实现（dbus.c `method_set_environment`、manager.c `manager_environment_modify`）；`DefaultEnvironment=` 配置文件键仍警告忽略 | 简化 |
 | `%h/%U/%G` 说明符 | 按运行用户解析 | 已按运行用户（`User=` 或管理器 euid）的 passwd 条目解析（unit.c `unit_specifier_printf`） | — |
 | 说明符集合 | 完整集（`%a %b %m %H %l %s %v %T %V %C %L %S %E %y %f` 等） | 仅 `%n %p %N %i %j %t %h %U %G %%`；未知说明符按设置警告忽略 | 简化 |
 
@@ -58,7 +58,7 @@ systemd 257 及 `vendor/systemd` 固定版本源码（版本记录见
 | 事务原子性 | 整个事务先验证后应用，失败回滚 | 无事务验证；启动闭包逐个标记，失败不回滚 | 简化 |
 | `JobTimeoutSec=` 等 | job 级超时 | 警告忽略（只有 start/stop 超时） | 非目标 |
 | `AllowIsolate=/IgnoreOnIsolate=` | isolate 控制 | 警告忽略 | 非目标 |
-| `CollectMode=` | GC 策略 | 警告忽略 | 非目标 |
+| `CollectMode=` | GC 策略 | 瞬态 unit 经 `StartTransientUnit` 的 `CollectMode` 属性已生效（manager.c `unit_may_gc`）；unit 文件中的 `CollectMode=` 仍警告忽略（config.c 表项） | 简化 |
 | `StartLimitAction=` | 触发动作 | 警告忽略（start-limit 判定本身已实现，`Result=start-limit-hit`） | 非目标 |
 
 ## 3. 服务执行（systemd.service(5)）
@@ -83,7 +83,7 @@ systemd 257 及 `vendor/systemd` 固定版本源码（版本记录见
 | `User=/Group=` | 完整凭据切换（initgroups、PAM 可选） | `setgroups(0)+setgid+setuid`（manager.c），无 supplementary groups 按目标用户初始化、无 PAM | 简化 |
 | `SupplementaryGroups=/DynamicUser=` 等 | 支持 | 未知键忽略/非目标 | 非目标 |
 | `UMask=/Nice=/Limit*=/IOScheduling*=/CPUScheduling*=` | 进程属性 | 警告忽略，继承管理器值 | 非目标 |
-| `StandardOutput=/StandardError=` | journal/file/fd 等重定向 | `StandardError=null` 已实现；其余值警告忽略，子进程继承管理器 stdio | 简化 |
+| `StandardOutput=/StandardError=` | journal/file/fd 等重定向 | `StandardError=null` 已实现；瞬态 unit 的 `StandardInput/Output/ErrorFileDescriptor`（`systemd-run --pipe`）已实现（dbus.c `transient_set_property`、manager.c `unit_spawn`）；其余值警告忽略，子进程继承管理器 stdio | 简化 |
 | `RootDirectory=/RootImage=`、`MountAPIVFS=` | chroot/镜像 | 警告忽略 | 非目标 |
 | 沙箱设置（`PrivateTmp=`、`ProtectSystem=`、`SystemCallFilter=`、`CapabilityBoundingSet=`、`NoNewPrivileges=` 等） | 命名空间/seccomp/caps | 警告忽略，进程不受限 | 非目标 |
 | `OOMPolicy=/OOMScoreAdjust=` | OOM 策略 | 警告忽略 | 非目标 |
@@ -132,19 +132,24 @@ systemd 257 及 `vendor/systemd` 固定版本源码（版本记录见
 | 项 | 标准 systemd | systemd-lite | 类别 |
 | --- | --- | --- | --- |
 | Manager 方法集 | 全集 | 已实现 COMPATIBILITY.md 所列最小集 + ReloadOrRestart/TryRestart、ResetFailed(Unit)、GetJob/CancelJob/ClearJobs、ListJobs、ListUnitsFiltered/ByNames、ListUnitFilesByPatterns、GetDefaultTarget | 简化 |
-| `StartTransientUnit/StartAuxiliaryScope/EnqueueUnitJob` | 瞬态 unit（systemd-run 依赖） | 未实现，返回 UnknownMethod；`systemd-run` 不可用 | 缺失 |
+| `StartTransientUnit` | 瞬态 unit（systemd-run、dbus-broker 无 `SystemdService=` 的激活依赖） | 已实现 service 类型的完整属性子集与 aux 列表（dbus.c `method_start_transient_unit`）；socket/timer/path 名称被接受但其 `Listen`/`TimersMonotonic`/`TimersCalendar`/`Paths` 等类型专属属性未实现，返回 PropertyReadOnly；`systemd-run --on-active=` 等定时器形态不可用 | 简化 |
+| `StartAuxiliaryScope/EnqueueUnitJob` | 辅助 scope / 入队 job | 未实现 | 缺失 |
 | `SetUnitProperties` | 运行时改属性 | 未实现 | 缺失 |
 | `KillUnit` | whom=main/control/all + cgroup | 仅向 main/control PID 发信号（dbus.c `unit_method_kill`），无 all 语义 | 简化 |
-| `FreezeUnit/ThawUnit/CleanUnit/RefUnit/UnrefUnit` | 支持 | 未实现 | 非目标 |
-| `SetEnvironment/UnsetEnvironment`（Manager） | 全局环境块 | 未实现 | 缺失 |
+| `FreezeUnit/ThawUnit/CleanUnit` | 支持 | 未实现 | 非目标 |
+| `RefUnit/UnrefUnit`（Manager） | 按名引用 | 未实现；Unit 对象的 `Ref`/`Unref` 与 `StartTransientUnit` 的 `AddRef` 已实现（dbus.c `bus_unit_add_ref`） | 简化 |
+| `SetEnvironment/UnsetEnvironment`（Manager） | 全局环境块 | 已实现（含 `UnsetAndSetEnvironment`）；`SetActivationEnvironment(a{ss})` 作为非上游键接受并丢弃（dbus.c `method_set_activation_environment`），broker 的 `UpdateActivationEnvironment` 转发走上游 `SetEnvironment` | — |
 | `Halt/PowerOff/Reboot/KExec/Exit/SwitchRoot/SoftReboot` | 系统生命周期 | 未实现；PID 1 关机语义为停止服务后退出，不调用 reboot(2)（见 AGENTS.md） | 非目标 |
 | `LinkUnitFiles/MaskUnitFiles/UnmaskUnitFiles/PresetUnitFiles/ReenableUnitFiles/SetDefaultTarget` | 安装扩展 | 未实现 | 缺失 |
-| `Subscribe` 信号 | 订阅后收 PropertiesChanged 等 | 已实现订阅跟踪；信号覆盖面为已实现属性 | 简化 |
+| `Subscribe` 信号 | 订阅后收 PropertiesChanged 等 | 已实现订阅跟踪；被总线客户端引用的 unit（`AddRef`/`Ref`）无需 Subscribe 也向 API 总线发 PropertiesChanged（dbus.c `bus_unit_send_change`，对应上游 `bus_foreach_bus`）；信号覆盖面为已实现属性 | 简化 |
 | Manager 属性 | 真实值 | `Version="257 (systemd-lite)"`、`Features="-CGROUP -NAMESPACES"`、`Architecture` 硬编码 x86-64、`SystemState` 仅 running/stopping（无 degraded/starting）、`Virtualization/Tainted` 空、时间戳部分合成（dbus.c `mgr_prop_s`） | 简化 |
 | accounting 属性 | cgroup 真实数据 | UINT64_MAX 哨兵；`ControlGroup` 合成标识；`GetUnitProcesses` 只报管理器跟踪的 PID，非 cgroup 枚举 | 非目标 |
 | `Conditions/Asserts` 属性 | 条件明细 | 恒空数组，结果恒 true | 非目标 |
-| `ExecStart` 等命令属性 | 含解析后完整 argv 与时间戳 | 已实现 `a(sasbttttuii)` 结构；时间戳部分字段为 0 | 简化 |
-| 错误名 | 全集 | 未实现方法统一 UnknownMethod；已实现路径使用文档错误名（NoSuchUnit/JobTypeNotApplicable/OnlyByDependency 等） | 简化 |
+| `ExecStart` 等命令属性 | 含解析后完整 argv 与时间戳 | 已实现 `a(sasbttttuii)` 与 `...Ex a(sasasttttuii)` 结构；时间戳部分字段为 0 | 简化 |
+| `*TimestampMonotonic` 属性 | CLOCK_MONOTONIC 值 | 返回与实时时间戳相同的值（dbus.c `unit_prop_timestamp`）；`systemd-run --wait` 的 runtime 显示因此不准 | 简化 |
+| `UID/GID` 属性 | spawn 时解析并固定的 ref_uid/ref_gid | 读取时按 `User=`/`Group=` 查 passwd（dbus.c `unit_prop_identity_u`），未设置时 UINT32_MAX | 简化 |
+| 瞬态 unit GC | 上游 `unit_may_gc`/`unit_gc_sweep`：inactive（或 CollectMode=inactive-or-failed 时 failed）且无引用即回收 | 无 `CollectMode=inactive-or-failed` 且从未被客户端引用过的瞬态 unit 停止后保留，以便 `systemctl stop/start/restart` 继续可用；`CollectMode=inactive-or-failed` 或引用归零后回收（manager.c `unit_may_gc`） | 简化 |
+| 错误名 | 全集 | 未实现方法统一 UnknownMethod；已实现路径使用文档错误名（NoSuchUnit/UnitMasked/BadUnitSetting/UnitExists/PropertyReadOnly/JobTypeNotApplicable/OnlyByDependency 等，dbus.c `unit_validate_load_state`） | 简化 |
 | 直连 driver | 完整 org.freedesktop.DBus | Hello/AddMatch/RequestName/ListNames/GetId/BecomeMonitor 子集（COMPATIBILITY.md） | 简化 |
 | polkit 授权 | 非特权客户端经 polkit | 无 polkit；SO_PEERCRED 限定管理器 UID 或 root | 非目标 |
 
@@ -156,8 +161,8 @@ systemd 257 及 `vendor/systemd` 固定版本源码（版本记录见
 | `systemctl isolate/default/rescue/emergency` | 目标切换 | 未实现 | 缺失 |
 | `systemctl cat/edit/link/revert/preset/mask/unmask` | 文件管理 | 未实现（enable/disable 走总线已实现） | 缺失 |
 | `systemctl kill/clean/freeze/thaw` | 进程控制 | kill 部分（见 §6），其余未实现 | 缺失 |
-| `systemctl set-environment/show-environment` | 环境块 | 未实现 | 缺失 |
-| `systemd-run` | 瞬态服务/定时器 | 不可用（无 StartTransientUnit） | 缺失 |
+| `systemctl set-environment/show-environment/unset-environment` | 环境块 | 已实现（走 Manager `SetEnvironment`/`UnsetEnvironment`） | — |
+| `systemd-run` | 瞬态服务/定时器 | 服务形态可用：`--unit`、`-p`、`--setenv`、`--working-directory`、`--wait`（退出码传播）、`--pipe`（stdio fd 转发）、`--collect`；`--on-active=` 等定时器/scope 形态与 `--pty` 不可用（类型专属瞬态属性未实现） | 简化 |
 | `systemd-analyze` | 启动分析 | 无对应数据（StartupFinished 时间戳合成） | 非目标 |
 | `journalctl` 集成 | 日志归集 | 无 journald；子进程 stdio 继承管理器 | 非目标 |
 | `hostnamectl/timedatectl/loginctl` | 主机管理 | 非目标 | 非目标 |

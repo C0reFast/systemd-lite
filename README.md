@@ -159,7 +159,9 @@ scope，供测试与嵌入场景使用。
   依赖排序与 `Conflicts`、孤儿进程回收、SIGTERM 关机。
 - `m1-specifiers`：`Environment=`/Exec*/`WorkingDirectory=` 的 `%`
   说明符展开、`$VAR` 字面量与命令行展开边界、`:` 前缀语义。
-- `m2-dbus`：Manager/Unit API、`GetAll("")`、not-found 语义、
+- `m2-dbus`：Manager/Unit API、`GetAll("")`、not-found/masked/bad-setting
+  语义（`UnitMasked`/`BadUnitSetting`）、管理器环境块
+  （`SetEnvironment`/`UnsetAndSetEnvironment`、`systemctl set-environment`）、
   `UnknownMethod` 回退。
 - `m3-activation`：socket 激活（`LISTEN_FDS`/`LISTEN_PID`）、通过
   `systemd-notify` 的 `sd_notify`、target 事务。
@@ -178,7 +180,16 @@ scope，供测试与嵌入场景使用。
   启动超时。
 - `m8-usability`：`Type=dbus`/`BusName=` 就绪与超时、`ExecCondition=`
   跳过/失败边界、`ConditionPathExists=`（含取反）、`User=` 目标用户的
-  `%h/%U/%G` 与身份变量、`StandardError=null`。
+  `%h/%U/%G` 与身份变量、`show -p User/Group`、`StandardError=null`。
+- `m9-transient`：`StartTransientUnit`（busctl 直发属性、`UnitExists`/
+  `UnitMasked`/`PropertyReadOnly`/`BadUnitSetting` 边界、`ExecStartEx`
+  `no-env-expand`、显式 argv[0]、瞬态 unit 的 stop/start/restart、
+  `CollectMode=inactive-or-failed` 回收与 `UnitRemoved`、daemon-reload
+  保留配置）；真实 `systemd-run`（`--unit`/`--wait` 退出码/`--pipe`/
+  `--setenv`/`--working-directory`）；dbus-broker 的
+  `UpdateActivationEnvironment` 转发与无 `SystemdService=` 服务的
+  按需激活，以及 `SystemdService=` 指向缺失/masked unit 时的
+  "could not be found" / "is masked" 日志语义。
 
 受限测试环境的环境变量开关：`SL_NO_NS=1` 跳过 user/PID 命名空间包装
 （改为在容器内运行）；`SYSTEMD_LITE_RUNTIME` 重定位系统模式运行时根目录
