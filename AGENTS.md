@@ -5,6 +5,8 @@
   error names, object paths, or socket paths from memory.
 - Write black-box acceptance tests with real `systemctl` and `busctl` before
   implementing each milestone. Do not mock the D-Bus protocol.
+- Run all tests inside a container (or the tests' user+PID namespace wrapper);
+  never let a test touch or interfere with the host environment.
 - Do not add runtime dynamic dependencies or `dlopen`. Verify static linking
   after every implementation change.
 - Ignore unsupported/non-goal unit settings with one warning per setting; do not
