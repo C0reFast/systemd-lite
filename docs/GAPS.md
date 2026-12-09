@@ -78,7 +78,7 @@ systemd 257 及 `vendor/systemd` 固定版本源码（版本记录见
 | `TimeoutAbortSec=/TimeoutStartFailureMode=/TimeoutStopFailureMode=` | 超时细节 | 未列入表/忽略；超时一律 SIGKILL 主进程 | 简化 |
 | `RuntimeMaxSec=/RuntimeRandomizedExtraSec=` | 运行时限 | 警告忽略 | 非目标 |
 | `WatchdogSec=` | 心跳监督 | 警告忽略 | 非目标 |
-| `KillMode=/KillSignal=/SendSIGKILL=/SendSIGHUP=/FinalKillSignal=` | 停止信号策略 | 警告忽略；恒为向主进程发 SIGTERM，超时后 SIGKILL；不终止子进程组（无 cgroup） | 简化 |
+| `KillMode=/KillSignal=/RestartKillSignal=/SendSIGKILL=/SendSIGHUP=/FinalKillSignal=/SameProcessGroup=` | 停止信号策略 | 已实现四种 KillMode 与全部信号开关（config.c `parse_kill_mode`/`parse_signal_setting`、manager.c `unit_kill_context`）。无 cgroup，control-group 语义以子进程 `setsid()` 后的进程组 + `/proc` 后代遍历近似（manager.c `unit_kill_group`）：既脱离进程组又被 reparent 到管理器之外的进程无法找到，该逃逸场景仍为缺口；`WatchdogSignal=` 无 watchdog，仅导出默认 SIGABRT | 简化 |
 | `PIDFile=` 安全校验 | 校验属主/符号链接链 | 读取并 `kill(pid,0)` 存活校验，无属主校验 | 简化 |
 | `User=/Group=` | 完整凭据切换（initgroups、PAM 可选） | `setgroups(0)+setgid+setuid`（manager.c），无 supplementary groups 按目标用户初始化、无 PAM | 简化 |
 | `SupplementaryGroups=/DynamicUser=` 等 | 支持 | 未知键忽略/非目标 | 非目标 |
@@ -135,7 +135,7 @@ systemd 257 及 `vendor/systemd` 固定版本源码（版本记录见
 | `StartTransientUnit` | 瞬态 unit（systemd-run、dbus-broker 无 `SystemdService=` 的激活依赖） | 已实现 service 类型的完整属性子集与 aux 列表（dbus.c `method_start_transient_unit`）；socket/timer/path 名称被接受但其 `Listen`/`TimersMonotonic`/`TimersCalendar`/`Paths` 等类型专属属性未实现，返回 PropertyReadOnly；`systemd-run --on-active=` 等定时器形态不可用 | 简化 |
 | `StartAuxiliaryScope/EnqueueUnitJob` | 辅助 scope / 入队 job | 未实现 | 缺失 |
 | `SetUnitProperties` | 运行时改属性 | 未实现 | 缺失 |
-| `KillUnit` | whom=main/control/all + cgroup | 仅向 main/control PID 发信号（dbus.c `unit_method_kill`），无 all 语义 | 简化 |
+| `KillUnit` | whom=main/control/all + cgroup | 已实现 main/control/all 与 `*-fail` 变体（`NoSuchProcess`）、空 whom=all、非法 whom/信号的 `InvalidArgs`（dbus.c `unit_method_kill`/`method_kill_unit`、manager.c `unit_kill`）；all 经进程组 + 后代遍历近似 cgroup（同上逃逸缺口）；`QueueSignalUnit`（SI_QUEUE 实时信号）未实现 | 简化 |
 | `FreezeUnit/ThawUnit/CleanUnit` | 支持 | 未实现 | 非目标 |
 | `RefUnit/UnrefUnit`（Manager） | 按名引用 | 未实现；Unit 对象的 `Ref`/`Unref` 与 `StartTransientUnit` 的 `AddRef` 已实现（dbus.c `bus_unit_add_ref`） | 简化 |
 | `SetEnvironment/UnsetEnvironment`（Manager） | 全局环境块 | 已实现（含 `UnsetAndSetEnvironment`）；`SetActivationEnvironment(a{ss})` 作为非上游键接受并丢弃（dbus.c `method_set_activation_environment`），broker 的 `UpdateActivationEnvironment` 转发走上游 `SetEnvironment` | — |

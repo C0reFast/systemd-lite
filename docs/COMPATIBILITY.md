@@ -77,6 +77,7 @@ GAPS.md，对齐后从该清单移除并在此增补。
 
 - GetUnit、LoadUnit
 - StartUnit、StopUnit、RestartUnit、ReloadUnit、TryRestartUnit
+- KillUnit（含 Unit 对象上的 `Kill`）
 - StartTransientUnit
 - SetEnvironment、UnsetEnvironment、UnsetAndSetEnvironment
 - ListUnits、ListUnitsByPatterns、ListUnitFiles、GetUnitFileState
@@ -109,6 +110,34 @@ dbus-broker 据此把激活失败记为 "is masked" / "could not be found"。
 dbus-broker 收到 `org.freedesktop.DBus.UpdateActivationEnvironment`
 后转发的 `SetEnvironment(as)` 因此生效；非上游键
 `SetActivationEnvironment(a{ss})` 被接受并丢弃。
+
+### 进程终止（KillMode=/KillUnit）
+
+`KillMode=`（control-group/process/mixed/none）、`KillSignal=`、
+`RestartKillSignal=`、`FinalKillSignal=`、`SendSIGKILL=`、`SendSIGHUP=`
+与 `SameProcessGroup=` 按 systemd.kill(5) 实现（config.c、manager.c
+`unit_kill_context`）。停止链对齐上游 `service_enter_signal()`：
+SIGTERM 阶段无进程可等时立即升级到最终 SIGKILL；`SendSIGKILL=no`
+超时后跳过 SIGKILL，unit 以 `Result=timeout` 失败但进程存活；
+`KillMode=none` 不发任何信号、unit 直接落定。mixed 模式在主进程
+退出后向其余进程补发 SIGKILL。
+
+无 cgroup，control-group 的作用域以近似实现：spawn 时子进程
+`setsid()`（`SameProcessGroup=yes` 除外），组内子孙（含已被 reparent
+的孤儿）经 `kill(-pgid)` 覆盖；自行 `setsid()` 脱离组的后代经
+`/proc` 父链遍历尽力查找（manager.c `unit_kill_group`）。既脱离组
+又脱离父链的进程无法找到，此为已记录的缺口。主进程退出后进程组
+id 仍被记住，`KillUnit all` 依旧能命中组内残余。
+
+`KillUnit`/Unit `Kill`（dbus.c `unit_method_kill`）：whom 为
+main/control/all 及 `*-fail` 变体；空 whom 等价 all；无对应进程或
+`*-fail` 无命中时为 `org.freedesktop.systemd1.NoSuchProcess`；非法
+whom/信号为 `InvalidArgs`。KillUnit 不受 `KillMode=` 约束（上游
+`unit_kill()` 语义）。Service 属性 `KillMode/KillSignal/
+RestartKillSignal/FinalKillSignal/SendSIGKILL/SendSIGHUP/
+WatchdogSignal/SameProcessGroup` 已导出；瞬态 unit 接受除
+`WatchdogSignal` 外的上述键（dbus-broker 发送的 `KillMode=process`
+因此生效）。
 
 ### 瞬态 unit（StartTransientUnit）
 
@@ -230,3 +259,7 @@ start、stop、restart、list-units、list-unit-files、daemon-reload 及其
 用户 scope 等价命令。容器测试在无特权、无 cgroup 管理的环境下运行，
 验证 PID 1 孤儿回收和优雅的 SIGTERM 关机。发布矩阵覆盖 AlmaLinux 9 与
 AlmaLinux 10 客户端。静态链接同时用 `ldd` 和 ELF 动态段检查验证。
+`m10-kill` 覆盖上述 KillMode=/KillUnit 契约：四种模式对主进程、子进程
+与已 reparent 孙进程的作用域、`KillSignal=`、`SendSIGKILL=no` 超时后
+`Result=timeout` 且进程存活、`KillUnit` 全部 whom 变体与错误语义、
+`systemctl kill`、瞬态 `KillMode=process`。

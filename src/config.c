@@ -17,6 +17,7 @@
 #include "parse-util.h"
 #include "path-util.h"
 #include "set.h"
+#include "signal-util.h"
 #include "specifier.h"
 #include "string-util.h"
 #include "strv.h"
@@ -403,6 +404,34 @@ static int parse_service_kind(const char *unit, const char *filename, unsigned l
         return 0;
 }
 
+/* config_parse_kill_mode()/config_parse_signal() in the pinned
+ * src/core/load-fragment.c: invalid values warn and keep the default. */
+static int parse_kill_mode(const char *unit, const char *filename, unsigned line,
+                           const char *section, unsigned section_line, const char *lvalue,
+                           int ltype, const char *rvalue, void *data, void *userdata) {
+        Unit *u = ASSERT_PTR(userdata);
+        KillMode mode = kill_mode_from_string(rvalue);
+        if (mode < 0) {
+                log_syntax(unit, LOG_WARNING, filename, line, 0, "Invalid KillMode= value, ignoring: %s", rvalue);
+                return 0;
+        }
+        u->kill_mode = mode;
+        return 0;
+}
+
+static int parse_signal_setting(const char *unit, const char *filename, unsigned line,
+                                const char *section, unsigned section_line, const char *lvalue,
+                                int ltype, const char *rvalue, void *data, void *userdata) {
+        int *sig = ASSERT_PTR(data);
+        int r = signal_from_string(rvalue);
+        if (r <= 0) {
+                log_syntax(unit, LOG_WARNING, filename, line, r, "Failed to parse signal name, ignoring: %s", rvalue);
+                return 0;
+        }
+        *sig = r;
+        return 0;
+}
+
 static int parse_restart_policy(const char *unit, const char *filename, unsigned line,
                                 const char *section, unsigned section_line, const char *lvalue,
                                 int ltype, const char *rvalue, void *data, void *userdata) {
@@ -747,10 +776,13 @@ static const ConfigTableItem config_items[] = {
         { "Service", "RestartPreventExitStatus", ignore_setting, 0, 0 },
         { "Service", "RestartForceExitStatus", ignore_setting, 0, 0 },
         { "Service", "SuccessExitStatus", ignore_setting, 0, 0 },
-        { "Service", "KillMode", ignore_setting, 0, 0 },
-        { "Service", "KillSignal", ignore_setting, 0, 0 },
-        { "Service", "SendSIGKILL", ignore_setting, 0, 0 },
-        { "Service", "FinalKillSignal", ignore_setting, 0, 0 },
+        { "Service", "KillMode", parse_kill_mode, 0, 0 },
+        { "Service", "KillSignal", parse_signal_setting, 0, UNIT_OFFSET(kill_signal) },
+        { "Service", "RestartKillSignal", parse_signal_setting, 0, UNIT_OFFSET(restart_kill_signal) },
+        { "Service", "SendSIGKILL", parse_boolean_setting, 0, UNIT_OFFSET(send_sigkill) },
+        { "Service", "SendSIGHUP", parse_boolean_setting, 0, UNIT_OFFSET(send_sighup) },
+        { "Service", "FinalKillSignal", parse_signal_setting, 0, UNIT_OFFSET(final_kill_signal) },
+        { "Service", "SameProcessGroup", parse_boolean_setting, 0, UNIT_OFFSET(same_pgrp) },
         { "Service", "OOMPolicy", ignore_setting, 0, 0 },
         { "Service", "FileDescriptorStoreMax", ignore_setting, 0, 0 },
         { "Service", "StandardOutput", ignore_setting, 0, 0 },

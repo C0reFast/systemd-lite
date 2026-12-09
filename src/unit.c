@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <pwd.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -165,6 +166,9 @@ Unit *unit_new(Manager *m, const char *name) {
                 .result = strdup("success"),
                 .default_dependencies = true,
                 .condition_result = true,
+                .kill_signal = SIGTERM,
+                .final_kill_signal = SIGKILL,
+                .send_sigkill = true,
                 .timeout_start_usec = 90 * USEC_PER_SEC,
                 .timeout_stop_usec = 90 * USEC_PER_SEC,
                 .restart_usec = 100 * USEC_PER_MSEC,
@@ -238,6 +242,13 @@ void unit_reset_config(Unit *u) {
         u->default_dependencies = true;
         u->service_kind = SERVICE_SIMPLE;
         u->restart_policy = RESTART_NO;
+        u->kill_mode = KILL_CONTROL_GROUP;
+        u->kill_signal = SIGTERM;
+        u->restart_kill_signal = 0;
+        u->final_kill_signal = SIGKILL;
+        u->send_sigkill = true;
+        u->send_sighup = false;
+        u->same_pgrp = false;
         u->timeout_start_usec = 90 * USEC_PER_SEC;
         u->timeout_stop_usec = 90 * USEC_PER_SEC;
         u->restart_usec = 100 * USEC_PER_MSEC;
@@ -433,6 +444,40 @@ const char *restart_policy_to_string(RestartPolicy policy) {
                 [RESTART_ALWAYS] = "always",
         };
         return policy < ELEMENTSOF(names) ? names[policy] : "no";
+}
+
+/* kill_mode_table/kill_whom_table in the pinned src/core/kill.c. */
+const char *kill_mode_to_string(KillMode mode) {
+        static const char *const names[] = {
+                [KILL_CONTROL_GROUP] = "control-group",
+                [KILL_PROCESS] = "process",
+                [KILL_MIXED] = "mixed",
+                [KILL_NONE] = "none",
+        };
+        return mode >= 0 && mode < (KillMode) ELEMENTSOF(names) ? names[mode] : "control-group";
+}
+
+KillMode kill_mode_from_string(const char *s) {
+        static const struct { const char *name; KillMode mode; } table[] = {
+                { "control-group", KILL_CONTROL_GROUP }, { "process", KILL_PROCESS },
+                { "mixed", KILL_MIXED }, { "none", KILL_NONE },
+        };
+        for (size_t i = 0; i < ELEMENTSOF(table); i++)
+                if (streq_ptr(s, table[i].name))
+                        return table[i].mode;
+        return _KILL_MODE_INVALID;
+}
+
+KillWhom kill_whom_from_string(const char *s) {
+        static const struct { const char *name; KillWhom whom; } table[] = {
+                { "main", KILL_MAIN }, { "control", KILL_CONTROL }, { "all", KILL_ALL },
+                { "main-fail", KILL_MAIN_FAIL }, { "control-fail", KILL_CONTROL_FAIL },
+                { "all-fail", KILL_ALL_FAIL },
+        };
+        for (size_t i = 0; i < ELEMENTSOF(table); i++)
+                if (streq_ptr(s, table[i].name))
+                        return table[i].whom;
+        return _KILL_WHOM_INVALID;
 }
 
 const char *dependency_kind_to_string(DependencyKind kind) {

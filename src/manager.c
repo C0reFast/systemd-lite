@@ -18,6 +18,7 @@
 #include "sd-daemon.h"
 
 #include "alloc-util.h"
+#include "bus-common-errors.h"
 #include "socket-util-lite.h"
 #include "dirent-util.h"
 #include "fd-util.h"
@@ -59,6 +60,8 @@ static void trigger_service_notify(Unit *service);
 
 static void unit_enter_running(Unit *u);
 static void unit_enter_dead(Unit *u, bool success);
+static void unit_stop_settle(Unit *u, bool success);
+static int unit_arm_timeout(Unit *u, usec_t timeout);
 static int unit_schedule_restart(Unit *u);
 static int manager_pump(Manager *m, bool wait);
 static int unit_start_now(Unit *u);
@@ -358,28 +361,203 @@ static int unit_child_handler(sd_event_source *s, const siginfo_t *si, void *use
         return 0;
 }
 
-static int unit_arm_timeout(Unit *u, usec_t timeout);
+/* --- killing -----------------------------------------------------------------
+ * unit_kill_context()/unit_kill() in the pinned src/core/unit.c. Without
+ * cgroups the "control-group" scope is approximated by the service's
+ * process group (setsid() in unit_spawn) plus a best-effort walk of /proc
+ * for descendants that left the group. Processes that both left the group
+ * and were reparented away from the main process cannot be found; that is
+ * the documented cgroup-only case. */
+
+/* Is pid a (transitive) child of root? Bounded by the /proc snapshot. */
+static bool pid_is_descendant(pid_t pid, pid_t root) {
+        for (unsigned depth = 0; depth < 64 && pid > 1; depth++) {
+                pid_t ppid = 0;
+                if (get_process_ppid(pid, &ppid) < 0)
+                        return false;
+                if (ppid == root)
+                        return true;
+                pid = ppid;
+        }
+        return false;
+}
+
+/* Signal the whole process group of the main pid and every /proc descendant
+ * of main/control, excluding the pids in `except` (already signalled) and
+ * the manager itself. Returns >0 if anything was signalled. */
+static int unit_kill_group(Unit *u, int sig, Set *except) {
+        _cleanup_closedir_ DIR *d = NULL;
+        int ret = 0;
+        pid_t main_pid = u->main_pid, control_pid = u->control_pid;
+        /* setsid() in the child makes the group id equal to the spawned
+         * pid; remember it so orphaned members stay reachable after the
+         * main process was reaped (upstream keeps the cgroup instead). */
+        pid_t pgid = u->main_pgid > 0 ? u->main_pgid :
+                     main_pid > 0 ? main_pid : control_pid;
+
+        if (pgid > 0 && !u->same_pgrp) {
+                /* kill(-pgid) covers children and grandchildren that stayed
+                 * in the group even after their parent exited. ESRCH just
+                 * means the group is already gone. */
+                if (kill(-pgid, sig) >= 0)
+                        ret = 1;
+                if (!IN_SET(sig, SIGKILL, SIGCONT))
+                        (void) kill(-pgid, SIGCONT);
+        }
+
+        d = opendir("/proc");
+        if (!d)
+                return ret;
+        FOREACH_DIRENT(de, d, break) {
+                pid_t pid;
+                if (parse_pid(de->d_name, &pid) < 0 || pid <= 1 || pid == getpid_cached())
+                        continue;
+                if (set_contains(except, PID_TO_PTR(pid)))
+                        continue;
+                if (pid == main_pid || pid == control_pid)
+                        continue;
+                /* Same group (also when SameProcessGroup=yes kept the
+                 * manager's group: only descendants count then), or a
+                 * descendant that called setsid() itself. */
+                bool same_group = !u->same_pgrp && pgid > 0 && getpgid(pid) == pgid;
+                if (!same_group &&
+                    !(main_pid > 0 && pid_is_descendant(pid, main_pid)) &&
+                    !(control_pid > 0 && pid_is_descendant(pid, control_pid)))
+                        continue;
+                if (kill_and_sigcont(pid, sig) >= 0)
+                        ret = 1;
+        }
+        return ret;
+}
+
+/* unit_kill_context(): returns >0 when a process worth waiting for was
+ * signalled. KILL_KILL honours SendSIGKILL=; KILL_NONE never signals. */
+int unit_kill_context(Unit *u, KillOperation k) {
+        _cleanup_set_free_ Set *except = NULL;
+        int sig, r, ret = 0;
+        bool send_sighup;
+
+        if (u->kill_mode == KILL_NONE)
+                return 0;
+        if (k == KILL_KILL && !u->send_sigkill)
+                return 0;
+        sig = k == KILL_KILL ? u->final_kill_signal :
+              k == KILL_RESTART && u->restart_kill_signal > 0 ? u->restart_kill_signal :
+              u->kill_signal;
+        send_sighup = u->send_sighup && k != KILL_KILL && sig != SIGHUP;
+
+        if (set_ensure_allocated(&except, NULL) < 0)
+                return log_oom();
+        for (pid_t pid = u->main_pid; pid > 0; pid = 0) {
+                r = kill_and_sigcont(pid, sig);
+                if (r >= 0) {
+                        ret = 1;
+                        if (send_sighup)
+                                (void) kill(pid, SIGHUP);
+                } else if (r != -ESRCH)
+                        log_warning_errno(r, "%s: failed to kill main process " PID_FMT ": %m", u->name, pid);
+                (void) set_put(except, PID_TO_PTR(pid));
+        }
+        if (u->control_pid > 0) {
+                r = kill_and_sigcont(u->control_pid, sig);
+                if (r >= 0) {
+                        ret = 1;
+                        if (send_sighup)
+                                (void) kill(u->control_pid, SIGHUP);
+                } else if (r != -ESRCH)
+                        log_warning_errno(r, "%s: failed to kill control process " PID_FMT ": %m", u->name, u->control_pid);
+                (void) set_put(except, PID_TO_PTR(u->control_pid));
+        }
+        /* control-group: every signal goes to the group; mixed: only the
+         * final SIGKILL does (SIGTERM went to the main process only). */
+        if (u->kill_mode == KILL_CONTROL_GROUP || (u->kill_mode == KILL_MIXED && k == KILL_KILL))
+                if (unit_kill_group(u, sig, except) > 0)
+                        ret = 1;
+        return ret;
+}
+
+/* unit_kill(): explicit client-requested KillUnit. whom=main/control target
+ * only that pid; all also signals the group/descendants (SI_USER path of
+ * upstream unit_kill). *-fail variants fail with NoSuchProcess when nothing
+ * matched. KillMode= is not consulted here (upstream). */
+int unit_kill(Unit *u, KillWhom whom, int signo, sd_bus_error *error) {
+        bool killed = false;
+        int r;
+
+        if (IN_SET(whom, KILL_MAIN, KILL_MAIN_FAIL) && u->main_pid <= 0)
+                return sd_bus_error_set(error, BUS_ERROR_NO_SUCH_PROCESS, "No main process to kill");
+        if (IN_SET(whom, KILL_CONTROL, KILL_CONTROL_FAIL) && u->control_pid <= 0)
+                return sd_bus_error_set(error, BUS_ERROR_NO_SUCH_PROCESS, "No control process to kill");
+        if (u->main_pid <= 0 && u->control_pid <= 0 && !IN_SET(whom, KILL_ALL, KILL_ALL_FAIL))
+                return sd_bus_error_set(error, BUS_ERROR_NO_SUCH_PROCESS, "No matching processes to kill");
+
+        if (IN_SET(whom, KILL_CONTROL, KILL_CONTROL_FAIL, KILL_ALL, KILL_ALL_FAIL) && u->control_pid > 0) {
+                r = kill_and_sigcont(u->control_pid, signo);
+                if (r >= 0)
+                        killed = true;
+                else if (r != -ESRCH)
+                        return sd_bus_error_set_errnof(error, r, "Failed to send signal to control process " PID_FMT ": %m", u->control_pid);
+        }
+        if (IN_SET(whom, KILL_MAIN, KILL_MAIN_FAIL, KILL_ALL, KILL_ALL_FAIL) && u->main_pid > 0) {
+                r = kill_and_sigcont(u->main_pid, signo);
+                if (r >= 0)
+                        killed = true;
+                else if (r != -ESRCH)
+                        return sd_bus_error_set_errnof(error, r, "Failed to send signal to main process " PID_FMT ": %m", u->main_pid);
+        }
+        if (IN_SET(whom, KILL_ALL, KILL_ALL_FAIL)) {
+                _cleanup_set_free_ Set *except = NULL;
+                if (set_ensure_allocated(&except, NULL) < 0)
+                        return log_oom();
+                if (u->main_pid > 0)
+                        (void) set_put(except, PID_TO_PTR(u->main_pid));
+                if (u->control_pid > 0)
+                        (void) set_put(except, PID_TO_PTR(u->control_pid));
+                if (unit_kill_group(u, signo, except) > 0)
+                        killed = true;
+        }
+        if (!killed && IN_SET(whom, KILL_MAIN_FAIL, KILL_CONTROL_FAIL, KILL_ALL_FAIL))
+                return sd_bus_error_set(error, BUS_ERROR_NO_SUCH_PROCESS, "No matching processes to kill");
+        return 0;
+}
 
 static int unit_timeout_handler(sd_event_source *s, uint64_t usec, void *userdata) {
         Unit *u = ASSERT_PTR(userdata);
         pid_t pid = u->running_pid > 0 ? u->running_pid : u->main_pid;
+        bool stopping = u->phase == PHASE_STOPPING || IN_SET(u->running_phase, PHASE_STOP, PHASE_STOP_POST);
 
         u->timeout_source = sd_event_source_disable_unref(u->timeout_source);
         if (pid <= 0)
                 return 0;
 
-        log_warning("%s: operation timed out, killing process " PID_FMT ".", u->name, pid);
+        log_warning("%s: operation timed out, %s.", u->name,
+                    stopping && !u->send_sigkill ? "skipping SIGKILL" : "killing");
         unit_set_result(u, "timeout");
-        if (u->phase != PHASE_STOPPING && !IN_SET(u->running_phase, PHASE_STOP, PHASE_STOP_POST))
+        if (!stopping)
                 u->stop_requested = true;
-        (void) kill(pid, SIGKILL);
+        if (stopping && !u->send_sigkill) {
+                /* service_dispatch_timer(SERVICE_STOP_SIGTERM,
+                 * SERVICE_TIMEOUT_KILL with SendSIGKILL=no): skip the final
+                 * signal and finish the stop chain; surviving processes are
+                 * left alone but no longer tracked. */
+                unit_stop_settle(u, false);
+                return 0;
+        }
+        /* service_enter_signal(SERVICE_STOP_SIGKILL): FinalKillSignal= to
+         * main/control and, per KillMode=, to the group. SendSIGKILL=no
+         * leaves the processes alone (SERVICE_TIMEOUT_KILL). */
+        if (unit_kill_context(u, KILL_KILL) <= 0) {
+                /* Nothing was signalled (e.g. KillMode=none): settle. */
+                unit_stop_settle(u, false);
+                return 0;
+        }
+        unit_set_state(u, UNIT_DEACTIVATING, "stop-sigkill");
         if (u->main_pid_external) {
                 /* Cannot waitpid() on a non-child; finish the stop chain now. */
-                u->main_pid = 0;
-                u->running_pid = 0;
-                u->main_pid_external = false;
-                unit_enter_dead(u, false);
+                unit_stop_settle(u, false);
+                return 0;
         }
+        (void) unit_arm_timeout(u, u->timeout_stop_usec);
         return 0;
 }
 
@@ -475,6 +653,12 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
                  * numbers; the exec write end is not necessarily
                  * SD_LISTEN_FDS_START+n_listen if a target slot was busy. */
                 int exec_write_fd = except_fds[n_listen];
+
+                /* exec-invoke.c: unless SameProcessGroup=yes the service gets
+                 * its own session/process group, so KillMode=control-group /
+                 * mixed can signal the whole group with kill(-pid). */
+                if (!u->same_pgrp && setsid() < 0)
+                        child_fail(exec_write_fd);
 
                 /* F_DUPFD in pack_fds() does not carry O_CLOEXEC over to the
                  * new descriptor; restore it so execve() closes the write
@@ -583,6 +767,7 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
         if (main_process) {
                 u->main_pid = pid;
                 u->main_pid_external = false;
+                u->main_pgid = u->same_pgrp ? 0 : pid;
                 u->start_timestamp = now(CLOCK_REALTIME);
                 u->start_timestamp_monotonic = now(CLOCK_MONOTONIC);
                 /* Type=dbus: readiness is the bus name appearing, not the
@@ -779,6 +964,45 @@ void unit_enter_running_public(Unit *u) {
         unit_enter_running(u);
 }
 
+/* Finish the stop chain: untrack any surviving processes (they are left
+ * running) and run ExecStopPost= or settle the unit. */
+static void unit_stop_settle(Unit *u, bool success) {
+        u->main_pid = 0;
+        u->control_pid = 0;
+        u->running_pid = 0;
+        u->main_pid_external = false;
+        if (u->commands[PHASE_STOP_POST]) {
+                (void) unit_begin_phase(u, PHASE_STOP_POST);
+                return;
+        }
+        unit_enter_dead(u, success);
+}
+
+/* service_enter_signal(SERVICE_STOP_SIGTERM/SIGKILL): signal per KillMode=,
+ * then either wait for the processes to die (arm TimeoutStopSec) or, when
+ * nothing was signalled / nothing is left to wait for, continue the stop
+ * chain right away. Survivors of a skipped SIGKILL (SendSIGKILL=no,
+ * KillMode=none) are untracked but left running, like upstream. */
+static void unit_enter_stop_signal(Unit *u, KillOperation k, bool success) {
+        int r;
+
+        r = unit_kill_context(u, k);
+        if (k != KILL_KILL && r <= 0 && u->send_sigkill)
+                r = unit_kill_context(u, KILL_KILL);
+        if (r > 0) {
+                unit_set_state(u, UNIT_DEACTIVATING, k == KILL_KILL ? "stop-sigkill" : "stop-sigterm");
+                (void) unit_arm_timeout(u, u->timeout_stop_usec);
+                if (u->main_pid_external) {
+                        /* Cannot waitpid() a non-child: assume it obeys the
+                         * signal and settle (the previous behaviour). */
+                        unit_stop_settle(u, success);
+                }
+                return;
+        }
+        /* Nothing worth waiting for: settle now. */
+        unit_stop_settle(u, success);
+}
+
 static void unit_enter_dead(Unit *u, bool success) {
         u->phase = PHASE_IDLE;
         u->running_command = NULL;
@@ -787,6 +1011,11 @@ static void unit_enter_dead(Unit *u, bool success) {
         u->control_pid = 0;
         u->running_pid = 0;
         u->main_pid_external = false;
+        /* Forget the group only once it is empty; while orphaned members
+         * survive, KillUnit all must still reach them (upstream keeps the
+         * cgroup until it is pruned). */
+        if (u->main_pgid > 0 && kill(-u->main_pgid, 0) < 0)
+                u->main_pgid = 0;
 
         if (u->service_kind == SERVICE_DBUS)
                 bus_unit_unwatch_name(u);
@@ -877,18 +1106,7 @@ static int unit_control_done(Unit *u, CommandPhase phase, bool success) {
                 if (r != -ENOENT)
                         return r < 0 ? (unit_enter_dead(u, false), r) : 0;
                 if (u->main_pid > 0) {
-                        unit_set_state(u, UNIT_DEACTIVATING, "stop-sigterm");
-                        (void) kill(u->main_pid, SIGTERM);
-                        if (u->main_pid_external) {
-                                /* Cannot reap a non-child; assume it obeys SIGTERM. */
-                                u->main_pid = 0;
-                                u->main_pid_external = false;
-                                if (u->commands[PHASE_STOP_POST])
-                                        return unit_begin_phase(u, PHASE_STOP_POST);
-                                unit_enter_dead(u, success);
-                                return 0;
-                        }
-                        (void) unit_arm_timeout(u, u->timeout_stop_usec);
+                        unit_enter_stop_signal(u, u->restart_after_stop ? KILL_RESTART : KILL_TERMINATE, success);
                         return 0;
                 }
                 if (u->commands[PHASE_STOP_POST])
@@ -942,7 +1160,8 @@ void unit_child_exited(Unit *u, pid_t pid, int code, int status) {
         /* On an explicit stop (or STOPPING=1), death by our SIGTERM/SIGKILL
          * is the expected outcome, not a failure (upstream service_sigchld_event). */
         if (!success && u->stop_requested && !streq_ptr(u->result, "timeout") && code == CLD_KILLED &&
-            (status == SIGTERM || status == SIGKILL)) {
+            (IN_SET(status, SIGTERM, SIGKILL) || status == u->kill_signal || status == u->final_kill_signal ||
+             (u->restart_kill_signal > 0 && status == u->restart_kill_signal))) {
                 success = true;
                 unit_set_result(u, "success");
         }
@@ -954,6 +1173,15 @@ void unit_child_exited(Unit *u, pid_t pid, int code, int status) {
                 success = true;
                 unit_set_result(u, "success");
         }
+
+        /* KillMode=mixed: SIGTERM went to the main process only; once it is
+         * gone the final SIGKILL sweeps the group (service_enter_signal with
+         * SERVICE_STOP_SIGKILL). control-group: reap leftovers that survived
+         * the initial group SIGTERM. Done before main_pid is cleared so the
+         * process group id is still known. */
+        if (main && u->phase == PHASE_STOPPING &&
+            IN_SET(u->kill_mode, KILL_MIXED, KILL_CONTROL_GROUP))
+                (void) unit_kill_context(u, KILL_KILL);
 
         if (main)
                 u->main_pid = 0;
@@ -1763,18 +1991,14 @@ static int unit_stop_now(Unit *u) {
         }
         if (u->main_pid > 0) {
                 bool already_signalled = streq_ptr(u->substate, "stop-sigterm");
-                unit_set_state(u, UNIT_DEACTIVATING, "stop-sigterm");
-                if (!already_signalled)
-                        (void) kill(u->main_pid, SIGTERM);
-                if (u->main_pid_external) {
-                        u->main_pid = 0;
-                        u->main_pid_external = false;
-                        if (u->commands[PHASE_STOP_POST])
-                                return unit_begin_phase(u, PHASE_STOP_POST);
-                        unit_enter_dead(u, true);
+                if (already_signalled) {
+                        /* STOPPING=1 already moved us to stop-sigterm; the
+                         * service is expected to exit on its own. */
+                        unit_set_state(u, UNIT_DEACTIVATING, "stop-sigterm");
+                        (void) unit_arm_timeout(u, u->timeout_stop_usec);
                         return 0;
                 }
-                (void) unit_arm_timeout(u, u->timeout_stop_usec);
+                unit_enter_stop_signal(u, u->restart_after_stop ? KILL_RESTART : KILL_TERMINATE, true);
                 return 0;
         }
         if (u->type == UNIT_SERVICE && u->commands[PHASE_STOP]) {

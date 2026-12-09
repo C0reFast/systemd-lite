@@ -58,6 +58,31 @@ typedef enum RestartPolicy {
         RESTART_ALWAYS,
 } RestartPolicy;
 
+/* KillMode/KillWhom/KillOperation in the pinned src/core/kill.h and unit.h. */
+typedef enum KillMode {
+        KILL_CONTROL_GROUP,
+        KILL_PROCESS,
+        KILL_MIXED,
+        KILL_NONE,
+        _KILL_MODE_INVALID = -EINVAL,
+} KillMode;
+
+typedef enum KillWhom {
+        KILL_MAIN,
+        KILL_CONTROL,
+        KILL_ALL,
+        KILL_MAIN_FAIL,
+        KILL_CONTROL_FAIL,
+        KILL_ALL_FAIL,
+        _KILL_WHOM_INVALID = -EINVAL,
+} KillWhom;
+
+typedef enum KillOperation {
+        KILL_TERMINATE,   /* stop: KillSignal= */
+        KILL_RESTART,     /* restart: RestartKillSignal= (falls back to KillSignal=) */
+        KILL_KILL,        /* timeout: FinalKillSignal= if SendSIGKILL= */
+} KillOperation;
+
 typedef enum CommandPhase {
         PHASE_CONDITION,
         PHASE_START_PRE,
@@ -162,6 +187,18 @@ struct Unit {
         char *result;
         char *status_text;
         bool remain_after_exit;
+        /* KillContext (systemd.kill(5)); no cgroup, so control-group scope is
+         * the service's process group plus a best-effort /proc descendant walk. */
+        KillMode kill_mode;
+        int kill_signal;
+        int restart_kill_signal;
+        int final_kill_signal;
+        bool send_sigkill;
+        bool send_sighup;
+        bool same_pgrp;              /* SameProcessGroup=: skip setsid() */
+        pid_t main_pgid;             /* process group of the spawned service,
+                                      * kept after main exits so KillUnit all
+                                      * can still reach orphaned members */
         bool refuse_manual_start;
         bool refuse_manual_stop;
         bool default_dependencies;
@@ -323,6 +360,11 @@ void unit_exec_ready(Unit *u, pid_t pid);
 void unit_notify(Unit *u, pid_t pid, const char *key, const char *value);
 int unit_add_dependency(Unit *u, DependencyKind kind, const char *name);
 const char *service_kind_to_string(ServiceKind kind);
+const char *kill_mode_to_string(KillMode mode);
+KillMode kill_mode_from_string(const char *s);
+KillWhom kill_whom_from_string(const char *s);
+int unit_kill(Unit *u, KillWhom whom, int signo, sd_bus_error *error);
+int unit_kill_context(Unit *u, KillOperation k);
 const char *restart_policy_to_string(RestartPolicy policy);
 const char *dependency_kind_to_string(DependencyKind kind);
 char **unit_dependencies(Unit *u, DependencyKind kind);

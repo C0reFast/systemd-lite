@@ -74,3 +74,9 @@ test('m9-transient',
      args: systemd_lite,
      suite: 'black-box',
      timeout: 240)
+
+test('m10-kill',
+     find_program('m10-kill.sh'),
+     args: systemd_lite,
+     suite: 'black-box',
+     timeout: 120)

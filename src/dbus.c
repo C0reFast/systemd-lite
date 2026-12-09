@@ -43,6 +43,7 @@
 #include "path-util.h"
 #include "process-util.h"
 #include "set.h"
+#include "signal-util.h"
 #include "socket-util.h"
 #include "string-util.h"
 #include "strv.h"
@@ -237,6 +238,7 @@ PROP_GETTER(unit_prop_pid_file, u->pid_file)
 PROP_GETTER(unit_prop_working_directory, u->working_directory)
 PROP_GETTER(unit_prop_type, service_kind_to_string(u->service_kind))
 PROP_GETTER(unit_prop_restart, restart_policy_to_string(u->restart_policy))
+PROP_GETTER(unit_prop_kill_mode, kill_mode_to_string(u->kill_mode))
 PROP_GETTER(unit_prop_user, u->user)
 PROP_GETTER(unit_prop_group, u->group)
 PROP_GETTER(unit_prop_notify_access, notify_access_to_string(u->notify_access))
@@ -535,6 +537,12 @@ static int unit_prop_bool(sd_bus *bus, const char *path, const char *interface,
                 b = u->path_make_directory;
         else if (streq(property, "Transient"))
                 b = u->transient;
+        else if (streq(property, "SendSIGKILL"))
+                b = u->send_sigkill;
+        else if (streq(property, "SendSIGHUP"))
+                b = u->send_sighup;
+        else if (streq(property, "SameProcessGroup"))
+                b = u->same_pgrp;
         return sd_bus_message_append(reply, "b", b);
 }
 
@@ -615,6 +623,14 @@ static int unit_prop_i(sd_bus *bus, const char *path, const char *interface,
                 v = u->exit_status;
         else if (streq(property, "ReloadSignal"))
                 v = SIGHUP;
+        else if (streq(property, "KillSignal"))
+                v = u->kill_signal;
+        else if (streq(property, "RestartKillSignal"))
+                v = u->restart_kill_signal > 0 ? u->restart_kill_signal : u->kill_signal;
+        else if (streq(property, "FinalKillSignal"))
+                v = u->final_kill_signal;
+        else if (streq(property, "WatchdogSignal"))
+                v = SIGABRT;
         else if (streq(property, "SocketProtocol"))
                 v = 0;
         else if (streq(property, "Priority") || streq(property, "IPTOS") || streq(property, "IPTTL") ||
@@ -1124,17 +1140,26 @@ static int unit_method_kill(sd_bus_message *message, void *userdata, sd_bus_erro
         Unit *u = ASSERT_PTR(userdata);
         const char *whom;
         int32_t signo;
+        KillWhom w;
         int r;
 
+        /* bus_unit_method_kill() in the pinned src/core/dbus-unit.c: an
+         * empty whom means "all"; *-fail variants surface NoSuchProcess. */
         r = sd_bus_message_read(message, "si", &whom, &signo);
         if (r < 0)
                 return r;
-        if (signo <= 0 || signo >= _NSIG)
+        if (isempty(whom))
+                w = KILL_ALL;
+        else {
+                w = kill_whom_from_string(whom);
+                if (w < 0)
+                        return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "Invalid whom argument: %s", whom);
+        }
+        if (!SIGNAL_VALID(signo))
                 return sd_bus_error_set(error, SD_BUS_ERROR_INVALID_ARGS, "Signal number out of range.");
-        if (u->main_pid > 0)
-                (void) kill(u->main_pid, signo);
-        if (u->control_pid > 0 && !streq_ptr(whom, "main"))
-                (void) kill(u->control_pid, signo);
+        r = unit_kill(u, w, signo, error);
+        if (r < 0)
+                return r;
         return sd_bus_reply_method_return(message, NULL);
 }
 
@@ -1975,11 +2000,54 @@ static int transient_set_property(Unit *u, const char *name, sd_bus_message *mes
                         return -ENOMEM;
                 return 1;
         }
+        /* bus_kill_context_set_transient_property() in the pinned
+         * src/core/dbus-kill.c. dbus-broker's transient units send
+         * KillMode=process. */
+        if (streq(name, "KillMode")) {
+                KillMode mode;
+                r = sd_bus_message_read(message, "s", &s);
+                if (r < 0)
+                        return r;
+                mode = kill_mode_from_string(s);
+                if (mode < 0)
+                        return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "Invalid KillMode setting: %s", s);
+                if (apply)
+                        u->kill_mode = mode;
+                return 1;
+        }
+        if (STR_IN_SET(name, "SendSIGHUP", "SendSIGKILL")) {
+                r = sd_bus_message_read(message, "b", &b);
+                if (r < 0)
+                        return r;
+                if (apply) {
+                        if (streq(name, "SendSIGHUP"))
+                                u->send_sighup = b;
+                        else
+                                u->send_sigkill = b;
+                }
+                return 1;
+        }
+        if (STR_IN_SET(name, "KillSignal", "RestartKillSignal", "FinalKillSignal")) {
+                int32_t signo;
+                r = sd_bus_message_read(message, "i", &signo);
+                if (r < 0)
+                        return r;
+                if (!signal_to_string_with_check(signo))
+                        return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "Invalid %s setting: %d", name, signo);
+                if (apply) {
+                        if (streq(name, "KillSignal"))
+                                u->kill_signal = signo;
+                        else if (streq(name, "RestartKillSignal"))
+                                u->restart_kill_signal = signo;
+                        else
+                                u->final_kill_signal = signo;
+                }
+                return 1;
+        }
         phase = transient_exec_phase(name, &ex);
         if (phase < _PHASE_MAX && u->type == UNIT_SERVICE)
                 return transient_set_exec(u, name, phase, ex, message, apply, error);
-        if (STR_IN_SET(name, "SendSIGHUP", "SendSIGKILL", "KillMode", "KillSignal", "FinalKillSignal",
-                       "RestartMode", "RestartSteps", "RestartMaxDelayUSec", "RuntimeMaxUSec",
+        if (STR_IN_SET(name, "RestartMode", "RestartSteps", "RestartMaxDelayUSec", "RuntimeMaxUSec",
                        "RuntimeRandomizedExtraUSec", "WatchdogUSec", "FileDescriptorStoreMax",
                        "FileDescriptorStorePreserve", "TimeoutStartFailureMode", "TimeoutStopFailureMode",
                        "OOMPolicy", "ExitType", "ReloadSignal", "RestartPreventExitStatus",
@@ -1993,6 +2061,14 @@ static int transient_set_property(Unit *u, const char *name, sd_bus_message *mes
         }
 
         /* ExecContext (bus_exec_context_set_transient_property) */
+        if (streq(name, "SameProcessGroup")) {
+                r = sd_bus_message_read(message, "b", &b);
+                if (r < 0)
+                        return r;
+                if (apply)
+                        u->same_pgrp = b;
+                return 1;
+        }
         if (STR_IN_SET(name, "User", "Group")) {
                 r = sd_bus_message_read(message, "s", &s);
                 if (r < 0)
@@ -2423,6 +2499,23 @@ static int method_reset_failed_unit(sd_bus_message *message, void *userdata, sd_
         return unit_method_reset_failed(message, u, error);
 }
 
+/* method_kill_unit() in the pinned src/core/dbus-manager.c: dispatch to the
+ * unit's Kill handler without loading the unit (systemctl kill). */
+static int method_kill_unit(sd_bus_message *message, void *userdata, sd_bus_error *error) {
+        Manager *m = ASSERT_PTR(userdata);
+        const char *name;
+        Unit *u;
+        int r;
+
+        r = sd_bus_message_read(message, "s", &name);
+        if (r < 0)
+                return r;
+        u = manager_get_unit(m, name);
+        if (!u)
+                return sd_bus_error_setf(error, BUS_ERROR_NO_SUCH_UNIT, "Unit %s not loaded.", name);
+        return unit_method_kill(message, u, error);
+}
+
 static int method_reset_failed(sd_bus_message *message, void *userdata, sd_bus_error *error) {
         Manager *m = ASSERT_PTR(userdata);
 
@@ -2810,6 +2903,14 @@ static const sd_bus_vtable bus_service_vtable[] = {
         UNIT_PROP("RootDirectoryStartOnly", "b", unit_prop_bool, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("RemainAfterExit", "b", unit_prop_bool, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("GuessMainPID", "b", unit_prop_bool, SD_BUS_VTABLE_PROPERTY_CONST),
+        /* bus_kill_vtable in the pinned src/core/dbus-kill.c */
+        UNIT_PROP("KillMode", "s", unit_prop_kill_mode, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("KillSignal", "i", unit_prop_i, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("RestartKillSignal", "i", unit_prop_i, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("FinalKillSignal", "i", unit_prop_i, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("SendSIGKILL", "b", unit_prop_bool, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("SendSIGHUP", "b", unit_prop_bool, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("WatchdogSignal", "i", unit_prop_i, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("RestartPreventExitStatus", "(aiai)", unit_prop_exit_status_set, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("RestartForceExitStatus", "(aiai)", unit_prop_exit_status_set, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("SuccessExitStatus", "(aiai)", unit_prop_exit_status_set, SD_BUS_VTABLE_PROPERTY_CONST),
@@ -2868,6 +2969,7 @@ static const sd_bus_vtable bus_service_vtable[] = {
         UNIT_PROP("RootDirectory", "s", unit_prop_empty_s, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("User", "s", unit_prop_user, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("Group", "s", unit_prop_group, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("SameProcessGroup", "b", unit_prop_bool, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("SupplementaryGroups", "as", unit_prop_empty_as, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("Slice", "s", unit_prop_const_s, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("ControlGroup", "s", unit_prop_control_group, 0),
@@ -3026,6 +3128,8 @@ static const sd_bus_vtable bus_manager_vtable[] = {
                                 method_try_restart_unit, SD_BUS_VTABLE_UNPRIVILEGED),
         SD_BUS_METHOD_WITH_ARGS("ResetFailedUnit", SD_BUS_ARGS("s", name), SD_BUS_NO_RESULT,
                                 method_reset_failed_unit, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_METHOD_WITH_ARGS("KillUnit", SD_BUS_ARGS("s", name, "s", whom, "i", signal), SD_BUS_NO_RESULT,
+                                method_kill_unit, SD_BUS_VTABLE_UNPRIVILEGED),
         SD_BUS_METHOD("ResetFailed", NULL, NULL, method_reset_failed, SD_BUS_VTABLE_UNPRIVILEGED),
         SD_BUS_METHOD_WITH_ARGS("GetJob", SD_BUS_ARGS("u", id), SD_BUS_RESULT("o", job),
                                 method_get_job, SD_BUS_VTABLE_UNPRIVILEGED),

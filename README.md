@@ -190,6 +190,12 @@ scope，供测试与嵌入场景使用。
   `UpdateActivationEnvironment` 转发与无 `SystemdService=` 服务的
   按需激活，以及 `SystemdService=` 指向缺失/masked unit 时的
   "could not be found" / "is masked" 日志语义。
+- `m10-kill`：`KillMode=control-group/process/mixed/none` 对主进程、
+  子进程与已 reparent 孙进程的作用域；`KillSignal=SIGUSR1`、
+  `SendSIGKILL=no` + `TimeoutStopSec` 的 `Result=timeout` 且进程存活；
+  `KillUnit` main/control/all 与 `*-fail`/非法参数的 `NoSuchProcess`/
+  `InvalidArgs`；`systemctl kill --kill-whom= -s`；瞬态
+  `KillMode=process`（StartTransientUnit）与 kill 属性导出。
 
 受限测试环境的环境变量开关：`SL_NO_NS=1` 跳过 user/PID 命名空间包装
 （改为在容器内运行）；`SYSTEMD_LITE_RUNTIME` 重定位系统模式运行时根目录
