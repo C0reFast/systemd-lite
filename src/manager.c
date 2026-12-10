@@ -60,6 +60,7 @@ static void path_disarm(Unit *u);
 static void trigger_service_notify(Unit *service);
 
 static void unit_enter_running(Unit *u);
+static int unit_start_post_or_running(Unit *u);
 static void unit_enter_dead(Unit *u, bool success);
 static void unit_stop_settle(Unit *u, bool success);
 static int unit_arm_timeout(Unit *u, usec_t timeout);
@@ -366,10 +367,18 @@ static char **unit_build_environment(Unit *u) {
         return TAKE_PTR(env);
 }
 
-static int unit_child_handler(sd_event_source *s _unused_, const siginfo_t *si, void *userdata) {
+static int unit_child_handler(sd_event_source *s, const siginfo_t *si, void *userdata) {
         Unit *u = ASSERT_PTR(userdata);
 
-        u->child_source = sd_event_source_disable_unref(u->child_source);
+        if (s == u->main_child_source)
+                u->main_child_source = sd_event_source_disable_unref(u->main_child_source);
+        else if (s == u->child_source)
+                u->child_source = sd_event_source_disable_unref(u->child_source);
+        else {
+                sd_event_source_disable_unref(s);
+                if (si->si_pid != u->main_pid && si->si_pid != u->running_pid)
+                        return 0;
+        }
         unit_child_exited(u, si->si_pid, si->si_code, si->si_status);
         return 0;
 }
@@ -584,7 +593,7 @@ static int unit_arm_timeout(Unit *u, usec_t timeout) {
 }
 
 static void child_fail(int fd) {
-        uint8_t b = 1;
+        uint8_t b = 0;
         if (fd >= 0)
                 (void) loop_write(fd, &b, sizeof b);
         _exit(203); /* EXIT_EXEC */
@@ -601,10 +610,16 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
         assert(command);
         assert(command->argv && command->argv[0]);
 
-        r = find_executable_full(command->path, NULL, u->exec_search_path, true, &executable, NULL);
-        if (r < 0) {
-                log_error_errno(r, "%s: cannot find executable %s: %m", u->name, command->path);
-                return r;
+        bool simple_start = main_process && u->service_kind == SERVICE_SIMPLE;
+        bool exec_start = main_process && u->service_kind == SERVICE_EXEC;
+        bool lookup_in_child = simple_start || exec_start;
+
+        if (!lookup_in_child) {
+                r = find_executable_full(command->path, NULL, u->exec_search_path, true, &executable, NULL);
+                if (r < 0) {
+                        log_error_errno(r, "%s: cannot find executable %s: %m", u->name, command->path);
+                        return r;
+                }
         }
 
         env = unit_build_environment(u);
@@ -623,6 +638,13 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
 
         if (pipe2(exec_pipe, O_CLOEXEC) < 0)
                 return -errno;
+        if (exec_start) {
+                r = fd_nonblock(exec_pipe[0], true);
+                if (r < 0) {
+                        safe_close_pair(exec_pipe);
+                        return r;
+                }
+        }
 
         if (main_process && phase == PHASE_START && u->type == UNIT_SERVICE) {
                 r = unit_collect_socket_fds(u, &socket_fds, &n_socket_fds);
@@ -766,11 +788,28 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
                                 child_fail(exec_write_fd);
                 }
 
+                if (lookup_in_child &&
+                    find_executable_full(command->path, NULL, u->exec_search_path, true, &executable, NULL) < 0)
+                        child_fail(exec_write_fd);
+
+                if (exec_start) {
+                        const uint8_t marker = 1;
+                        if (loop_write(exec_write_fd, &marker, sizeof marker) < 0)
+                                child_fail(exec_write_fd);
+                }
                 execve(executable, argv, merged);
                 child_fail(exec_write_fd);
         }
 
         safe_close(exec_pipe[1]);
+
+        if (!main_process && u->main_pid > 0 && u->running_pid == u->main_pid && u->child_source) {
+                /* A control command has its own watcher. Keep the main
+                 * child registered even after that command has exited. */
+                u->main_child_source = TAKE_PTR(u->child_source);
+                u->main_exec_fd = TAKE_FD(u->exec_fd);
+                u->exec_source = sd_event_source_disable_unref(u->exec_source);
+        }
 
         u->running_command = command;
         u->running_phase = phase;
@@ -796,27 +835,56 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
                 return r;
         }
         u->exec_fd = exec_pipe[0];
-        /* Exec success is detected via the CLOEXEC pipe (EOF on execve), but
-         * simple/exec services must become active immediately, so watch the
-         * pipe for HUP. Exec *failure* is diagnosed from the byte read in
-         * unit_child_exited(). */
-        r = sd_event_add_io(u->manager->event, &u->exec_source, exec_pipe[0], EPOLLHUP,
-                            unit_exec_ready_handler, u);
-        if (r < 0)
-                return r;
+        u->exec_handoff = false;
+        /* For Type=exec, handle the exec handshake before a fast main
+         * process's exit. Other commands retain their normal event priority. */
+        if (!simple_start) {
+                r = sd_event_add_io(u->manager->event, &u->exec_source, exec_pipe[0], EPOLLIN|EPOLLHUP,
+                                    unit_exec_ready_handler, u);
+                if (r < 0)
+                        return r;
+                if (exec_start) {
+                        r = sd_event_source_set_priority(u->exec_source, SD_EVENT_PRIORITY_NORMAL - 1);
+                        if (r < 0)
+                                return r;
+                }
+        }
         (void) manager_save_state(u->manager);
         return 0;
 }
 
-static int unit_exec_ready_handler(sd_event_source *s _unused_, int fd _unused_, uint32_t revents _unused_, void *userdata) {
+static int unit_exec_ready_handler(sd_event_source *s _unused_, int fd, uint32_t revents, void *userdata) {
         Unit *u = ASSERT_PTR(userdata);
 
-        /* Only meaningful while the spawned process is still being tracked;
-         * fast children may already have been reaped. */
         if (u->running_pid <= 0)
                 return 0;
+
+        if (u->running_phase == PHASE_START && u->service_kind == SERVICE_EXEC) {
+                /* As in upstream service_dispatch_exec_io(), EOF only
+                 * confirms exec after the child announces the handoff.
+                 * Setup failure or a failed execve() writes a zero byte. */
+                for (;;) {
+                        uint8_t marker;
+                        ssize_t n = read(fd, &marker, sizeof marker);
+
+                        if (n < 0) {
+                                if (errno == EINTR)
+                                        continue;
+                                return errno == EAGAIN ? 0 : -errno;
+                        }
+                        if (n == 0)
+                                break;
+                        u->exec_handoff = marker != 0;
+                }
+                u->exec_source = sd_event_source_disable_unref(u->exec_source);
+                if (u->exec_handoff)
+                        unit_exec_ready(u, u->running_pid);
+                return 0;
+        }
+
         u->exec_source = sd_event_source_disable_unref(u->exec_source);
-        unit_exec_ready(u, u->running_pid);
+        if (!(revents & EPOLLIN))
+                unit_exec_ready(u, u->running_pid);
         return 0;
 }
 
@@ -893,9 +961,19 @@ static int unit_begin_phase(Unit *u, CommandPhase phase) {
         unit_set_phase_state(u, phase);
         u->running_command = NULL; /* start from the head of the chain */
         r = unit_spawn_next(u, phase);
-        if (r == -ENOENT)
-                return -ENOENT;
+        if (r >= 0 && phase == PHASE_START && u->service_kind == SERVICE_SIMPLE)
+                return unit_start_post_or_running(u);
         return r;
+}
+
+static int unit_start_post_or_running(Unit *u) {
+        u->timeout_source = sd_event_source_disable_unref(u->timeout_source);
+        if (u->commands[PHASE_START_POST] && !u->stop_requested) {
+                u->post_done = true;
+                return unit_begin_phase(u, PHASE_START_POST);
+        }
+        unit_enter_running(u);
+        return 0;
 }
 
 static bool restart_policy_matches(Unit *u, bool success) {
@@ -956,6 +1034,12 @@ static int unit_schedule_restart(Unit *u) {
 static void unit_enter_running(Unit *u) {
         const char *sub = "running";
 
+        if (u->main_child_source && !u->child_source) {
+                u->child_source = TAKE_PTR(u->main_child_source);
+                u->exec_fd = TAKE_FD(u->main_exec_fd);
+                u->running_pid = u->main_pid;
+                u->running_phase = PHASE_START;
+        }
         u->phase = PHASE_IDLE;
         u->running_command = NULL;
         u->start_requested = false;
@@ -980,6 +1064,8 @@ void unit_enter_running_public(Unit *u) {
 /* Finish the stop chain: untrack any surviving processes (they are left
  * running) and run ExecStopPost= or settle the unit. */
 static void unit_stop_settle(Unit *u, bool success) {
+        u->main_child_source = sd_event_source_disable_unref(u->main_child_source);
+        u->main_exec_fd = safe_close(u->main_exec_fd);
         u->main_pid = 0;
         u->main_pid_starttime = 0;
         u->control_pid = 0;
@@ -1018,6 +1104,8 @@ static void unit_enter_stop_signal(Unit *u, KillOperation k, bool success) {
 }
 
 static void unit_enter_dead(Unit *u, bool success) {
+        u->main_child_source = sd_event_source_disable_unref(u->main_child_source);
+        u->main_exec_fd = safe_close(u->main_exec_fd);
         u->phase = PHASE_IDLE;
         u->running_command = NULL;
         u->start_requested = false;
@@ -1115,6 +1203,13 @@ static int unit_control_done(Unit *u, CommandPhase phase, bool success) {
                 r = unit_spawn_next(u, PHASE_START_POST);
                 if (r != -ENOENT)
                         return r < 0 ? (unit_mark_failed(u, "resources"), r) : 0;
+                if (IN_SET(u->service_kind, SERVICE_SIMPLE, SERVICE_EXEC) && u->main_pid <= 0) {
+                        bool main_success = streq_ptr(u->result, "success");
+                        if (!main_success || !u->remain_after_exit) {
+                                unit_enter_dead(u, main_success);
+                                return 0;
+                        }
+                }
                 unit_enter_running(u);
                 return 0;
         case PHASE_RELOAD:
@@ -1154,33 +1249,37 @@ static int unit_control_done(Unit *u, CommandPhase phase, bool success) {
 
 void unit_child_exited(Unit *u, pid_t pid, int code, int status) {
         bool main = pid == u->main_pid && !u->main_pid_external, success;
-        CommandPhase phase = u->running_phase;
-        Command *command = u->running_command;
+        bool separate_main = main && pid != u->running_pid;
+        bool main_during_control = separate_main && u->control_pid > 0;
+        CommandPhase phase = separate_main ? PHASE_START : u->running_phase;
+        Command *command = separate_main ? u->commands[PHASE_START] : u->running_command;
         int r;
 
-        u->timeout_source = sd_event_source_disable_unref(u->timeout_source);
-        u->exec_source = sd_event_source_disable_unref(u->exec_source);
-
-        /* Distinguish "exec succeeded and the process ran" from "exec failed":
-         * the CLOEXEC pipe write end is closed by execve() (EOF) or written by
-         * child_fail() (one byte). */
-        if (u->exec_fd >= 0 && pid == u->running_pid) {
-                char b;
+        int *exec_fd = separate_main ? &u->main_exec_fd : &u->exec_fd;
+        if (!separate_main) {
+                u->timeout_source = sd_event_source_disable_unref(u->timeout_source);
+                u->exec_source = sd_event_source_disable_unref(u->exec_source);
+        }
+        if (*exec_fd >= 0 && (separate_main || pid == u->running_pid)) {
+                uint8_t markers[2];
                 ssize_t n;
                 do
-                        n = read(u->exec_fd, &b, 1);
+                        n = read(*exec_fd, markers, sizeof markers);
                 while (n < 0 && errno == EINTR);
-                if (n > 0) {
+                if (n > 0 && markers[n - 1] == 0) {
                         code = CLD_EXITED;
                         status = 203; /* EXIT_EXEC */
                 }
         }
-        u->exec_fd = safe_close(u->exec_fd);
+        *exec_fd = safe_close(*exec_fd);
 
-        u->exit_timestamp = now(CLOCK_REALTIME);
-        u->exit_timestamp_monotonic = now(CLOCK_MONOTONIC);
-        u->exit_code = code;
-        u->exit_status = status;
+        if (main || phase != PHASE_START_POST || u->main_pid > 0 ||
+            !IN_SET(u->service_kind, SERVICE_SIMPLE, SERVICE_EXEC)) {
+                u->exit_timestamp = now(CLOCK_REALTIME);
+                u->exit_timestamp_monotonic = now(CLOCK_MONOTONIC);
+                u->exit_code = code;
+                u->exit_status = status;
+        }
         success = code == CLD_EXITED && status == 0;
         if (streq_ptr(u->result, "timeout"))
                 success = false;
@@ -1227,6 +1326,8 @@ void unit_child_exited(Unit *u, pid_t pid, int code, int status) {
                 u->control_pid = 0;
         if (pid == u->running_pid)
                 u->running_pid = 0;
+        if (main_during_control)
+                return;
 
         /* Explicit stop in progress. */
         if (u->phase == PHASE_STOPPING) {
@@ -1334,15 +1435,11 @@ void unit_exec_ready(Unit *u, pid_t pid) {
         if (u->phase == PHASE_IDLE)
                 return;
 
-        if (phase == PHASE_START && IN_SET(u->service_kind, SERVICE_SIMPLE, SERVICE_EXEC)) {
-                /* Considered started once execve() succeeded. */
-                u->timeout_source = sd_event_source_disable_unref(u->timeout_source);
-                if (u->commands[PHASE_START_POST] && !u->post_done && !u->stop_requested) {
-                        u->post_done = true;
-                        if (unit_begin_phase(u, PHASE_START_POST) >= 0)
-                                return;
-                }
-                unit_enter_running(u);
+        if (phase == PHASE_START && u->service_kind == SERVICE_EXEC) {
+                if (u->phase != PHASE_MAIN)
+                        return;
+                if (unit_start_post_or_running(u) < 0)
+                        unit_mark_failed(u, "resources");
                 return;
         }
         /* notify/forking/oneshot wait for READY=1 or process exit; control

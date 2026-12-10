@@ -27,6 +27,21 @@ printf '%s\n' '[Service]' 'Type=exec' \
     "ExecStop=/bin/sh -c 'printf stop >$root/stopped'" \
     'Environment=M1_ENV=hello' "WorkingDirectory=$root/wd" 'TimeoutStartSec=5' \
     >"$units/hooks.service"
+# Cover setup failures on both sides of the exec handoff.
+printf '%s\n' "#!$root/missing-interpreter" >"$root/bad-interpreter"
+chmod +x "$root/bad-interpreter"
+for type in simple exec; do
+    printf '%s\n' '[Service]' "Type=$type" \
+        'User=sl-m1-no-such-user' 'ExecStart=/bin/true' >"$units/bad-user-$type.service"
+    printf '%s\n' '[Service]' "Type=$type" \
+        "ExecStart=$root/missing-executable" >"$units/missing-exec-$type.service"
+    printf '%s\n' '[Service]' "Type=$type" \
+        "ExecStart=$root/bad-interpreter" >"$units/bad-interpreter-$type.service"
+done
+# An early main-process failure must survive a concurrent successful post hook.
+printf '%s\n' '[Service]' 'Type=simple' 'ExecStart=/bin/false' \
+    "ExecStartPost=/bin/sh -c 'sleep 0.2; touch $root/post-after-failure'" \
+    >"$units/failing-with-post.service"
 # forking with PIDFile
 printf '%s\n' '[Service]' 'Type=forking' "PIDFile=$root/fork.pid" 'TimeoutStartSec=5' \
     "ExecStart=/bin/sh -c 'sleep 300 & echo \$! >$root/fork.pid'" >"$units/fork.service"
@@ -39,7 +54,7 @@ printf '%s\n' '[Service]' 'Type=notify' 'TimeoutStartSec=1' \
     "ExecStart=/bin/sh -c 'exec sleep 300'" >"$units/slow.service"
 # stop timeout -> SIGKILL after TimeoutStopSec
 printf '%s\n' '[Service]' 'Type=simple' 'TimeoutStopSec=1' \
-    "ExecStart=/bin/sh -c 'trap \"\" TERM; exec sleep 300'" >"$units/stubborn.service"
+    "ExecStart=/bin/sh -c 'trap \"\" TERM; touch $root/stubborn-ready; exec sleep 300'" >"$units/stubborn.service"
 # ExecReload + sd_notify RELOADING=1/READY=1 cycle
 printf '%s\n' '[Service]' 'Type=notify' 'NotifyAccess=all' 'TimeoutStartSec=5' \
     "ExecStart=/bin/sh -c 'systemd-notify --ready; trap \"systemd-notify RELOADING=1; touch $root/reloading; while test ! -f $root/resume; do sleep 0.05; done; systemd-notify READY=1 STATUS=reloaded\" HUP; while :; do sleep 0.2; done'" \
@@ -78,11 +93,30 @@ test "$(wc -l <"$root/restarts")" -ge 3
 wait_state restart.service active
 sc show restart.service -p NRestarts --value | grep -qv '^0$'
 
+for failure in bad-user missing-exec bad-interpreter; do
+    sc start "$failure-simple.service"
+    wait_state "$failure-simple.service" failed
+    if sc start "$failure-exec.service"; then
+        echo "Type=exec unexpectedly accepted $failure" >&2
+        exit 1
+    fi
+    wait_state "$failure-exec.service" failed
+    test "$(sc show "$failure-exec.service" -p ExecMainStatus --value)" = 203
+done
+
+if sc start failing-with-post.service; then
+    echo "Start job succeeded despite main-process failure during ExecStartPost" >&2
+    exit 1
+fi
+test -f "$root/post-after-failure"
+test "$(sc show failing-with-post.service -p ExecMainStatus --value)" = 1
+
 sc start slow.service || true
 wait_state slow.service failed
 sc show slow.service -p Result | grep -q 'Result=timeout'
 
 sc start stubborn.service
+wait_for 50 "$root/stubborn-ready"
 wait_state stubborn.service active
 sc stop stubborn.service || true
 wait_state stubborn.service failed

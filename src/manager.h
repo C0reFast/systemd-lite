@@ -266,6 +266,8 @@ struct Unit {
         bool main_pid_external;
         uint64_t main_pid_starttime; /* /proc stat field 22, pid-recycle guard */
         int exec_fd;
+        int main_exec_fd;
+        bool exec_handoff;
         int exit_code;
         int exit_status;
         usec_t start_timestamp;
@@ -275,6 +277,7 @@ struct Unit {
         usec_t active_enter_timestamp;
         usec_t inactive_enter_timestamp;
         sd_event_source *child_source;
+        sd_event_source *main_child_source;
         sd_event_source *timeout_source;
         sd_event_source *exec_source;
         sd_event_source *poll_source;

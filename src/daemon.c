@@ -135,9 +135,10 @@ static int on_sigchld(sd_event_source *s _unused_, const struct signalfd_siginfo
                 /* If a unit owns this pid, let its child source handle it. */
                 bool owned = false;
                 for (Unit *u = m->units; u; u = u->next)
-                        if (u->child_source &&
-                            (u->main_pid == info.si_pid || u->control_pid == info.si_pid ||
-                             u->running_pid == info.si_pid)) {
+                        if ((u->main_child_source && u->main_pid == info.si_pid) ||
+                            (u->child_source &&
+                             (u->main_pid == info.si_pid || u->control_pid == info.si_pid ||
+                              u->running_pid == info.si_pid))) {
                                 owned = true;
                                 break;
                         }

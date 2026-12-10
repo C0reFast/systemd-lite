@@ -128,6 +128,8 @@ void unit_free(Unit *u) {
         for (CommandPhase p = 0; p < _PHASE_MAX; p++)
                 command_free(u->commands[p]);
         sd_event_source_disable_unref(u->child_source);
+        sd_event_source_disable_unref(u->main_child_source);
+        safe_close(u->main_exec_fd);
         sd_event_source_disable_unref(u->timeout_source);
         sd_event_source_disable_unref(u->exec_source);
         sd_event_source_disable_unref(u->poll_source);
@@ -177,6 +179,7 @@ Unit *unit_new(Manager *m, const char *name) {
                 .restart_interval_usec = 10 * USEC_PER_SEC,
                 .restart_burst = 5,
                 .exec_fd = -EBADF,
+                .main_exec_fd = -EBADF,
                 .path_inotify_fd = -EBADF,
                 .stdin_fd = -EBADF,
                 .stdout_fd = -EBADF,

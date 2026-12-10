@@ -211,8 +211,8 @@ Job 语义遵循固定版本的 `src/core/job.c` 与 `src/core/transaction.c`：
 会安装一个立即完成的空操作 job。没有 `ExecReload` 时 `ReloadUnit` 以
 `org.freedesktop.systemd1.JobTypeNotApplicable` 失败。
 
-在 systemd-lite 中，`Type=simple` 和 `Type=exec` 共用 exec 就绪路径。
-新进程成功执行且配置的 `ExecStartPost=` 完成后，启动 job 可以报告 `done`。
+`Type=simple` 在创建主进程后继续启动流程，`Type=exec` 则等待主程序成功执行。
+两种类型都会等待已配置的 `ExecStartPost=` 完成后再报告 `done`。
 主进程随后以非零状态退出时，unit 可以进入 `failed`，已发送的
 `JobRemoved` 结果保持原值。`Type=oneshot` 会等待 `ExecStart=` 跑完，
 因此未忽略的非零退出会让启动 job 报告 `failed`。一次性任务可用
