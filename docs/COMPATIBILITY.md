@@ -207,9 +207,17 @@ Job 语义遵循固定版本的 `src/core/job.c` 与 `src/core/transaction.c`：
 相同的待处理请求合并。restart 在 stop-start 序列中保持相同的 job ID
 和 `JobType`，并在序列完成后结束。类型不同的请求替换待处理 job，
 原 job 发出结果为 `canceled` 的 `JobRemoved`。停止过程中收到的 `StartUnit`
-会等待停止流程结束，再启动并根据新一轮启动的结果结算。对非活跃 unit 调用 `TryRestartUnit`
+会等待停止流程结束，再按该服务类型的启动完成条件结算。对非活跃 unit 调用 `TryRestartUnit`
 会安装一个立即完成的空操作 job。没有 `ExecReload` 时 `ReloadUnit` 以
 `org.freedesktop.systemd1.JobTypeNotApplicable` 失败。
+
+在 systemd-lite 中，`Type=simple` 和 `Type=exec` 共用 exec 就绪路径。
+新进程成功执行且配置的 `ExecStartPost=` 完成后，启动 job 可以报告 `done`。
+主进程随后以非零状态退出时，unit 可以进入 `failed`，已发送的
+`JobRemoved` 结果保持原值。`Type=oneshot` 会等待 `ExecStart=` 跑完，
+因此未忽略的非零退出会让启动 job 报告 `failed`。一次性任务可用
+`Type=oneshot` 让调用方等待退出结果。需要确认初始化完成的常驻服务可用
+`Type=notify`，并由服务在就绪后发送 `READY=1`。
 
 在直连连接上，管理器应答客户端使用的 `org.freedesktop.DBus` driver 小型
 子集（Hello、AddMatch、RequestName、ListNames、GetId 等）。
