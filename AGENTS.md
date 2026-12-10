@@ -10,9 +10,11 @@
   If the runtime or image is unavailable, fail without running on the host.
 - Stable container test method (use this for every full verification):
   `ninja -C build && bash tests/container-all.sh`. It runs the whole
-  acceptance suite (15 black-box scripts + static-linking on AlmaLinux 9 and
-  10, PID 1 cold boot, distro system-bus boot, unprivileged USER image,
-  client version matrix) inside containers. Rules that make it stable:
+  acceptance suite inside AlmaLinux 9/10, Rocky Linux 9/10, and Debian 13
+  containers. Each image covers the 15 black-box scripts, static linking,
+  PID 1 cold boot, distro system-bus boot, unprivileged USER boot, and real
+  systemctl/busctl client compatibility. Test fixtures build from the runtime
+  stages in `examples/`.
   - Docker is preferred (`tests/container-lib.sh` picks docker, else rootless
     podman with `--cgroups=disabled --cgroup-manager=cgroupfs
     --events-backend=file`; plain rootless podman fails because host systemd

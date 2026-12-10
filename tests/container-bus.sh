@@ -97,6 +97,9 @@ cp "$inner" "$checks"
 cat >"$inner" <<'INNER'
 #!/bin/bash
 set -euo pipefail
+# Some package installers seed this file while building the test image.
+# Exercise first-boot initialization on every distribution.
+: >/etc/machine-id
 (
     set -euo pipefail
     source /checks

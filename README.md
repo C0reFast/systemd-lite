@@ -28,20 +28,17 @@ awk、bash，以及 libc 的静态库。头文件全部来自 vendored 源码与
 libc/kernel 头，不需要 libcap-devel。各发行版安装示例：
 
 ```sh
-# AlmaLinux 9 / Rocky 9 / RHEL 9（meson、ninja、glibc-static 在 CRB 仓库）
+# AlmaLinux 9/10、Rocky Linux 9/10（构建工具和静态 libc 需要 CRB）
 dnf install gcc gawk gperf python3 binutils
 dnf install --enablerepo=crb meson ninja-build glibc-static
 
-# Debian 12 / Ubuntu 22.04+
+# Debian 13
 apt-get install gcc meson ninja-build gperf python3 gawk binutils libc6-dev
 ```
 
-运行测试需要 Docker 或 rootless Podman，以及预先拉取的 `almalinux:10`
-镜像。发行版的 systemd 客户端与 dbus-broker 由测试镜像提供。
-发布验证覆盖 AlmaLinux 9（gcc 11 / glibc 2.34 /
-meson 0.63）、Debian 12（gcc 12 / glibc 2.36 / meson 1.0）、Ubuntu 22.04
-（gcc 11 / glibc 2.35 / meson 0.61）与 AlmaLinux 10 / RHEL 10
-（systemd 257 客户端），全部测试套件通过。
+重点支持 AlmaLinux 9/10、Rocky Linux 9/10 和 Debian 13。全量验收需要
+Docker 或 rootless Podman，并从各发行版的示例运行时阶段构建测试镜像。
+首次构建需要访问基础镜像仓库和发行版软件源。
 
 ## 运行
 
@@ -148,9 +145,9 @@ scope，供测试与嵌入场景使用。
 
 ## 验收测试
 
-`meson test -C build` 为每项测试启动一个 AlmaLinux 10 容器，用真实的
+`meson test -C build` 默认为每项测试启动一个 AlmaLinux 10 容器，用真实的
 `systemctl`/`busctl` 运行黑盒测试，静态链接检查也在容器中执行。
-容器运行时或镜像缺失时，测试直接报错。
+容器运行时或镜像缺失时，测试直接报错。可通过 `SL_TEST_IMAGE` 选择测试镜像。
 
 - `m1-cli`、`m1-service`、`m1-daemon`：unit 解析/drop-in、服务状态机
   （simple/exec/forking/notify/oneshot、钩子、重启、超时、环境变量、
@@ -199,14 +196,16 @@ scope，供测试与嵌入场景使用。
 容器只读挂载测试脚本和待测二进制。测试使用各自容器里的 `/run`、
 D-Bus 和服务目录，直接运行内部测试脚本会被拒绝。
 
-容器验收（docker 优先，无 docker 时用 rootless podman；镜像需事先拉取，
-运行时选择见 `tests/container-lib.sh`，可用 `SL_CONTAINER_RUNTIME` 覆盖）：
+容器验收默认遍历五个发行版镜像。可显式传入基础镜像缩小范围，
+也可通过 `SL_CONTAINER_RUNTIME` 选择 Docker 或 Podman。
 
 ```sh
-tests/container-all.sh                             # 全量：两发行版黑盒套件 + 静态链接
-                                                   # + 下列全部容器场景（推荐入口）
-bash tests/container-test.sh build/src/systemd-lite m2-dbus  # 单项测试
-tests/matrix-container.sh build/src/systemd-lite   # AlmaLinux 9 (252) + 10 (257) 客户端
+tests/container-all.sh                             # 五个发行版均跑完整套件和启动场景
+tests/container-all.sh build/src/systemd-lite debian:13      # 指定基础镜像
+bash tests/container-test.sh build/src/systemd-lite m2-dbus  # 单项测试，默认 AlmaLinux 10
+image=$(bash tests/prepare-container-image.sh rockylinux:10) &&
+    SL_TEST_IMAGE="$image" meson test -C build
+tests/matrix-container.sh build/src/systemd-lite   # 五个发行版的 systemctl/busctl
 tests/pid1-container.sh   build/src/systemd-lite   # 真实 PID 1 冷启动 + 关机
 tests/container-bus.sh    build/src/systemd-lite   # machine-id、dbus-broker 激活、
                                                    # enable/disable、非特权用户管理器 + 用户总线

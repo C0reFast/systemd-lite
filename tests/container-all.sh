@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Full acceptance run inside containers, nothing touches the host runtime.
-# Usage: tests/container-all.sh [binary]
+# Usage: tests/container-all.sh [binary [base image ...]]
 #   binary defaults to build/src/systemd-lite (build it first: ninja -C build).
 # Runtime: docker when available, else rootless podman (container-lib.sh).
 set -euo pipefail
@@ -9,33 +9,50 @@ source tests/container-lib.sh
 
 binary=$(realpath "${1:-build/src/systemd-lite}")
 [[ -x "$binary" ]] || { echo "build first: ninja -C build" >&2; exit 1; }
+if (( $# > 0 )); then
+    shift
+fi
+images=("${SL_TEST_BASE_IMAGES[@]}")
+if (( $# > 0 )); then
+    images=("$@")
+fi
 
 blackbox=(m1-cli m1-specifiers m1-daemon m1-service m2-dbus m3-activation
           m4-user m5-timer-path m6-install m7-socket-boot m8-usability
           m9-transient m10-kill m11-restart m12-jobs-credentials)
 
 fails=0
-for image in almalinux:9 almalinux:10; do
+fixtures=()
+for image in "${images[@]}"; do
+    echo "=== prepare test image: $image ==="
+    if ! fixture=$(bash tests/prepare-container-image.sh "$image"); then
+        fails=1
+        continue
+    fi
+    fixtures+=("$fixture")
     echo "=== black-box suite: $image ==="
     for test_name in "${blackbox[@]}" static-check; do
         printf "%-20s " "$test_name"
-        if output=$(bash tests/container-test.sh "$binary" "$test_name" "$image" 2>&1); then
+        if output=$(bash tests/container-test.sh "$binary" "$test_name" "$fixture" 2>&1); then
             echo OK
         else
             printf 'FAIL\n%s\n' "$output"
             fails=1
         fi
     done
+
+    echo "=== pid1 cold boot: $image ==="
+    tests/pid1-container.sh "$binary" "$fixture" || fails=1
+    echo "=== distro system bus boot: $image ==="
+    tests/container-bus.sh "$binary" "$fixture" || fails=1
+    echo "=== unprivileged user image: $image ==="
+    tests/container-user.sh "$binary" "$fixture" || fails=1
 done
 
-echo "=== pid1 cold boot ==="
-tests/pid1-container.sh "$binary" || fails=1
-echo "=== distro system bus boot ==="
-tests/container-bus.sh "$binary" || fails=1
-echo "=== unprivileged user image ==="
-tests/container-user.sh "$binary" || fails=1
-echo "=== client version matrix ==="
-tests/matrix-container.sh "$binary" || fails=1
+if (( ${#fixtures[@]} > 0 )); then
+    echo "=== client version matrix ==="
+    tests/matrix-container.sh "$binary" "${fixtures[@]}" || fails=1
+fi
 
 if (( fails )); then
     echo "container-all: FAILURES" >&2

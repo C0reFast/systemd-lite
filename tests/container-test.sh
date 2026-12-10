@@ -11,6 +11,6 @@ test_name=${2:?}
 [[ -x "$binary" ]] || { echo "Build the executable first: $binary" >&2; exit 1; }
 
 source "$tests_dir/container-lib.sh"
-image=$(sl_ctr_image "${3:-almalinux:10}")
+image=$(sl_ctr_image "${3:-${SL_TEST_IMAGE:-almalinux:10}}")
 exec "${SL_CTR[@]}" --rm --pull=never --network=none -e SL_TEST_CONTAINER=1 \
     -v "$binary:/sl:ro" -v "$tests_dir:/tests:ro" "$image" bash "/tests/$test_name.sh" /sl

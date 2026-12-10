@@ -1,15 +1,24 @@
 #!/usr/bin/env bash
-# M5 cross-version matrix: run the real systemctl/busctl from AlmaLinux 9
-# (systemd 252) and AlmaLinux 10 (systemd 257) inside a container against
-# the static binary. No protocol mocking; the fallback paths are exercised by
-# the clients themselves.
+# Run each supplied image's real systemctl/busctl against the static binary.
 set -euo pipefail
 source "$(dirname "$0")/container-lib.sh"
 
 binary=$(realpath "${1:?}")
-images=("$(sl_ctr_image "${2:-almalinux:9}")" "$(sl_ctr_image "${3:-almalinux:10}")")
+shift
+fails=0
+images=("$@")
+if (( $# == 0 )); then
+    for base in "${SL_TEST_BASE_IMAGES[@]}"; do
+        if fixture=$(bash "$(dirname "$0")/prepare-container-image.sh" "$base"); then
+            images+=("$fixture")
+        else
+            fails=1
+        fi
+    done
+fi
 
 for image in "${images[@]}"; do
+    image=$(sl_ctr_image "$image")
     echo "=== $image ==="
     "${SL_CTR[@]}" --rm --pull=never -v "$binary:/sl:ro" "$image" bash -euo pipefail -c '
         systemctl --version | head -1
@@ -56,5 +65,6 @@ for image in "${images[@]}"; do
         grep -q "Unknown method Dump" /tmp/dump.err
         kill "$daemon"; wait "$daemon" || true
         echo "matrix OK: $(systemctl --version | head -1)"
-    ' 2>&1 | grep -v 'level=warning'
+    ' 2>&1 | grep -v 'level=warning' || fails=1
 done
+exit "$fails"
