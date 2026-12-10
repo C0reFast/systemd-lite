@@ -1,0 +1,21 @@
+name: Container acceptance
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  acceptance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y meson ninja-build gcc gperf gawk libc6-dev
+      - name: Configure and verify
+        run: |
+          meson setup build
+          ninja -C build && bash tests/container-all.sh

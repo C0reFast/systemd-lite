@@ -212,3 +212,8 @@ tests/container-bus.sh    build/src/systemd-lite   # machine-id、dbus-broker �
 tests/container-user.sh   build/src/systemd-lite   # USER 镜像：非 root 自动用户 scope、
                                                    # 运行时目录回退，以及可写 /run 下的用户总线
 ```
+
+## 许可证
+
+项目自身代码采用 LGPL-2.1-or-later，许可正文见 [LICENSE](LICENSE)。
+随仓库分发的第三方组件及各自许可见 [vendor/README.md](vendor/README.md)。
