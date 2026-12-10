@@ -122,7 +122,8 @@ endforeach
 
 foreach type : [
         ['struct dirent64', '#include <dirent.h>'],
-        ['struct sched_attr', '#include <sched.h>\n#include <linux/sched/types.h>'],
+        # missing_sched.h uses the libc header and supplies its own fallback.
+        ['struct sched_attr', '#include <sched.h>'],
         ['struct statx', '#include <sys/stat.h>'],
         # Probe with <linux/mount.h>, matching the TUs that use struct
         # mount_attr: RHEL 9 backported it into <linux/mount.h> (pulled in
