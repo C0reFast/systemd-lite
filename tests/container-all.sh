@@ -14,7 +14,7 @@ binary=$(realpath "${1:-build/src/systemd-lite}")
 
 blackbox=(m1-cli m1-specifiers m1-daemon m1-service m2-dbus m3-activation
           m4-user m5-timer-path m6-install m7-socket-boot m8-usability
-          m9-transient m10-kill m11-restart)
+          m9-transient m10-kill m11-restart m12-jobs-credentials)
 
 fails=0
 for image in "$(sl_ctr_image almalinux:9)" "$(sl_ctr_image almalinux:10)"; do

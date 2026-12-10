@@ -40,9 +40,9 @@ for image in "${images[@]}"; do
         test -f /tmp/started
         sc restart demo.service
         sc show demo.service -p ActiveState | grep -q "ActiveState=active"
-        sc list-units --all | grep -q demo.service
-        sc list-units "demo.*" | grep -q demo.service
-        sc list-unit-files | grep -q demo.service
+        sc list-units --all | grep demo.service >/dev/null
+        sc list-units "demo.*" | grep demo.service >/dev/null
+        sc list-unit-files | grep demo.service >/dev/null
         sc daemon-reload
         if sc status nonexistent.service >/dev/null 2>&1; then exit 1; fi
         sc show nonexistent.service -p LoadState | grep -q "LoadState=not-found"
@@ -50,7 +50,7 @@ for image in "${images[@]}"; do
         bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
             org.freedesktop.systemd1.Manager GetUnit s demo.service | grep -q demo_2eservice
         bc call org.freedesktop.systemd1 /org/freedesktop/systemd1/unit/demo_2eservice \
-            org.freedesktop.DBus.Properties GetAll s "" | grep -q "\"ExecStart\""
+            org.freedesktop.DBus.Properties GetAll s "" | grep "\"ExecStart\"" >/dev/null
         if bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
             org.freedesktop.systemd1.Manager Dump >/dev/null 2>/tmp/dump.err; then exit 1; fi
         grep -q "Unknown method Dump" /tmp/dump.err

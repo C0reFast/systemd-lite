@@ -5,12 +5,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "alloc-util.h"
 #include "string-util.h"
+#include "user-util.h"
 #include "user-util-lite.h"
 
 /* One allocation holds the struct followed by the copied field strings, so
  * a single free() releases everything (matches the _malloc API contract). */
-static char *pack_strings(char *p, char **fields, size_t n) {
+static void pack_strings(char *p, char **fields, size_t n) {
         for (size_t i = 0; i < n; i++) {
                 const char *s = fields[i] ?: "";
                 size_t len = strlen(s) + 1;
@@ -18,7 +20,6 @@ static char *pack_strings(char *p, char **fields, size_t n) {
                 fields[i] = p;
                 p += len;
         }
-        return p;
 }
 
 static int scan_passwd(uid_t by_uid, const char *by_name, struct passwd **ret) {
@@ -26,31 +27,29 @@ static int scan_passwd(uid_t by_uid, const char *by_name, struct passwd **ret) {
         if (!f)
                 return -errno;
 
-        char line[4096];
+        _cleanup_free_ char *line = NULL;
+        size_t capacity = 0;
         int r = -ESRCH;
-        while (fgets(line, sizeof(line), f)) {
+        while (getline(&line, &capacity, f) >= 0) {
                 char *nl = strchr(line, '\n');
                 if (nl)
                         *nl = 0;
                 /* name:passwd:uid:gid:gecos:home:shell */
-                char *save = NULL;
-                char *name = strtok_r(line, ":", &save);
-                char *pass = strtok_r(NULL, ":", &save);
-                char *uid_s = strtok_r(NULL, ":", &save);
-                char *gid_s = strtok_r(NULL, ":", &save);
-                char *gecos = strtok_r(NULL, ":", &save);
-                char *home = strtok_r(NULL, ":", &save);
-                char *shell = strtok_r(NULL, ":", &save);
+                char *rest = line;
+                char *name = strsep(&rest, ":");
+                char *pass = strsep(&rest, ":");
+                char *uid_s = strsep(&rest, ":");
+                char *gid_s = strsep(&rest, ":");
+                char *gecos = strsep(&rest, ":");
+                char *home = strsep(&rest, ":");
+                char *shell = strsep(&rest, ":");
                 if (!name || !pass || !uid_s || !gid_s || !gecos || !home || !shell)
                         continue;
-                char *end = NULL;
-                unsigned long uid = strtoul(uid_s, &end, 10);
-                if (end == uid_s || *end)
+                uid_t uid;
+                gid_t gid;
+                if (parse_uid(uid_s, &uid) < 0 || parse_gid(gid_s, &gid) < 0)
                         continue;
-                unsigned long gid = strtoul(gid_s, &end, 10);
-                if (end == gid_s || *end)
-                        continue;
-                if (by_name ? !streq(name, by_name) : uid != (unsigned long) by_uid)
+                if (by_name ? !streq(name, by_name) : uid != by_uid)
                         continue;
 
                 char *fields[5] = { name, pass, gecos, home, shell };
@@ -67,8 +66,8 @@ static int scan_passwd(uid_t by_uid, const char *by_name, struct passwd **ret) {
                 *pw = (struct passwd) {
                         .pw_name = fields[0],
                         .pw_passwd = fields[1],
-                        .pw_uid = (uid_t) uid,
-                        .pw_gid = (gid_t) gid,
+                        .pw_uid = uid,
+                        .pw_gid = gid,
                         .pw_gecos = fields[2],
                         .pw_dir = fields[3],
                         .pw_shell = fields[4],
@@ -98,22 +97,22 @@ int lite_getgrnam(const char *name, struct group **ret) {
         if (!f)
                 return -errno;
 
-        char line[4096];
+        _cleanup_free_ char *line = NULL;
+        size_t capacity = 0;
         int r = -ESRCH;
-        while (fgets(line, sizeof(line), f)) {
+        while (getline(&line, &capacity, f) >= 0) {
                 char *nl = strchr(line, '\n');
                 if (nl)
                         *nl = 0;
                 /* name:passwd:gid:members */
-                char *save = NULL;
-                char *gname = strtok_r(line, ":", &save);
-                char *pass = strtok_r(NULL, ":", &save);
-                char *gid_s = strtok_r(NULL, ":", &save);
+                char *rest = line;
+                char *gname = strsep(&rest, ":");
+                char *pass = strsep(&rest, ":");
+                char *gid_s = strsep(&rest, ":");
                 if (!gname || !pass || !gid_s || !streq(gname, name))
                         continue;
-                char *end = NULL;
-                unsigned long gid = strtoul(gid_s, &end, 10);
-                if (end == gid_s || *end)
+                gid_t gid;
+                if (parse_gid(gid_s, &gid) < 0)
                         continue;
 
                 size_t extra = strlen(gname) + 1 + strlen(pass) + 1 + sizeof(char*);
@@ -122,15 +121,14 @@ int lite_getgrnam(const char *name, struct group **ret) {
                         r = -ENOMEM;
                         break;
                 }
-                char *p = (char*) gr + sizeof(struct group);
+                char **mem = (char**) (gr + 1);
                 char *fields[2] = { gname, pass };
-                p = pack_strings(p, fields, 2);
-                char **mem = (char**) p;
+                pack_strings((char*) (mem + 1), fields, 2);
                 mem[0] = NULL; /* supplementary member list not needed here */
                 *gr = (struct group) {
                         .gr_name = fields[0],
                         .gr_passwd = fields[1],
-                        .gr_gid = (gid_t) gid,
+                        .gr_gid = gid,
                         .gr_mem = mem,
                 };
                 *ret = gr;

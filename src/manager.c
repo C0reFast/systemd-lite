@@ -695,7 +695,7 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
                  * the home of the user the process will run as, taken from
                  * passwd (systemd.exec(5)), never from the manager's own
                  * inherited $HOME. */
-                const char *creds_home = NULL;
+                _cleanup_free_ struct passwd *pw = NULL;
                 if (u->user || u->group) {
                         gid_t gid = getgid();
                         uid_t uid = getuid();
@@ -707,12 +707,10 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
                                 gid = gr->gr_gid;
                         }
                         if (u->user) {
-                                _cleanup_free_ struct passwd *pw = NULL;
                                 (void) lite_getpwnam(u->user, &pw);
                                 if (!pw)
                                         child_fail(exec_write_fd);
                                 uid = pw->pw_uid;
-                                creds_home = pw->pw_dir;
                                 if (!u->group)
                                         gid = pw->pw_gid;
                         }
@@ -723,12 +721,9 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
                 if (u->working_directory) {
                         const char *wd = u->working_directory;
                         if (streq(wd, "~")) {
-                                if (!creds_home) {
-                                        _cleanup_free_ struct passwd *pw = NULL;
+                                if (!pw)
                                         (void) lite_getpwuid(geteuid(), &pw);
-                                        creds_home = pw ? pw->pw_dir : NULL;
-                                }
-                                wd = creds_home ?: "/";
+                                wd = pw && !isempty(pw->pw_dir) ? pw->pw_dir : "/";
                         }
                         if (chdir(wd) < 0 && !(u->working_directory_missing_ok && IN_SET(errno, ENOENT, EACCES)))
                                 child_fail(exec_write_fd);
@@ -2119,8 +2114,10 @@ static void mark_start_closure(Unit *u, Set **seen) {
                 return;
         if (set_put_strdup(seen, u->name) < 0)
                 return;
-        if (u->active_state != UNIT_ACTIVE)
+        if (u->active_state != UNIT_ACTIVE) {
                 u->start_requested = true;
+                u->start_dependency_failed = false;
+        }
 
         for (Dependency *d = u->dependencies; d; d = d->next) {
                 Unit *other;
@@ -2160,8 +2157,11 @@ int manager_apply_job(Manager *m, Unit *u, JobKind kind) {
         case JOB_RESTART:
         case JOB_TRY_RESTART:
                 /* try-restart on an inactive unit is a no-op in systemd. */
-                if (kind == JOB_TRY_RESTART && u->active_state != UNIT_ACTIVE)
+                if (kind == JOB_TRY_RESTART &&
+                    !IN_SET(u->active_state, UNIT_ACTIVE, UNIT_ACTIVATING, UNIT_RELOADING)) {
+                        manager_finish_job(m, u, "done");
                         return 0;
+                }
                 if (u->active_state == UNIT_ACTIVE || u->phase != PHASE_IDLE ||
                     u->main_pid > 0 || u->control_pid > 0) {
                         /* Stop first; manager_finish_job() queues the start
@@ -2207,33 +2207,23 @@ int manager_apply_job(Manager *m, Unit *u, JobKind kind) {
 
 static int manager_run_transaction(Manager *m, Unit *u, JobKind kind) {
         Job *j;
-        uint32_t id;
         int r;
 
-        /* CLI path: synchronous. Enqueue the job and drive the loop here;
-         * no bus callbacks are on the stack in this mode. */
+        /* Keep the result through the job GC runs in the synchronous pump. */
         j = manager_enqueue_job(m, u, kind);
         if (!j)
                 return -ENOMEM;
-        id = j->id;
+        j->retained = true;
         r = manager_apply_job(m, u, kind);
-        if (r < 0) {
-                manager_finish_job(m, u, "failed");
-                return r;
-        }
-        r = manager_pump(m, /* wait= */ true);
-        /* Inspect the job result before GC: restart is two jobs, and the
-         * unit state alone cannot tell a failed stop from a failed start. */
-        bool failed = false;
-        for (Job *f = m->jobs; f; f = f->next)
-                if (f->id == id && streq_ptr(f->result, "failed"))
-                        failed = true;
-        manager_jobs_gc(m);
         if (r < 0)
-                return r;
-        if (failed)
-                return -EIO;
-        return 0;
+                manager_finish_job(m, u, "failed");
+        else
+                r = manager_pump(m, /* wait= */ true);
+        if (r >= 0 && !streq_ptr(j->result, "done"))
+                r = -EIO;
+        j->retained = false;
+        manager_jobs_gc(m);
+        return r;
 }
 
 int manager_start_unit(Manager *m, Unit *u, bool wait) {
@@ -2300,7 +2290,7 @@ static bool unit_ordering_ready(Unit *u) {
                  * with start_requested still set means its start job has not
                  * run yet; letting u pass here would start a service before
                  * its After= sockets bound their fds (LISTEN_FDS=0). */
-                if (!IN_SET(other->active_state, UNIT_ACTIVE, UNIT_FAILED))
+                if (other->start_requested || !IN_SET(other->active_state, UNIT_ACTIVE, UNIT_FAILED))
                         return false;
         }
         for (Unit *other = u->manager->units; other; other = other->next) {
@@ -2308,9 +2298,47 @@ static bool unit_ordering_ready(Unit *u) {
                         continue;
                 for (Dependency *d = other->dependencies; d; d = d->next)
                         if (d->kind == DEP_BEFORE && streq(d->name, u->name) &&
-                            !IN_SET(other->active_state, UNIT_ACTIVE, UNIT_FAILED))
+                            (other->start_requested || !IN_SET(other->active_state, UNIT_ACTIVE, UNIT_FAILED)))
                                 return false;
         }
+        return true;
+}
+
+static bool unit_has_ordering_before(Unit *first, Unit *second) {
+        for (Dependency *d = first->dependencies; d; d = d->next)
+                if (d->kind == DEP_BEFORE && manager_get_unit(first->manager, d->name) == second)
+                        return true;
+        for (Dependency *d = second->dependencies; d; d = d->next)
+                if (d->kind == DEP_AFTER && manager_get_unit(second->manager, d->name) == first)
+                        return true;
+        return false;
+}
+
+static bool unit_start_pending(Unit *u) {
+        if (!u->start_requested || u->load_state != UNIT_LOADED ||
+            u->phase != PHASE_IDLE || u->main_pid > 0 || u->control_pid > 0 ||
+            u->active_state == UNIT_ACTIVE)
+                return false;
+
+        for (Dependency *d = u->dependencies; d; d = d->next) {
+                if (!IN_SET(d->kind, DEP_REQUIRES, DEP_BINDS_TO))
+                        continue;
+                Unit *other = manager_get_unit(u->manager, d->name);
+                if (other && other->load_state == UNIT_LOADED &&
+                    (!unit_has_ordering_before(other, u) || other->start_requested ||
+                     (other->active_state != UNIT_FAILED && !other->start_dependency_failed)))
+                        continue;
+
+                u->start_requested = false;
+                u->start_dependency_failed = true;
+                manager_finish_job(u->manager, u, "dependency");
+                return true;
+        }
+
+        if (!unit_ordering_ready(u))
+                return false;
+        if (unit_start_now(u) < 0)
+                unit_mark_failed(u, "resources");
         return true;
 }
 
@@ -2333,17 +2361,8 @@ static int manager_pump(Manager *m, bool wait) {
 
                 manager_dispatch_jobs(m);
 
-                for (Unit *u = m->units; u; u = u->next) {
-                        if (!u->start_requested || u->load_state != UNIT_LOADED ||
-                            u->phase != PHASE_IDLE || u->main_pid > 0 || u->control_pid > 0 ||
-                            u->active_state == UNIT_ACTIVE)
-                                continue;
-                        if (!unit_ordering_ready(u))
-                                continue;
-                        if (unit_start_now(u) < 0)
-                                unit_mark_failed(u, "resources");
-                        progressed = true;
-                }
+                for (Unit *u = m->units; u; u = u->next)
+                        progressed |= unit_start_pending(u);
 
                 if (!manager_has_pending_work(m))
                         return 0;
@@ -2368,17 +2387,8 @@ int manager_run_pending(Manager *m) {
                 bool progressed = false;
 
                 manager_dispatch_jobs(m);
-                for (Unit *u = m->units; u; u = u->next) {
-                        if (!u->start_requested || u->load_state != UNIT_LOADED ||
-                            u->phase != PHASE_IDLE || u->main_pid > 0 || u->control_pid > 0 ||
-                            u->active_state == UNIT_ACTIVE)
-                                continue;
-                        if (!unit_ordering_ready(u))
-                                continue;
-                        if (unit_start_now(u) < 0)
-                                unit_mark_failed(u, "resources");
-                        progressed = true;
-                }
+                for (Unit *u = m->units; u; u = u->next)
+                        progressed |= unit_start_pending(u);
                 if (!progressed)
                         break;
         }
@@ -2630,7 +2640,6 @@ void manager_free(Manager *m) {
                 Job *j = m->jobs;
                 m->jobs = j->next;
                 free(j->path);
-                free(j->result);
                 free(j);
         }
         while (m->units) {

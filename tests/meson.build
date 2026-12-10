@@ -86,3 +86,8 @@ test('m11-restart',
      args: systemd_lite,
      suite: 'black-box',
      timeout: 120)
+test('m12-jobs-credentials',
+     find_program('m12-jobs-credentials.sh'),
+     args: systemd_lite,
+     suite: 'black-box',
+     timeout: 120)

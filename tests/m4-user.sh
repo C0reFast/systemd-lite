@@ -273,8 +273,8 @@ test -f "$root/started"
 sc restart demo.service
 wait_state demo.service active
 
-sc list-units --all | grep -q 'demo.service'
-sc list-unit-files | grep -q 'demo.service'
+sc list-units --all | grep 'demo.service' >/dev/null
+sc list-unit-files | grep 'demo.service' >/dev/null
 sc daemon-reload
 if sc status nonexistent.service >/dev/null 2>&1; then
     echo "status of nonexistent user unit should fail" >&2
@@ -288,10 +288,10 @@ for _ in $(seq 1 100); do
     busctl --user --no-pager list 2>/dev/null | grep -q 'org.freedesktop.systemd1' && break
     sleep 0.1
 done
-busctl --user --no-pager list | grep -q 'org.freedesktop.systemd1'
+busctl --user --no-pager list | grep 'org.freedesktop.systemd1' >/dev/null
 busctl --user call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
     org.freedesktop.systemd1.Manager GetUnit s demo.service | grep -q '/org/freedesktop/systemd1/unit/demo_2eservice'
 busctl --user call org.freedesktop.systemd1 /org/freedesktop/systemd1/unit/demo_2eservice \
-    org.freedesktop.DBus.Properties GetAll s "" | grep -q '"ExecStart"'
+    org.freedesktop.DBus.Properties GetAll s "" | grep '"ExecStart"' >/dev/null
 
 echo "m4-user OK"

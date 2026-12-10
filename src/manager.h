@@ -34,7 +34,8 @@ struct Job {
         JobKind kind;
         char *path;
         bool finished;
-        char *result;
+        bool retained;
+        const char *result;
         Job *next;
         Job *queue_next, *queue_prev;
 };
@@ -205,6 +206,7 @@ struct Unit {
         bool need_daemon_reload;
         bool stop_requested;
         bool start_requested;
+        bool start_dependency_failed;
         bool reload_requested;
         bool restart_after_stop;
         bool socket_triggered;

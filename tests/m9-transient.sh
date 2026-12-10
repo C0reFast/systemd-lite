@@ -133,9 +133,9 @@ sc show m9-basic.service -p RemainAfterExit | grep -q '^RemainAfterExit=yes$'
 sc show m9-basic.service -p FragmentPath | grep -q '^FragmentPath=$'
 sc show m9-basic.service -p Environment | grep -q 'M9_VAR=hello'
 sc show m9-basic.service -p ExecStart | grep -q '/bin/sh'
-sc list-units --all | grep -q m9-basic.service
+sc list-units --all | grep m9-basic.service >/dev/null
 # Transient units are not unit files on disk.
-if sc list-unit-files | grep -q m9-basic.service; then
+if sc list-unit-files | grep m9-basic.service >/dev/null; then
     echo "transient unit must not appear in list-unit-files" >&2
     exit 1
 fi

@@ -46,8 +46,18 @@ start_manager() {
     "$binary" --test-mode --unit-path="$units" >>"$root/daemon.log" 2>&1 &
     daemon_pid=$!
     local i
-    for i in $(seq 1 100); do [[ -S /run/systemd/private ]] && break; sleep 0.1; done
-    test -S /run/systemd/private
+    # SIGKILL can leave a socket inode behind until the new manager binds.
+    for i in $(seq 1 100); do
+        if timeout 1 busctl --address=unix:path=/run/systemd/private call \
+                org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+                org.freedesktop.systemd1.Manager ListJobs >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    echo 'Manager private bus did not become ready' >&2
+    cat "$root/daemon.log" >&2
+    return 1
 }
 stop_manager() {
     kill -TERM "$daemon_pid" 2>/dev/null || true

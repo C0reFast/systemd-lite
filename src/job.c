@@ -24,7 +24,6 @@ static void job_free(Job *j) {
         if (!j)
                 return;
         free(j->path);
-        free(j->result);
         free(j);
 }
 
@@ -102,23 +101,20 @@ void manager_finish_job(Manager *m, Unit *u, const char *result) {
 
         if (!j || j->finished)
                 return;
-        /* A restart is a stop transaction followed by a start once the unit
-         * has settled. Mark the job finished first so the follow-up start
-         * gets a fresh job object instead of merging into this one. */
-        if (u->restart_after_stop && streq_ptr(result, "done")) {
+        /* Convert the running restart to a start under the same job ID.
+         * Clients wait for the original job to settle after both phases. */
+        if (u->restart_after_stop) {
                 u->restart_after_stop = false;
-                j->finished = true;
-                u->job = NULL;
-                Job *nj = manager_enqueue_job(m, u, JOB_START);
-                if (nj) {
-                        u->start_requested = true;
-                        manager_queue_job(m, nj);
+                if (streq(result, "done") && !m->shutting_down) {
+                        j->kind = JOB_START;
+                        manager_queue_job(m, j);
+                        return;
                 }
-        } else
-                u->restart_after_stop = false;
+                if (streq(result, "done"))
+                        result = "canceled";
+        }
         j->finished = true;
-        if (free_and_strdup(&j->result, result) < 0)
-                return;
+        j->result = result;
         u->job = NULL;
         m->n_jobs--;
         bus_job_removed(m, j);
@@ -144,8 +140,8 @@ void manager_dispatch_jobs(Manager *m) {
         while (m->job_queue) {
                 Job *j = m->job_queue;
                 LIST_REMOVE(queue, m->job_queue, j);
-                if (!j->finished)
-                        (void) manager_apply_job(m, j->unit, j->kind);
+                if (!j->finished && manager_apply_job(m, j->unit, j->kind) < 0 && j->unit->job == j)
+                        manager_finish_job(m, j->unit, "failed");
         }
         m->dispatching = false;
         manager_jobs_gc(m);
@@ -155,7 +151,7 @@ void manager_jobs_gc(Manager *m) {
         Job **p = &m->jobs;
         while (*p) {
                 Job *j = *p;
-                if (j->finished) {
+                if (j->finished && !j->retained) {
                         if (j->queue_next || j->queue_prev || m->job_queue == j)
                                 LIST_REMOVE(queue, m->job_queue, j);
                         *p = j->next;
