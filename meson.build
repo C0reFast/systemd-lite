@@ -1,7 +1,7 @@
 project('systemd-lite', 'c',
         version: '0.1.0',
         license: 'LGPL-2.1-or-later',
-        default_options: ['c_std=gnu11', 'warning_level=2', 'werror=false'],
+        default_options: ['c_std=gnu11', 'warning_level=2', 'werror=true'],
         meson_version: '>=0.61.0')
 
 cc = meson.get_compiler('c')
@@ -163,6 +163,10 @@ vendor_c_args = ['-include', meson.current_build_dir() / 'config.h',
                  '-fvisibility=default', '-Wno-unused-parameter',
                  '-Wno-missing-field-initializers', '-Wno-sign-compare',
                  '-Wno-type-limits', '-Wno-unused-function']
+# Compatibility diagnostics from the pinned sources and generated errno table.
+vendor_c_args += cc.get_supported_arguments(
+        '-Wno-discarded-qualifiers', '-Wno-nonnull-compare',
+        '-Wno-override-init', '-Wno-unterminated-string-initialization')
 vendor_includes = include_directories(
         # Vendored libcap headers so the build never needs libcap-devel.
         'vendor/libcap/libcap/include',
@@ -175,7 +179,6 @@ vendor_includes = include_directories(
         'vendor/systemd/src/libsystemd/sd-event',
         'vendor/systemd/src/libsystemd/sd-id128')
 
-subdir('vendor/libcap')
 subdir('vendor-build')
 subdir('src')
 subdir('tests')

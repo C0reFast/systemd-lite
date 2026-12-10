@@ -211,9 +211,9 @@ bc call org.freedesktop.systemd1 /org/freedesktop/systemd1/unit/demo_2eservice \
 # GetAll("") must return properties of all interfaces on the unit object.
 all=$(bc call org.freedesktop.systemd1 /org/freedesktop/systemd1/unit/demo_2eservice \
       org.freedesktop.DBus.Properties GetAll s "")
-echo "$all" | grep -q '"ActiveState"'
-echo "$all" | grep -q '"ExecStart"'
-echo "$all" | grep -q '"Type"'
+grep -q '"ActiveState"' <<<"$all"
+grep -q '"ExecStart"' <<<"$all"
+grep -q '"Type"' <<<"$all"
 
 # Unimplemented methods must fail with the UnknownMethod error so clients
 # fall back. busctl renders it as "Unknown method ... or interface ...".

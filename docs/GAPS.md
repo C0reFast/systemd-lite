@@ -90,7 +90,7 @@ systemd 257 及 `vendor/systemd` 固定版本源码（版本记录见
 | `FileDescriptorStoreMax=` + `FDSTORE=1` | fd 存储 | 警告忽略；notify 附带的 fd 直接关闭（manager.c `manager_dispatch_notify_fd`） | 非目标 |
 | `ExecSearchPath=` 与可执行查找 | 固定 PATH 语义 | 已实现搜索路径，但基准是继承的 `$PATH`（见 §1） | 简化 |
 | `NotifyAccess=` 归属 | cgroup 精确归属 | PID 匹配 + 父链回溯（≤16 层）启发式（manager.c `manager_find_unit_by_pid`）；无 cgroup 隔离，同 UID 进程可伪造归属 | 简化 |
-| `sd_notify` 协议 | `READY/RELOADING/STOPPING/STATUS/MAINPID/WATCHDOG/EXTEND_TIMEOUT/FDSTORE/BARRIER` | 支持前五个；`WATCHDOG=1`、`EXTEND_TIMEOUT_USEC=`、`FDSTORE=` 不处理 | 简化 |
+| `sd_notify` 协议 | `READY/RELOADING/STOPPING/STATUS/MAINPID/WATCHDOG/EXTEND_TIMEOUT/FDSTORE/BARRIER` | 支持 `READY`、`RELOADING`、`STOPPING`、`STATUS`；`MAINPID=`、`WATCHDOG=1`、`EXTEND_TIMEOUT_USEC=`、`FDSTORE=` 不处理 | 简化 |
 | `Sockets=` 反向绑定 | socket 单元 `Service=` 与 service `Sockets=` 等价 | 已实现两者；`Accept=yes` 解析并影响限流参数，但不 fork 每连接实例（无 `foo@.service` 模板实例化），实际按 Accept=no 运行 | 简化 |
 
 ## 4. Socket / Timer / Path 单元

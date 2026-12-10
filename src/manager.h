@@ -360,7 +360,7 @@ int unit_stop_now_public(Unit *u);
 int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process);
 void unit_child_exited(Unit *u, pid_t pid, int code, int status);
 void unit_exec_ready(Unit *u, pid_t pid);
-void unit_notify(Unit *u, pid_t pid, const char *key, const char *value);
+void unit_notify(Unit *u, const char *key, const char *value);
 int unit_add_dependency(Unit *u, DependencyKind kind, const char *name);
 const char *service_kind_to_string(ServiceKind kind);
 const char *kill_mode_to_string(KillMode mode);

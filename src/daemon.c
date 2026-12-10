@@ -57,7 +57,7 @@ static int manager_setup_machine_id(void) {
         return 0;
 }
 
-static int on_journal_drain(sd_event_source *s, int fd, uint32_t revents, void *userdata) {
+static int on_journal_drain(sd_event_source *s _unused_, int fd, uint32_t revents _unused_, void *userdata _unused_) {
         char buf[8192];
 
         /* Discard broker log datagrams; nothing consumes them without journald. */
@@ -103,7 +103,7 @@ static int manager_setup_journal_drain(Manager *m) {
         return 0;
 }
 
-static int on_sigterm(sd_event_source *s, const struct signalfd_siginfo *si, void *userdata) {
+static int on_sigterm(sd_event_source *s _unused_, const struct signalfd_siginfo *si, void *userdata) {
         Manager *m = ASSERT_PTR(userdata);
 
         log_info("Received SIG%s, shutting down.", signal_to_string(si->ssi_signo));
@@ -111,7 +111,7 @@ static int on_sigterm(sd_event_source *s, const struct signalfd_siginfo *si, voi
         return 0;
 }
 
-static int on_sigchld(sd_event_source *s, const struct signalfd_siginfo *si, void *userdata) {
+static int on_sigchld(sd_event_source *s _unused_, const struct signalfd_siginfo *si _unused_, void *userdata) {
         Manager *m = ASSERT_PTR(userdata);
 
         /* Reap adopted orphans. Service children are reaped by their own

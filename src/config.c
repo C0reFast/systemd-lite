@@ -51,9 +51,9 @@ static int unit_item_table_lookup(
         return 0;
 }
 
-static int parse_string(const char *unit, const char *filename, unsigned line,
-                        const char *section, unsigned section_line, const char *lvalue,
-                        int ltype, const char *rvalue, void *data, void *userdata) {
+static int parse_string(const char *unit _unused_, const char *filename _unused_, unsigned line _unused_,
+                        const char *section _unused_, unsigned section_line _unused_, const char *lvalue _unused_,
+                        int ltype _unused_, const char *rvalue, void *data, void *userdata _unused_) {
         char **s = ASSERT_PTR(data);
         _cleanup_free_ char *copy = NULL;
 
@@ -67,8 +67,8 @@ static int parse_string(const char *unit, const char *filename, unsigned line,
 }
 
 static int parse_boolean_setting(const char *unit, const char *filename, unsigned line,
-                                 const char *section, unsigned section_line, const char *lvalue,
-                                 int ltype, const char *rvalue, void *data, void *userdata) {
+                                 const char *section _unused_, unsigned section_line _unused_, const char *lvalue,
+                                 int ltype _unused_, const char *rvalue, void *data, void *userdata _unused_) {
         int r;
 
         if (!data) /* accepted but not modelled */
@@ -83,8 +83,8 @@ static int parse_boolean_setting(const char *unit, const char *filename, unsigne
 }
 
 static int parse_usec_setting(const char *unit, const char *filename, unsigned line,
-                              const char *section, unsigned section_line, const char *lvalue,
-                              int ltype, const char *rvalue, void *data, void *userdata) {
+                              const char *section _unused_, unsigned section_line _unused_, const char *lvalue,
+                              int ltype _unused_, const char *rvalue, void *data, void *userdata _unused_) {
         usec_t *t = data;
         int r;
 
@@ -97,8 +97,8 @@ static int parse_usec_setting(const char *unit, const char *filename, unsigned l
 }
 
 static int parse_unsigned_setting(const char *unit, const char *filename, unsigned line,
-                                  const char *section, unsigned section_line, const char *lvalue,
-                                  int ltype, const char *rvalue, void *data, void *userdata) {
+                                  const char *section _unused_, unsigned section_line _unused_, const char *lvalue,
+                                  int ltype _unused_, const char *rvalue, void *data, void *userdata _unused_) {
         unsigned *v = ASSERT_PTR(data);
         int r;
 
@@ -109,8 +109,8 @@ static int parse_unsigned_setting(const char *unit, const char *filename, unsign
 }
 
 static int parse_mode_setting(const char *unit, const char *filename, unsigned line,
-                              const char *section, unsigned section_line, const char *lvalue,
-                              int ltype, const char *rvalue, void *data, void *userdata) {
+                              const char *section _unused_, unsigned section_line _unused_, const char *lvalue,
+                              int ltype _unused_, const char *rvalue, void *data, void *userdata _unused_) {
         mode_t *mode = ASSERT_PTR(data);
         unsigned m;
         int r;
@@ -124,14 +124,14 @@ static int parse_mode_setting(const char *unit, const char *filename, unsigned l
 }
 
 static int parse_dependencies(const char *unit, const char *filename, unsigned line,
-                              const char *section, unsigned section_line, const char *lvalue,
-                              int ltype, const char *rvalue, void *data, void *userdata) {
+                              const char *section _unused_, unsigned section_line _unused_, const char *lvalue _unused_,
+                              int ltype, const char *rvalue, void *data _unused_, void *userdata) {
         Unit *u = ASSERT_PTR(userdata);
 
         if (isempty(rvalue)) {
                 Dependency **p = &u->dependencies;
                 while (*p) {
-                        if ((*p)->kind == ltype) {
+                        if ((*p)->kind == (DependencyKind) ltype) {
                                 Dependency *dead = *p;
                                 *p = dead->next;
                                 free(dead->name);
@@ -161,8 +161,8 @@ static int parse_dependencies(const char *unit, const char *filename, unsigned l
 }
 
 static int parse_environment_setting(const char *unit, const char *filename, unsigned line,
-                                     const char *section, unsigned section_line, const char *lvalue,
-                                     int ltype, const char *rvalue, void *data, void *userdata) {
+                                     const char *section _unused_, unsigned section_line _unused_, const char *lvalue _unused_,
+                                     int ltype _unused_, const char *rvalue, void *data, void *userdata) {
         Unit *u = ASSERT_PTR(userdata);
         char ***env = ASSERT_PTR(data);
 
@@ -200,9 +200,9 @@ static int parse_environment_setting(const char *unit, const char *filename, uns
         return 0;
 }
 
-static int parse_strv_setting(const char *unit, const char *filename, unsigned line,
-                              const char *section, unsigned section_line, const char *lvalue,
-                              int ltype, const char *rvalue, void *data, void *userdata) {
+static int parse_strv_setting(const char *unit _unused_, const char *filename _unused_, unsigned line _unused_,
+                              const char *section _unused_, unsigned section_line _unused_, const char *lvalue _unused_,
+                              int ltype _unused_, const char *rvalue, void *data, void *userdata _unused_) {
         char ***list = ASSERT_PTR(data);
         _cleanup_strv_free_ char **items = NULL;
         int r;
@@ -217,9 +217,9 @@ static int parse_strv_setting(const char *unit, const char *filename, unsigned l
         return strv_extend_strv(list, items, false);
 }
 
-static int parse_install_strv(const char *unit, const char *filename, unsigned line,
-                              const char *section, unsigned section_line, const char *lvalue,
-                              int ltype, const char *rvalue, void *data, void *userdata) {
+static int parse_install_strv(const char *unit _unused_, const char *filename _unused_, unsigned line _unused_,
+                              const char *section _unused_, unsigned section_line _unused_, const char *lvalue _unused_,
+                              int ltype _unused_, const char *rvalue, void *data, void *userdata _unused_) {
         char ***list = ASSERT_PTR(data);
         _cleanup_strv_free_ char **items = NULL;
         int r;
@@ -235,8 +235,8 @@ static int parse_install_strv(const char *unit, const char *filename, unsigned l
 }
 
 static int parse_service_sockets(const char *unit, const char *filename, unsigned line,
-                                 const char *section, unsigned section_line, const char *lvalue,
-                                 int ltype, const char *rvalue, void *data, void *userdata) {
+                                 const char *section _unused_, unsigned section_line _unused_, const char *lvalue _unused_,
+                                 int ltype _unused_, const char *rvalue, void *data _unused_, void *userdata) {
         Unit *u = ASSERT_PTR(userdata);
         _cleanup_strv_free_ char **items = NULL;
         int r;
@@ -272,8 +272,8 @@ static int parse_service_sockets(const char *unit, const char *filename, unsigne
 }
 
 static int parse_command(const char *unit, const char *filename, unsigned line,
-                         const char *section, unsigned section_line, const char *lvalue,
-                         int ltype, const char *rvalue, void *data, void *userdata) {
+                         const char *section _unused_, unsigned section_line _unused_, const char *lvalue _unused_,
+                         int ltype, const char *rvalue, void *data _unused_, void *userdata) {
         Unit *u = ASSERT_PTR(userdata);
         Command **list = &u->commands[ltype];
         const char *p = rvalue;
@@ -380,8 +380,8 @@ static int parse_command(const char *unit, const char *filename, unsigned line,
 }
 
 static int parse_service_kind(const char *unit, const char *filename, unsigned line,
-                              const char *section, unsigned section_line, const char *lvalue,
-                              int ltype, const char *rvalue, void *data, void *userdata) {
+                              const char *section _unused_, unsigned section_line _unused_, const char *lvalue _unused_,
+                              int ltype _unused_, const char *rvalue, void *data _unused_, void *userdata) {
         Unit *u = ASSERT_PTR(userdata);
 
         if (streq(rvalue, "simple"))
@@ -407,8 +407,8 @@ static int parse_service_kind(const char *unit, const char *filename, unsigned l
 /* config_parse_kill_mode()/config_parse_signal() in the pinned
  * src/core/load-fragment.c: invalid values warn and keep the default. */
 static int parse_kill_mode(const char *unit, const char *filename, unsigned line,
-                           const char *section, unsigned section_line, const char *lvalue,
-                           int ltype, const char *rvalue, void *data, void *userdata) {
+                           const char *section _unused_, unsigned section_line _unused_, const char *lvalue _unused_,
+                           int ltype _unused_, const char *rvalue, void *data _unused_, void *userdata) {
         Unit *u = ASSERT_PTR(userdata);
         KillMode mode = kill_mode_from_string(rvalue);
         if (mode < 0) {
@@ -420,8 +420,8 @@ static int parse_kill_mode(const char *unit, const char *filename, unsigned line
 }
 
 static int parse_signal_setting(const char *unit, const char *filename, unsigned line,
-                                const char *section, unsigned section_line, const char *lvalue,
-                                int ltype, const char *rvalue, void *data, void *userdata) {
+                                const char *section _unused_, unsigned section_line _unused_, const char *lvalue _unused_,
+                                int ltype _unused_, const char *rvalue, void *data, void *userdata _unused_) {
         int *sig = ASSERT_PTR(data);
         int r = signal_from_string(rvalue);
         if (r <= 0) {
@@ -433,8 +433,8 @@ static int parse_signal_setting(const char *unit, const char *filename, unsigned
 }
 
 static int parse_restart_policy(const char *unit, const char *filename, unsigned line,
-                                const char *section, unsigned section_line, const char *lvalue,
-                                int ltype, const char *rvalue, void *data, void *userdata) {
+                                const char *section _unused_, unsigned section_line _unused_, const char *lvalue _unused_,
+                                int ltype _unused_, const char *rvalue, void *data _unused_, void *userdata) {
         Unit *u = ASSERT_PTR(userdata);
         static const struct {
                 const char *name;
@@ -459,8 +459,8 @@ static int parse_restart_policy(const char *unit, const char *filename, unsigned
 }
 
 static int parse_working_directory(const char *unit, const char *filename, unsigned line,
-                                   const char *section, unsigned section_line, const char *lvalue,
-                                   int ltype, const char *rvalue, void *data, void *userdata) {
+                                   const char *section _unused_, unsigned section_line _unused_, const char *lvalue _unused_,
+                                   int ltype _unused_, const char *rvalue, void *data _unused_, void *userdata) {
         Unit *u = ASSERT_PTR(userdata);
         bool missing_ok = false;
         int r;
@@ -494,8 +494,8 @@ static int parse_working_directory(const char *unit, const char *filename, unsig
 }
 
 static int parse_socket_listen(const char *unit, const char *filename, unsigned line,
-                               const char *section, unsigned section_line, const char *lvalue,
-                               int ltype, const char *rvalue, void *data, void *userdata) {
+                               const char *section _unused_, unsigned section_line _unused_, const char *lvalue,
+                               int ltype _unused_, const char *rvalue, void *data _unused_, void *userdata) {
         Unit *u = ASSERT_PTR(userdata);
         _cleanup_free_ char *address = NULL;
         SocketListen *s;
@@ -532,8 +532,8 @@ static int parse_socket_listen(const char *unit, const char *filename, unsigned 
 }
 
 static int parse_notify_access(const char *unit, const char *filename, unsigned line,
-                               const char *section, unsigned section_line, const char *lvalue,
-                               int ltype, const char *rvalue, void *data, void *userdata) {
+                               const char *section _unused_, unsigned section_line _unused_, const char *lvalue _unused_,
+                               int ltype _unused_, const char *rvalue, void *data _unused_, void *userdata) {
         Unit *u = ASSERT_PTR(userdata);
         NotifyAccess a;
 
@@ -547,8 +547,8 @@ static int parse_notify_access(const char *unit, const char *filename, unsigned 
 }
 
 static int parse_timer_setting(const char *unit, const char *filename, unsigned line,
-                               const char *section, unsigned section_line, const char *lvalue,
-                               int ltype, const char *rvalue, void *data, void *userdata) {
+                               const char *section _unused_, unsigned section_line _unused_, const char *lvalue,
+                               int ltype _unused_, const char *rvalue, void *data _unused_, void *userdata) {
         Unit *u = ASSERT_PTR(userdata);
         TimerSpec *t;
         usec_t usec = 0;
@@ -589,9 +589,9 @@ static int parse_timer_setting(const char *unit, const char *filename, unsigned 
         return 0;
 }
 
-static int parse_path_setting(const char *unit, const char *filename, unsigned line,
-                              const char *section, unsigned section_line, const char *lvalue,
-                              int ltype, const char *rvalue, void *data, void *userdata) {
+static int parse_path_setting(const char *unit _unused_, const char *filename _unused_, unsigned line _unused_,
+                              const char *section _unused_, unsigned section_line _unused_, const char *lvalue,
+                              int ltype _unused_, const char *rvalue, void *data _unused_, void *userdata) {
         Unit *u = ASSERT_PTR(userdata);
         PathSpec *p;
 
@@ -616,8 +616,8 @@ static int parse_path_setting(const char *unit, const char *filename, unsigned l
  * Only ConditionPathExists= is evaluated; other condition kinds remain
  * non-goals (warned once, treated as met). */
 static int parse_condition(const char *unit, const char *filename, unsigned line,
-                           const char *section, unsigned section_line, const char *lvalue,
-                           int ltype, const char *rvalue, void *data, void *userdata) {
+                           const char *section _unused_, unsigned section_line _unused_, const char *lvalue,
+                           int ltype _unused_, const char *rvalue, void *data _unused_, void *userdata) {
         Unit *u = ASSERT_PTR(userdata);
         UnitCondition **list = &u->conditions;
         _cleanup_free_ char *argument = NULL;
@@ -672,8 +672,8 @@ static int parse_condition(const char *unit, const char *filename, unsigned line
 }
 
 static int parse_standard_error(const char *unit, const char *filename, unsigned line,
-                                const char *section, unsigned section_line, const char *lvalue,
-                                int ltype, const char *rvalue, void *data, void *userdata) {
+                                const char *section _unused_, unsigned section_line _unused_, const char *lvalue _unused_,
+                                int ltype _unused_, const char *rvalue, void *data _unused_, void *userdata) {
         Unit *u = ASSERT_PTR(userdata);
 
         if (isempty(rvalue) || streq(rvalue, "inherit")) {
@@ -689,8 +689,8 @@ static int parse_standard_error(const char *unit, const char *filename, unsigned
 }
 
 static int ignore_setting(const char *unit, const char *filename, unsigned line,
-                          const char *section, unsigned section_line, const char *lvalue,
-                          int ltype, const char *rvalue, void *data, void *userdata) {
+                          const char *section, unsigned section_line _unused_, const char *lvalue,
+                          int ltype _unused_, const char *rvalue _unused_, void *data _unused_, void *userdata _unused_) {
         static Set *warned = NULL;
         _cleanup_free_ char *key = NULL;
         int r;

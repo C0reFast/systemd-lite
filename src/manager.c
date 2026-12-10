@@ -146,7 +146,7 @@ static Unit *socket_service_unit(Unit *u) {
         return u->activated_service;
 }
 
-static int socket_dispatch_io(sd_event_source *s, int fd, uint32_t revents, void *userdata) {
+static int socket_dispatch_io(sd_event_source *s _unused_, int fd _unused_, uint32_t revents _unused_, void *userdata) {
         Unit *u = ASSERT_PTR(userdata);
         Unit *service;
         Job *j;
@@ -366,7 +366,7 @@ static char **unit_build_environment(Unit *u) {
         return TAKE_PTR(env);
 }
 
-static int unit_child_handler(sd_event_source *s, const siginfo_t *si, void *userdata) {
+static int unit_child_handler(sd_event_source *s _unused_, const siginfo_t *si, void *userdata) {
         Unit *u = ASSERT_PTR(userdata);
 
         u->child_source = sd_event_source_disable_unref(u->child_source);
@@ -534,7 +534,7 @@ int unit_kill(Unit *u, KillWhom whom, int signo, sd_bus_error *error) {
         return 0;
 }
 
-static int unit_timeout_handler(sd_event_source *s, uint64_t usec, void *userdata) {
+static int unit_timeout_handler(sd_event_source *s _unused_, uint64_t usec _unused_, void *userdata) {
         Unit *u = ASSERT_PTR(userdata);
         pid_t pid = u->running_pid > 0 ? u->running_pid : u->main_pid;
         bool stopping = u->phase == PHASE_STOPPING || IN_SET(u->running_phase, PHASE_STOP, PHASE_STOP_POST);
@@ -808,7 +808,7 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
         return 0;
 }
 
-static int unit_exec_ready_handler(sd_event_source *s, int fd, uint32_t revents, void *userdata) {
+static int unit_exec_ready_handler(sd_event_source *s _unused_, int fd _unused_, uint32_t revents _unused_, void *userdata) {
         Unit *u = ASSERT_PTR(userdata);
 
         /* Only meaningful while the spawned process is still being tracked;
@@ -913,7 +913,7 @@ static bool restart_policy_matches(Unit *u, bool success) {
         }
 }
 
-static int unit_restart_handler(sd_event_source *s, uint64_t usec, void *userdata) {
+static int unit_restart_handler(sd_event_source *s _unused_, uint64_t usec _unused_, void *userdata) {
         Unit *u = ASSERT_PTR(userdata);
         int r;
 
@@ -1340,7 +1340,7 @@ void unit_exec_ready(Unit *u, pid_t pid) {
                 (void) unit_arm_timeout(u, timeout);
 }
 
-void unit_notify(Unit *u, pid_t pid, const char *key, const char *value) {
+void unit_notify(Unit *u, const char *key, const char *value) {
         if (streq(key, "READY") && streq_ptr(value, "1")) {
                 /* service_notify_message(): READY=1 completes the start
                  * regardless of the sender pid; NotifyAccess= already
@@ -1354,7 +1354,7 @@ void unit_notify(Unit *u, pid_t pid, const char *key, const char *value) {
                 unit_set_status(u, value);
         else if (streq(key, "RELOADING") && streq_ptr(value, "1"))
                 unit_set_state(u, UNIT_RELOADING, "reload");
-        else if (streq(key, "STOPPING") && streq_ptr(value, "1"))
+        else if (streq(key, "STOPPING") && streq_ptr(value, "1")) {
                 if (u->type == UNIT_SERVICE && u->active_state == UNIT_ACTIVE) {
                         /* service_enter_stop_by_notify(): the service said it
                          * is going away on its own; arm the stop timeout but
@@ -1363,21 +1363,6 @@ void unit_notify(Unit *u, pid_t pid, const char *key, const char *value) {
                         u->stop_requested = true;
                         unit_set_state(u, UNIT_DEACTIVATING, "stop-sigterm");
                         (void) unit_arm_timeout(u, u->timeout_stop_usec);
-                }
-        else if (streq(key, "MAINPID")) {
-                pid_t new_pid = 0;
-                if (parse_pid(value, &new_pid) >= 0 && new_pid > 0 &&
-                    u->type == UNIT_SERVICE && u->main_pid > 0 && pid != new_pid &&
-                    kill(new_pid, 0) >= 0) {
-                        /* systemd-notify --pid= sends MAINPID= from a helper
-                         * process (NotifyAccess=all). The new pid is not our
-                         * child, so track it by polling instead of waitpid(). */
-                        u->main_pid = new_pid;
-                        u->main_pid_external = true;
-                        if (!u->poll_source)
-                                (void) sd_event_add_time_relative(u->manager->event, &u->poll_source,
-                                                                  CLOCK_MONOTONIC, 200 * USEC_PER_MSEC, 0,
-                                                                  unit_poll_handler, u);
                 }
         }
         (void) manager_save_state(u->manager);
@@ -1406,7 +1391,7 @@ static Unit *manager_find_unit_by_pid(Manager *m, pid_t pid) {
         return NULL;
 }
 
-static int manager_dispatch_notify_fd(sd_event_source *s, int fd, uint32_t revents, void *userdata) {
+static int manager_dispatch_notify_fd(sd_event_source *s _unused_, int fd, uint32_t revents _unused_, void *userdata) {
         Manager *m = ASSERT_PTR(userdata);
         char buf[4096];
         struct iovec iovec = {
@@ -1507,7 +1492,7 @@ static int manager_dispatch_notify_fd(sd_event_source *s, int fd, uint32_t reven
                 if (u->notify_access == NOTIFY_EXEC &&
                     ucred->pid != u->main_pid && ucred->pid != u->control_pid)
                         continue;
-                unit_notify(u, ucred->pid, line, eq);
+                unit_notify(u, line, eq);
         }
         return 0;
 }
@@ -1616,7 +1601,7 @@ static void timer_trigger(Unit *u) {
         (void) timer_arm(u);
 }
 
-static int timer_elapsed_handler(sd_event_source *s, uint64_t usec, void *userdata) {
+static int timer_elapsed_handler(sd_event_source *s, uint64_t usec _unused_, void *userdata) {
         Unit *u = ASSERT_PTR(userdata);
 
         if (s == u->timer_source_real)
@@ -1721,7 +1706,6 @@ static int timer_setup_persistent(Unit *u) {
          * mode $XDG_DATA_HOME (or ~/.local/share)/systemd/timers. */
         _cleanup_free_ char *dir = NULL;
         const char *e;
-        int r;
 
         if (!u->timer_persistent)
                 return 0;
@@ -1775,7 +1759,7 @@ static uint32_t path_flags(const char *kind) {
         return 0;
 }
 
-static bool path_spec_good(Unit *u, PathSpec *p, bool initial) {
+static bool path_spec_good(Unit *u _unused_, PathSpec *p, bool initial) {
         if (streq(p->kind, "PathExists"))
                 return access(p->path, F_OK) >= 0;
         if (streq(p->kind, "PathExistsGlob"))
@@ -1815,7 +1799,7 @@ static void path_trigger(Unit *u) {
         unit_set_state(u, UNIT_ACTIVE, "running");
 }
 
-static int path_dispatch_io(sd_event_source *s, int fd, uint32_t revents, void *userdata) {
+static int path_dispatch_io(sd_event_source *s _unused_, int fd, uint32_t revents _unused_, void *userdata) {
         Unit *u = ASSERT_PTR(userdata);
         union inotify_event_buffer buffer;
         ssize_t n;
@@ -2135,7 +2119,6 @@ static void mark_start_closure(Unit *u, Set **seen) {
 
 int manager_apply_job(Manager *m, Unit *u, JobKind kind) {
         Set *seen = NULL;
-        int r;
 
         switch (kind) {
         case JOB_STOP:
@@ -2719,7 +2702,7 @@ int manager_save_state(Manager *m) {
         return 0;
 }
 
-static int unit_poll_handler(sd_event_source *s, uint64_t usec, void *userdata) {
+static int unit_poll_handler(sd_event_source *s, uint64_t usec _unused_, void *userdata) {
         Unit *u = ASSERT_PTR(userdata);
 
         if (u->main_pid <= 0 || !u->main_pid_external)
@@ -2845,7 +2828,6 @@ static bool pid_starttime_matches(pid_t pid, uint64_t start_ticks) {
 
 int manager_restore_state(Manager *m) {
         _cleanup_closedir_ DIR *d = NULL;
-        struct dirent *de;
 
         d = opendir(m->state_path);
         if (!d)

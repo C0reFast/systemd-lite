@@ -35,6 +35,9 @@
     from the manager: they dlopen NSS modules (distro nsswitch lists `sss`,
     absent in minimal images -> SIGFPE). Use `src/user-util-lite.h`
     (/etc/passwd, /etc/group only).
+- Keep clean builds free of compiler warnings. Treat compiler warnings as
+  errors for project code. Fix warnings in project sources and scope any
+  compatibility flags to the affected read-only vendored code.
 - Do not add runtime dynamic dependencies or `dlopen`. Verify static linking
   after every implementation change.
 - Ignore unsupported/non-goal unit settings with one warning per setting; do not

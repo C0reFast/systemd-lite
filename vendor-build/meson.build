@@ -1,3 +1,40 @@
+# libcap 2.69 library core (BSD-3-Clause OR GPL-2.0-only), vendored as
+# source because RHEL does not ship libcap.a and the release binary must
+# be fully static. Only what systemd's capability-util.c needs is built;
+# see vendor/libcap/README.md for provenance and the recorded local patch.
+
+libcap_includes = include_directories('../vendor/libcap/libcap/include')
+
+libcap_sources = files(
+        '../vendor/libcap/libcap/cap_alloc.c',
+        '../vendor/libcap/libcap/cap_extint.c',
+        '../vendor/libcap/libcap/cap_file.c',
+        '../vendor/libcap/libcap/cap_flag.c',
+        '../vendor/libcap/libcap/cap_proc.c',
+        '../vendor/libcap/libcap/cap_text.c',
+)
+
+makenames = executable('libcap-makenames',
+        '../vendor/libcap/libcap/_makenames.c',
+        include_directories: libcap_includes,
+        native: true,
+        build_by_default: false)
+
+cap_names_h = custom_target('libcap-cap_names.h',
+        output: 'cap_names.h',
+        command: [makenames],
+        capture: true)
+
+libcap = static_library('cap',
+        libcap_sources, cap_names_h,
+        include_directories: libcap_includes,
+        c_args: ['-D_GNU_SOURCE', '-include', meson.project_build_root() / 'config.h',
+                 '-Wno-unused-parameter', '-Wno-sign-compare',
+                 '-Wno-implicit-fallthrough'] + cc.get_supported_arguments('-Wno-old-style-declaration'),
+        build_by_default: false)
+
+libcap_dep = declare_dependency(link_with: libcap)
+
 basic_names = [
         'MurmurHash2.c', 'af-list.c', 'alloc-util.c', 'architecture.c',
         'argv-util.c', 'arphrd-util.c', 'audit-util.c', 'btrfs.c', 'build.c',
@@ -122,7 +159,8 @@ libprotocol = static_library('systemd-lite-protocol',
         protocol_sources,
         include_directories: vendor_includes,
         implicit_include_directories: false,
-        c_args: vendor_c_args,
+        # bus-container reports its child error to the parent on a best-effort pipe.
+        c_args: vendor_c_args + ['-Wno-unused-result'],
         link_with: libbasic,
         dependencies: [libm, librt, threads],
         build_by_default: false)
