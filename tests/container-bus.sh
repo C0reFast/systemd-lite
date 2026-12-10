@@ -8,7 +8,8 @@ binary=$(realpath "${1:?}")
 image=$(sl_ctr_image "${2:-almalinux:9}")
 inner=$(mktemp)
 checks=$(mktemp)
-trap 'rm -f "$inner" "$checks"' EXIT
+output=$(mktemp)
+trap 'rm -f "$inner" "$checks" "$output"' EXIT
 cat >"$inner" <<'CHECKS'
 sc() { systemctl --no-pager --no-ask-password "$@"; }
 wait_for() {
@@ -53,11 +54,15 @@ sc disable container-install-demo.service
 test ! -e /etc/systemd/system/multi-user.target.wants/container-install-demo.service
 
 useradd -m sluser
+as_user busctl --system get-property org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager Version
+if as_user busctl --system call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager ClearJobs; then
+    echo "Unprivileged system bus write succeeded" >&2
+    exit 1
+fi
 uid=$(id -u sluser)
 install -d -m 0700 -o sluser -g sluser "/run/user/$uid"
 as_user env HOME=/home/sluser XDG_RUNTIME_DIR="/run/user/$uid" \
     /sl --user >/tmp/sl-user.log 2>&1 &
-user_manager_pid=$!
 wait_for "[[ -S /run/user/$uid/systemd/private ]]"
 wait_for "[[ -S /run/user/$uid/bus ]]"
 wait_for "as_user env HOME=/home/sluser XDG_RUNTIME_DIR=/run/user/$uid \
@@ -89,9 +94,9 @@ as_user env HOME=/home/sluser XDG_RUNTIME_DIR="/run/user/$uid" \
     systemctl --user disable user-install-demo.service
 test ! -e /home/sluser/.config/systemd/user/default.target.wants/user-install-demo.service
 
+as_user env XDG_RUNTIME_DIR="/run/user/$uid" busctl --user call org.freedesktop.systemd1 \
+    /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager ClearJobs
 echo CONTAINER-BUS-USER-OK
-kill -TERM 1
-wait "$user_manager_pid" 2>/dev/null || true
 CHECKS
 cp "$inner" "$checks"
 cat >"$inner" <<'INNER'
@@ -102,9 +107,11 @@ set -euo pipefail
 : >/etc/machine-id
 (
     set -euo pipefail
+    trap 'kill -TERM 1' EXIT
     source /checks
 ) &
 exec /sl >/tmp/sl.log 2>&1
 INNER
 chmod +x "$inner"
-"${SL_CTR[@]}" --rm --pull=never -v "$binary:/sl:ro" -v "$inner:/init:ro" -v "$checks:/checks:ro" "$image" /init
+"${SL_CTR[@]}" --rm --pull=never -v "$binary:/sl:ro" -v "$inner:/init:ro" -v "$checks:/checks:ro" "$image" /init | tee "$output"
+grep -qx CONTAINER-BUS-USER-OK "$output"

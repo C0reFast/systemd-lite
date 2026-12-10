@@ -20,72 +20,57 @@ const char *job_kind_to_string(JobKind kind) {
         return kind < _JOB_KIND_MAX ? names[kind] : "start";
 }
 
-static void job_free(Job *j) {
+void job_free(Job *j) {
         if (!j)
                 return;
         free(j->path);
         free(j);
 }
 
-Job *manager_enqueue_job(Manager *m, Unit *u, JobKind kind) {
-        bool start_after_stop = kind == JOB_START && u->active_state == UNIT_DEACTIVATING;
-        Job *j;
-
-        /* try-restart collapses to a no-op unless the unit is active or
-         * activating (job_type_collapse in the pinned src/core/job.c).
-         * Upstream still installs an anchor JOB_NOP that completes
-         * immediately; callers get a job path either way. */
-        if (kind == JOB_TRY_RESTART &&
-            !IN_SET(u->active_state, UNIT_ACTIVE, UNIT_ACTIVATING, UNIT_RELOADING)) {
-                if (u->job && !u->job->finished)
-                        manager_finish_job(m, u, "canceled");
-                j = new0(Job, 1);
-                if (!j)
-                        return NULL;
-                j->manager = m;
-                j->unit = u;
-                j->kind = JOB_TRY_RESTART;
-                j->id = m->next_job_id++;
-                if (asprintf(&j->path, "/org/freedesktop/systemd1/job/%" PRIu32, j->id) < 0) {
-                        job_free(j);
-                        return NULL;
-                }
-                j->next = m->jobs;
-                m->jobs = j;
-                m->n_jobs++;
-                u->job = j;
-                bus_job_new(m, j);
-                manager_finish_job(m, u, "done");
-                return j;
-        }
-
-        if (u->job && !u->job->finished) {
-                if (u->job->kind == kind) {
-                        u->job->start_after_stop |= start_after_stop;
-                        return u->job;
-                }
-
-                /* JobType is constant for each exported job object. */
-                manager_finish_job(m, u, "canceled");
-        }
-
-        j = new0(Job, 1);
+Job *job_new(Manager *m, Unit *u, JobKind kind) {
+        Job *j = new0(Job, 1);
         if (!j)
                 return NULL;
         j->manager = m;
         j->unit = u;
         j->kind = kind;
-        j->start_after_stop = start_after_stop;
         j->id = m->next_job_id++;
         if (asprintf(&j->path, "/org/freedesktop/systemd1/job/%" PRIu32, j->id) < 0) {
                 job_free(j);
                 return NULL;
         }
+        return j;
+}
+
+void job_install(Job *j) {
+        Manager *m = j->manager;
+
+        assert(!j->unit->job);
         j->next = m->jobs;
         m->jobs = j;
         m->n_jobs++;
-        u->job = j;
+        j->unit->job = j;
         bus_job_new(m, j);
+}
+
+Job *manager_enqueue_job(Manager *m, Unit *u, JobKind kind) {
+        bool start_after_stop = kind == JOB_START && u->active_state == UNIT_DEACTIVATING;
+        bool noop = kind == JOB_TRY_RESTART &&
+                    !IN_SET(u->active_state, UNIT_ACTIVE, UNIT_ACTIVATING, UNIT_RELOADING);
+
+        if (!noop && u->job && u->job->kind == kind) {
+                u->job->start_after_stop |= start_after_stop;
+                return u->job;
+        }
+        Job *j = job_new(m, u, kind);
+        if (!j)
+                return NULL;
+        if (u->job)
+                manager_finish_job(m, u, "canceled");
+        j->start_after_stop = start_after_stop;
+        job_install(j);
+        if (noop)
+                manager_finish_job(m, u, "done");
         return j;
 }
 

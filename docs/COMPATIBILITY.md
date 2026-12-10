@@ -282,3 +282,14 @@ AlmaLinux 10 客户端。静态链接同时用 `ldd` 和 ELF 动态段检查验�
 与已 reparent 孙进程的作用域、`KillSignal=`、`SendSIGKILL=no` 超时后
 `Result=timeout` 且进程存活、`KillUnit` 全部 whom 变体与错误语义、
 `systemctl kill`、瞬态 `KillMode=process`。
+
+### 写操作的回归验收
+
+| 接口或配置 | 客户端可观察的结果 | 容器用例 |
+|---|---|---|
+| Manager.ClearJobs | 取消等待依赖的启动作业，执行中的服务继续运行，已有失败状态保留 | m12-jobs-credentials |
+| Manager.ReloadOrRestartUnit、Unit.ReloadOrRestart 及各自的 Try 变体 | 活跃服务配置 ExecReload 时执行 reload，主 PID 保持不变；无 reload 能力时执行对应的 restart 或 try-restart | m12-jobs-credentials、m2-dbus |
+| Manager.StartTransientUnit | 主 unit 与所有辅助 unit 都通过校验后才调度；请求失败后名称可重用 | m9-transient |
+| Manager.SetEnvironment 与 unit 环境 | execve 收到的环境中每个变量名唯一，unit 赋值覆盖 manager 同名变量 | m12-jobs-credentials |
+| socket 激活 | 每个监听 FD 对应一个来源 socket unit 名；2 和 17 个端点均完整传递 | m3-activation |
+| 公共总线的管理操作 | 普通用户可查询系统管理器属性，系统管理写请求受发送者权限检查；用户可管理自己的 user scope | container-bus |

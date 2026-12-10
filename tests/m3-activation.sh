@@ -62,6 +62,22 @@ while True:
 EOF
 chmod +x "$root/echo-server"
 
+cat >"$root/check-fds.py" <<'EOF'
+import os, socket, sys
+count = int(sys.argv[1])
+assert int(os.environ["LISTEN_FDS"]) == count
+assert os.environ["LISTEN_FDNAMES"].split(":") == [f"many{count}.socket"] * count
+paths = {socket.socket(fileno=fd).getsockname() for fd in range(3, 3 + count)}
+assert paths == {f"{sys.argv[2]}/s{count}-{i}" for i in range(count)}
+EOF
+for count in 2 17; do
+    {
+        echo '[Socket]'
+        for ((i=0; i<count; i++)); do echo "ListenStream=$root/s$count-$i"; done
+    } >"$units/many$count.socket"
+    printf '%s\n' '[Service]' 'Type=oneshot' "ExecStart=/usr/bin/python3 $root/check-fds.py $count $root" >"$units/many$count.service"
+done
+
 # --- notify service ---------------------------------------------------------
 printf '%s\n' \
     '[Unit]' 'Description=notify demo' \
@@ -133,4 +149,8 @@ if python3 -c 'import socket; socket.create_connection(("127.0.0.1", 4711), time
     exit 1
 fi
 
+for count in 2 17; do
+    sc start "many$count.socket"
+    sc start "many$count.service"
+done
 echo "m3-activation OK"

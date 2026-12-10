@@ -17,7 +17,7 @@ systemd 257 及 `vendor/systemd` 固定版本源码（版本记录见
 
 | 项 | 标准 systemd | systemd-lite | 类别 |
 | --- | --- | --- | --- |
-| 管理器自身环境的继承 | 系统 scope 不继承（白名单 + `PassEnvironment=`）；用户 scope 整体继承 | 两种 scope 都整体继承 `environ`（manager.c `unit_spawn` 子进程分支 `merged = strv_copy(environ)`），系统 scope 下子进程可见的管理器变量远多于上游的精选集合 | 简化 |
+| 管理器自身环境的继承 | 系统 scope 不继承（白名单 + `PassEnvironment=`）；用户 scope 整体继承 | 两种 scope 都整体继承 `environ`（manager.c `unit_spawn` 子进程分支 `merged = strv_env_merge(environ, env)`），系统 scope 下子进程可见的管理器变量远多于上游的精选集合 | 简化 |
 | `PassEnvironment=` | 系统 scope 下决定哪些管理器变量传入 | 解析并读取，但因上一条整体继承而实际无效果 | 简化 |
 | `$PATH` | 管理器固定值（系统 scope 为 `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin`，用户 scope 可由发行版配置） | 继承管理器自身 `$PATH`，不做固定化 | 缺失 |
 | `$LANG` 及 locale | 管理器配置生成 | 仅继承 | 简化 |
@@ -151,7 +151,7 @@ systemd 257 及 `vendor/systemd` 固定版本源码（版本记录见
 | 瞬态 unit GC | 上游 `unit_may_gc`/`unit_gc_sweep`：inactive（或 CollectMode=inactive-or-failed 时 failed）且无引用即回收 | 无 `CollectMode=inactive-or-failed` 且从未被客户端引用过的瞬态 unit 停止后保留，以便 `systemctl stop/start/restart` 继续可用；`CollectMode=inactive-or-failed` 或引用归零后回收（manager.c `unit_may_gc`） | 简化 |
 | 错误名 | 全集 | 未实现方法统一 UnknownMethod；已实现路径使用文档错误名（NoSuchUnit/UnitMasked/BadUnitSetting/UnitExists/PropertyReadOnly/JobTypeNotApplicable/OnlyByDependency 等，dbus.c `unit_validate_load_state`） | 简化 |
 | 直连 driver | 完整 org.freedesktop.DBus | Hello/AddMatch/RequestName/ListNames/GetId/BecomeMonitor 子集（COMPATIBILITY.md） | 简化 |
-| polkit 授权 | 非特权客户端经 polkit | 无 polkit；SO_PEERCRED 限定管理器 UID 或 root | 非目标 |
+| polkit 授权 | 非特权客户端经 polkit | 无 polkit；私有连接通过 SO_PEERCRED 限定管理器 UID 或 root；公共总线的服务控制、作业和环境修改方法由 sd-bus 校验发送者权限，unit 文件管理另校验 UID | 非目标 |
 
 ## 7. 自带 CLI 与客户端兼容
 

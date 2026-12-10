@@ -106,6 +106,22 @@ journal_pid=$!
 for _ in $(seq 1 100); do [[ -S /run/systemd/journal/socket ]] && break; sleep 0.1; done
 test -S /run/systemd/journal/socket
 
+if bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+    org.freedesktop.systemd1.Manager StartTransientUnit 'ssa(sv)a(sa(sv))' -- \
+    batch.service fail 1 ExecStart 'a(sasb)' 1 /bin/true 1 /bin/true false \
+    2 first.service 1 ExecStart 'a(sasb)' 1 /bin/touch 2 /bin/touch "$root/partial" false \
+    invalid.service 0; then
+    exit 1
+fi
+sc start first.service && exit 1
+test ! -e "$root/partial"
+bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+    org.freedesktop.systemd1.Manager StartTransientUnit 'ssa(sv)a(sa(sv))' -- \
+    batch.service fail 1 ExecStart 'a(sasb)' 1 /bin/true 1 /bin/true false \
+    2 first.service 1 ExecStart 'a(sasb)' 1 /bin/touch 2 /bin/touch "$root/retried" false \
+    invalid.service 1 ExecStart 'a(sasb)' 1 /bin/true 1 /bin/true false
+wait_for "$root/retried"
+
 # --- StartTransientUnit through busctl ---------------------------------------
 # a(sv) properties: Description, Type=oneshot, RemainAfterExit, Environment,
 # ExecStart a(sasb). systemd-run sends mode "fail".

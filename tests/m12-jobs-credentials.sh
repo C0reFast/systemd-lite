@@ -52,6 +52,24 @@ for account in sl-m12-known sl-m12; do
         "ExecStart=/bin/sh -c 'pwd >$root/$account.pwd'" >"$units/$account.service"
 done
 
+printf '%s\n' '[Service]' 'Type=oneshot' 'RemainAfterExit=yes' \
+    "ExecStart=/bin/sh -c 'touch $root/entered; while test ! -e $root/release; do sleep 0.05; done'" >"$units/gate.service"
+printf '%s\n' '[Unit]' 'Requires=gate.service' 'After=gate.service' '[Service]' \
+    'Type=oneshot' "ExecStart=/bin/touch $root/unexpected" >"$units/queued.service"
+printf '%s\n' '[Service]' 'ExecStart=/bin/sleep 300' >"$units/restart-only.service"
+cat >"$units/reloadable.service" <<EOF
+[Service]
+ExecStart=/bin/sleep 300
+ExecReload=/bin/touch $root/reloaded
+EOF
+cat >"$root/check-env.py" <<'EOF'
+entries = open("/proc/self/environ", "rb").read().split(b"\0")
+assert [v for v in entries if v.startswith(b"SL_PRIORITY=")] == [b"SL_PRIORITY=unit"]
+EOF
+printf '%s\n' '[Service]' 'Type=oneshot' 'Environment=SL_PRIORITY=unit' \
+    "ExecStart=/usr/bin/python3 $root/check-env.py" >"$units/env.service"
+export SL_PRIORITY=inherited
+
 # Poison freed blocks so the lookup with a populated GECOS detects a dangling home.
 GLIBC_TUNABLES=glibc.malloc.tcache_count=0 MALLOC_PERTURB_=165 \
     "$binary" --test-mode --unit-path="$units" >"$root/daemon.log" 2>&1 &
@@ -70,6 +88,44 @@ expect_failure() {
         fails=1
     fi
 }
+
+sc set-environment SL_PRIORITY=manager
+sc start env.service
+sc start reloadable.service
+pid=$(sc show -p MainPID --value reloadable.service)
+sc reload-or-restart reloadable.service
+test -e "$root/reloaded"
+test "$(sc show -p MainPID --value reloadable.service)" = "$pid"
+rm "$root/reloaded"
+unit_path=$(bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager GetUnit s reloadable.service | cut -d'"' -f2)
+bc call org.freedesktop.systemd1 "$unit_path" org.freedesktop.systemd1.Unit ReloadOrTryRestart s replace
+for _ in $(seq 1 100); do [[ -e "$root/reloaded" ]] && break; sleep 0.05; done
+test -e "$root/reloaded"
+test "$(sc show -p MainPID --value reloadable.service)" = "$pid"
+sc stop reloadable.service
+sc try-reload-or-restart reloadable.service
+test "$(sc show -p MainPID --value reloadable.service)" = 0
+sc reload-or-restart reloadable.service
+sc is-active --quiet reloadable.service
+sc stop reloadable.service
+sc start restart-only.service
+pid=$(sc show -p MainPID --value restart-only.service)
+sc reload-or-restart restart-only.service
+new_pid=$(sc show -p MainPID --value restart-only.service)
+[[ "$new_pid" != 0 && "$new_pid" != "$pid" ]]
+sc stop restart-only.service
+expect_failure start failing.service
+sc --no-block start gate.service
+for _ in $(seq 1 100); do [[ -f "$root/entered" ]] && break; sleep 0.05; done
+test -f "$root/entered"
+sc --no-block start queued.service
+bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager ClearJobs
+jobs=$(bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager ListJobs)
+[[ "$jobs" == *gate.service* && "$jobs" != *queued.service* ]]
+touch "$root/release"
+sc start gate.service
+test ! -e "$root/unexpected"
+sc is-failed --quiet failing.service
 
 expect_failure reload demo.service
 sc start demo.service

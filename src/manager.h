@@ -25,6 +25,8 @@ typedef enum JobKind {
         JOB_RESTART,
         JOB_TRY_RESTART,
         _JOB_KIND_MAX,
+        JOB_RELOAD_OR_RESTART,
+        JOB_RELOAD_OR_TRY_RESTART,
 } JobKind;
 
 struct Job {
@@ -397,6 +399,9 @@ bool manager_has_pending_work(Manager *m);
 void manager_freep(Manager **m);
 int unit_load(Unit *u);
 int unit_spawn_next(Unit *u, CommandPhase phase);
+Job *job_new(Manager *m, Unit *u, JobKind kind);
+void job_free(Job *j);
+void job_install(Job *j);
 Job *manager_enqueue_job(Manager *m, Unit *u, JobKind kind);
 void manager_finish_job(Manager *m, Unit *u, const char *result);
 const char *job_kind_to_string(JobKind kind);

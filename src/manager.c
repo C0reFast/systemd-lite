@@ -198,8 +198,9 @@ static void socket_service_notify(Unit *service) {
 }
 
 /* Collect the listening fds a service inherits from its socket units. */
-static int unit_collect_socket_fds(Unit *u, int **ret_fds, size_t *ret_n) {
+static int unit_collect_socket_fds(Unit *u, int **ret_fds, char ***ret_names, size_t *ret_n) {
         _cleanup_free_ int *fds = NULL;
+        _cleanup_strv_free_ char **names = NULL;
         size_t n = 0;
 
         for (Unit *other = u->manager->units; other; other = other->next) {
@@ -213,9 +214,12 @@ static int unit_collect_socket_fds(Unit *u, int **ret_fds, size_t *ret_n) {
                                 continue;
                         if (!GREEDY_REALLOC(fds, n + 1))
                                 return -ENOMEM;
+                        if (strv_extend(&names, other->name) < 0)
+                                return -ENOMEM;
                         fds[n++] = s->fd;
                 }
         }
+        *ret_names = TAKE_PTR(names);
         *ret_fds = TAKE_PTR(fds);
         *ret_n = n;
         return 0;
@@ -269,8 +273,16 @@ void unit_mark_failed(Unit *u, const char *result) {
 static char **unit_build_environment(Unit *u) {
         _cleanup_strv_free_ char **env = NULL;
 
-        if (strv_extend_strv(&env, u->environment, true) < 0)
+        STRV_FOREACH(name, u->pass_environment) {
+                const char *v = secure_getenv(*name);
+                if (v && strv_extendf(&env, "%s=%s", *name, v) < 0)
+                        return NULL;
+        }
+        char **configured = strv_env_merge(env, u->manager->environment, u->environment);
+        if (!configured)
                 return NULL;
+        strv_free(env);
+        env = configured;
         STRV_FOREACH(fn, u->environment_files) {
                 _cleanup_strv_free_ char **file_env = NULL;
                 const char *path = *fn;
@@ -282,21 +294,9 @@ static char **unit_build_environment(Unit *u) {
                 r = load_env_file(NULL, path, &file_env);
                 if (r < 0 && !optional)
                         log_warning_errno(r, "%s: cannot read EnvironmentFile %s, ignoring.", u->name, path);
-                if (strv_extend_strv(&env, file_env, true) < 0)
-                        return NULL;
-        }
-        STRV_FOREACH(name, u->pass_environment) {
-                const char *v = secure_getenv(*name);
-                if (v && strv_extendf(&env, "%s=%s", *name, v) < 0)
-                        return NULL;
-        }
-        /* Manager environment block (SetEnvironment/UnsetEnvironment, the
-         * "environment block of the service manager" in systemd.exec(5)):
-         * above inherited/PassEnvironment values, below unit assignments. */
-        STRV_FOREACH(e, u->manager->environment) {
-                _cleanup_free_ char *copy = strdup(*e);
-                if (!copy || strv_env_replace_consume(&env, TAKE_PTR(copy)) < 0)
-                        return NULL;
+                STRV_FOREACH(e, file_env)
+                        if (strv_env_replace_strdup(&env, *e) < 0)
+                                return NULL;
         }
 
         /* systemd.exec(5) "Environment Variables Set or Propagated by the
@@ -603,7 +603,8 @@ static void child_fail(int fd) {
 int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process) {
         _cleanup_strv_free_ char **env = NULL, **argv = NULL;
         _cleanup_free_ char *executable = NULL;
-        _cleanup_free_ int *socket_fds = NULL;
+        _cleanup_free_ int *except_fds = NULL;
+        _cleanup_strv_free_ char **socket_names = NULL;
         size_t n_socket_fds = 0;
         int exec_pipe[2] = EBADF_PAIR, r;
         pid_t pid;
@@ -648,7 +649,7 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
         }
 
         if (main_process && phase == PHASE_START && u->type == UNIT_SERVICE) {
-                r = unit_collect_socket_fds(u, &socket_fds, &n_socket_fds);
+                r = unit_collect_socket_fds(u, &except_fds, &socket_names, &n_socket_fds);
                 if (r < 0) {
                         safe_close_pair(exec_pipe);
                         return r;
@@ -661,12 +662,11 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
          * first so FORK_PACK_FDS places them at SD_LISTEN_FDS_START; the
          * exec pipe follows and keeps CLOEXEC so its closure signals
          * execve() success to the manager. */
-        int except_fds[16 + 1];
-        size_t n_except = 0;
-        for (size_t i = 0; i < n_socket_fds && i < ELEMENTSOF(except_fds) - 1; i++)
-                except_fds[n_except++] = socket_fds[i];
-        size_t n_listen_parent = n_except;
-        except_fds[n_except++] = exec_pipe[1];
+        if (!GREEDY_REALLOC(except_fds, n_socket_fds + 1)) {
+                safe_close_pair(exec_pipe);
+                return -ENOMEM;
+        }
+        except_fds[n_socket_fds] = exec_pipe[1];
         /* StandardInput/Output/ErrorFileDescriptor: connect the client's
          * descriptors to the child's stdio (exec-invoke setup_input/output).
          * rearrange_stdio() consumes them, so they must not be packed. */
@@ -675,7 +675,7 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
         ForkFlags fork_flags = FORK_RESET_SIGNALS|FORK_CLOSE_ALL_FDS|FORK_PACK_FDS;
         if (have_stdio_fds)
                 fork_flags |= FORK_REARRANGE_STDIO;
-        r = safe_fork_full(u->name, have_stdio_fds ? stdio_fds : NULL, except_fds, n_except,
+        r = safe_fork_full(u->name, have_stdio_fds ? stdio_fds : NULL, except_fds, n_socket_fds + 1,
                            fork_flags, &pid);
         if (r < 0) {
                 safe_close_pair(exec_pipe);
@@ -684,7 +684,7 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
         if (r == 0) {
                 /* Child. */
                 _cleanup_strv_free_ char **merged = NULL;
-                size_t n_listen = n_listen_parent;
+                size_t n_listen = n_socket_fds;
                 /* pack_fds() rewrote except_fds[] in place with the new
                  * numbers; the exec write end is not necessarily
                  * SD_LISTEN_FDS_START+n_listen if a target slot was busy. */
@@ -763,31 +763,26 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
                 }
 
                 /* Merge the configured environment into the inherited one. */
-                merged = strv_copy(environ);
+                merged = strv_env_merge(environ, env);
                 if (!merged)
                         child_fail(exec_write_fd);
-                STRV_FOREACH(e, env)
-                        strv_env_unset(merged, *e);
-                if (strv_extend_strv(&merged, env, false) < 0)
-                        child_fail(exec_write_fd);
-                /* UnsetEnvironment= applies to the final merged environment
-                 * (upstream exec_child), so it also strips variables the
-                 * manager itself inherited (e.g. docker -e secrets). */
-                STRV_FOREACH(name, u->unset_environment)
-                        strv_env_unset(merged, *name);
 
                 if (main_process && u->type == UNIT_SERVICE) {
                         _cleanup_free_ char *notify_path = path_join(u->manager->runtime_root, "systemd/notify");
-                        if (!notify_path || strv_extendf(&merged, "NOTIFY_SOCKET=%s", notify_path) < 0)
+                        if (!notify_path || strv_env_assign(&merged, "NOTIFY_SOCKET", notify_path) < 0)
                                 child_fail(exec_write_fd);
                 }
 
                 if (n_listen > 0) {
-                        if (strv_extendf(&merged, "LISTEN_PID=" PID_FMT, getpid_cached()) < 0 ||
-                            strv_extendf(&merged, "LISTEN_FDS=%zu", n_listen) < 0 ||
-                            strv_extendf(&merged, "LISTEN_FDNAMES=%s", u->name) < 0)
+                        _cleanup_free_ char *names = strv_join(socket_names, ":");
+                        if (!names || strv_env_assignf(&merged, "LISTEN_PID", PID_FMT, getpid_cached()) < 0 ||
+                            strv_env_assignf(&merged, "LISTEN_FDS", "%zu", n_listen) < 0 ||
+                            strv_env_assign(&merged, "LISTEN_FDNAMES", names) < 0)
                                 child_fail(exec_write_fd);
                 }
+
+                STRV_FOREACH(name, u->unset_environment)
+                        strv_env_unset(merged, *name);
 
                 if (lookup_in_child &&
                     find_executable_full(command->path, NULL, u->exec_search_path, true, &executable, NULL) < 0)

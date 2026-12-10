@@ -1059,6 +1059,13 @@ static int unit_method_start_generic(sd_bus_message *message, Unit *u, JobKind k
                         "ignore-dependencies", "ignore-requirements", "triggering"))
                 return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "Job mode %s is invalid.", mode);
 
+        if (IN_SET(kind, JOB_RELOAD_OR_RESTART, JOB_RELOAD_OR_TRY_RESTART)) {
+                if (u->active_state == UNIT_ACTIVE && u->commands[PHASE_RELOAD])
+                        kind = JOB_RELOAD;
+                else
+                        kind = kind == JOB_RELOAD_OR_RESTART ? JOB_RESTART : JOB_TRY_RESTART;
+        }
+
         /* bus_unit_queue_job_one(): stopping an unloaded unit is NoSuchUnit;
          * every other job validates the load state (UnitMasked etc.). */
         if (kind == JOB_STOP && u->load_state != UNIT_LOADED && u->active_state == UNIT_INACTIVE)
@@ -1097,8 +1104,14 @@ static int unit_method_stop(sd_bus_message *message, void *userdata, sd_bus_erro
 static int unit_method_reload(sd_bus_message *message, void *userdata, sd_bus_error *error) {
         return unit_method_start_generic(message, userdata, JOB_RELOAD, error);
 }
+static int unit_method_reload_or_restart(sd_bus_message *message, void *userdata, sd_bus_error *error) {
+        return unit_method_start_generic(message, userdata, JOB_RELOAD_OR_RESTART, error);
+}
 static int unit_method_restart(sd_bus_message *message, void *userdata, sd_bus_error *error) {
         return unit_method_start_generic(message, userdata, JOB_RESTART, error);
+}
+static int unit_method_reload_or_try_restart(sd_bus_message *message, void *userdata, sd_bus_error *error) {
+        return unit_method_start_generic(message, userdata, JOB_RELOAD_OR_TRY_RESTART, error);
 }
 static int unit_method_try_restart(sd_bus_message *message, void *userdata, sd_bus_error *error) {
         return unit_method_start_generic(message, userdata, JOB_TRY_RESTART, error);
@@ -1252,11 +1265,17 @@ static int method_start_unit(sd_bus_message *message, void *userdata, sd_bus_err
 static int method_stop_unit(sd_bus_message *message, void *userdata, sd_bus_error *error) {
         return method_start_unit_generic(message, userdata, JOB_STOP, error);
 }
+static int method_reload_or_restart_unit(sd_bus_message *message, void *userdata, sd_bus_error *error) {
+        return method_start_unit_generic(message, userdata, JOB_RELOAD_OR_RESTART, error);
+}
 static int method_restart_unit(sd_bus_message *message, void *userdata, sd_bus_error *error) {
         return method_start_unit_generic(message, userdata, JOB_RESTART, error);
 }
 static int method_reload_unit(sd_bus_message *message, void *userdata, sd_bus_error *error) {
         return method_start_unit_generic(message, userdata, JOB_RELOAD, error);
+}
+static int method_reload_or_try_restart_unit(sd_bus_message *message, void *userdata, sd_bus_error *error) {
+        return method_start_unit_generic(message, userdata, JOB_RELOAD_OR_TRY_RESTART, error);
 }
 static int method_try_restart_unit(sd_bus_message *message, void *userdata, sd_bus_error *error) {
         return method_start_unit_generic(message, userdata, JOB_TRY_RESTART, error);
@@ -2287,10 +2306,16 @@ static bool unit_is_pristine(Unit *u) {
                !u->fragment_path && !u->job && !u->transient;
 }
 
+typedef struct PendingTransient {
+        Unit *unit;
+        Job *job;
+        UnitLoadState previous_state;
+        bool add_ref, ref_added, was_referenced;
+} PendingTransient;
+
 static int transient_unit_from_message(Manager *m, sd_bus_message *message, const char *name,
-                                       Unit **ret, sd_bus_error *error) {
+                                       PendingTransient *pending, sd_bus_error *error) {
         Unit *u;
-        bool add_ref = false;
         int r;
 
         if (!unit_name_is_valid(name, UNIT_NAME_PLAIN|UNIT_NAME_INSTANCE))
@@ -2308,30 +2333,26 @@ static int transient_unit_from_message(Manager *m, sd_bus_message *message, cons
                 return sd_bus_error_setf(error, BUS_ERROR_UNIT_EXISTS,
                                          "Unit %s was already loaded or has a fragment file.", name);
 
+        pending->unit = u;
+        pending->previous_state = u->load_state;
+        pending->was_referenced = u->was_referenced;
         r = unit_make_transient(u);
         if (r < 0)
                 return r;
-        r = transient_set_properties(u, message, &add_ref, error);
+        r = transient_set_properties(u, message, &pending->add_ref, error);
         if (r < 0)
                 return r;
-        if (add_ref) {
-                r = bus_unit_add_ref(u, message);
-                if (r < 0)
-                        return r;
-        }
         r = unit_load_transient(u);
         if (r < 0)
-                return unit_validate_load_state(u, error);
-        bus_unit_new(u);
-        *ret = u;
+                return u->load_state == UNIT_BAD_SETTING ? unit_validate_load_state(u, error) : r;
         return 0;
 }
 
 static int method_start_transient_unit(sd_bus_message *message, void *userdata, sd_bus_error *error) {
         Manager *m = ASSERT_PTR(userdata);
         const char *name, *mode;
-        Unit *u;
-        Job *j;
+        _cleanup_free_ PendingTransient *pending = NULL;
+        size_t n = 0;
         int r;
 
         r = sd_bus_message_read(message, "ss", &name, &mode);
@@ -2341,44 +2362,83 @@ static int method_start_transient_unit(sd_bus_message *message, void *userdata, 
                         "ignore-dependencies", "ignore-requirements", "triggering"))
                 return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "Job mode %s is invalid.", mode);
 
-        r = transient_unit_from_message(m, message, name, &u, error);
+        pending = new0(PendingTransient, 1);
+        if (!pending)
+                return -ENOMEM;
+        n = 1;
+        r = transient_unit_from_message(m, message, name, &pending[0], error);
         if (r < 0)
-                return r;
-
-        /* aux: a(sa(sv)), further transient units started in the same call
-         * (systemd-run --on-active= sends the service here). */
+                goto rollback;
         r = sd_bus_message_enter_container(message, 'a', "(sa(sv))");
         if (r < 0)
-                return r;
+                goto rollback;
         while ((r = sd_bus_message_enter_container(message, 'r', "sa(sv)")) > 0) {
                 const char *aux_name;
-                Unit *aux;
 
                 r = sd_bus_message_read(message, "s", &aux_name);
                 if (r < 0)
-                        return r;
-                r = transient_unit_from_message(m, message, aux_name, &aux, error);
+                        goto rollback;
+                if (!GREEDY_REALLOC(pending, n + 1)) {
+                        r = -ENOMEM;
+                        goto rollback;
+                }
+                pending[n] = (PendingTransient) {};
+                r = transient_unit_from_message(m, message, aux_name, &pending[n++], error);
                 if (r < 0)
-                        return r;
+                        goto rollback;
                 r = sd_bus_message_exit_container(message);
                 if (r < 0)
-                        return r;
-                j = manager_enqueue_job(m, aux, JOB_START);
-                if (!j)
-                        return -ENOMEM;
-                manager_queue_job(m, j);
+                        goto rollback;
         }
         if (r < 0)
-                return r;
+                goto rollback;
         r = sd_bus_message_exit_container(message);
         if (r < 0)
-                return r;
+                goto rollback;
 
-        j = manager_enqueue_job(m, u, JOB_START);
-        if (!j)
-                return -ENOMEM;
-        manager_queue_job(m, j);
-        return sd_bus_reply_method_return(message, "o", j->path);
+        for (size_t i = 0; i < n; i++) {
+                if (pending[i].add_ref) {
+                        r = bus_unit_add_ref(pending[i].unit, message);
+                        if (r < 0)
+                                goto rollback;
+                        pending[i].ref_added = true;
+                }
+        }
+        for (size_t i = 0; i < n; i++) {
+                pending[i].job = job_new(m, pending[i].unit, JOB_START);
+                if (!pending[i].job) {
+                        r = -ENOMEM;
+                        goto rollback;
+                }
+        }
+        /* Publish only after every unit and job has been prepared. */
+        for (size_t i = 0; i < n; i++)
+                bus_unit_new(pending[i].unit);
+        for (size_t i = 0; i < n; i++)
+                job_install(pending[i].job);
+        for (size_t i = 1; i < n; i++)
+                manager_queue_job(m, pending[i].unit->job);
+        manager_queue_job(m, pending[0].unit->job);
+        return sd_bus_reply_method_return(message, "o", pending[0].unit->job->path);
+
+rollback:
+        for (size_t i = 0; i < n; i++) {
+                Unit *u = pending[i].unit;
+                if (!u)
+                        continue;
+                job_free(pending[i].job);
+                if (pending[i].ref_added)
+                        (void) bus_unit_remove_ref(u, message);
+                u->was_referenced = pending[i].was_referenced;
+                u->stdin_fd = safe_close(u->stdin_fd);
+                u->stdout_fd = safe_close(u->stdout_fd);
+                u->stderr_fd = safe_close(u->stderr_fd);
+                u->collect_inactive_or_failed = false;
+                u->transient = false;
+                unit_reset_config(u);
+                u->load_state = pending[i].previous_state;
+        }
+        return r;
 }
 
 static int method_enable_unit_files_generic(sd_bus_message *message, Manager *m,
@@ -2558,6 +2618,24 @@ static int method_list_jobs(sd_bus_message *message, void *userdata, sd_bus_erro
         if (r < 0)
                 return r;
         return sd_bus_send(NULL, reply, NULL);
+}
+
+static int method_clear_jobs(sd_bus_message *message, void *userdata, sd_bus_error *error _unused_) {
+        Manager *m = ASSERT_PTR(userdata);
+
+        for (Unit *u = m->units; u; u = u->next) {
+                Job *j = u->job;
+                bool waiting = u->start_requested && u->phase == PHASE_IDLE &&
+                               u->main_pid <= 0 && u->control_pid <= 0;
+                if (j && j->restart_start)
+                        continue;
+                if (waiting)
+                        u->start_requested = false;
+                if (j && (waiting || j->start_after_stop || j->queue_next ||
+                          j->queue_prev || m->job_queue == j))
+                        manager_finish_job(m, u, "canceled");
+        }
+        return sd_bus_reply_method_return(message, NULL);
 }
 
 static int method_cancel_job(sd_bus_message *message, void *userdata, sd_bus_error *error) {
@@ -2747,22 +2825,22 @@ static int job_method_cancel(sd_bus_message *message, void *userdata, sd_bus_err
 static const sd_bus_vtable bus_unit_vtable[] = {
         SD_BUS_VTABLE_START(0),
         SD_BUS_METHOD_WITH_ARGS("Start", SD_BUS_ARGS("s", mode), SD_BUS_RESULT("o", job),
-                                unit_method_start, SD_BUS_VTABLE_UNPRIVILEGED),
+                                unit_method_start, 0),
         SD_BUS_METHOD_WITH_ARGS("Stop", SD_BUS_ARGS("s", mode), SD_BUS_RESULT("o", job),
-                                unit_method_stop, SD_BUS_VTABLE_UNPRIVILEGED),
+                                unit_method_stop, 0),
         SD_BUS_METHOD_WITH_ARGS("Reload", SD_BUS_ARGS("s", mode), SD_BUS_RESULT("o", job),
-                                unit_method_reload, SD_BUS_VTABLE_UNPRIVILEGED),
+                                unit_method_reload, 0),
         SD_BUS_METHOD_WITH_ARGS("Restart", SD_BUS_ARGS("s", mode), SD_BUS_RESULT("o", job),
-                                unit_method_restart, SD_BUS_VTABLE_UNPRIVILEGED),
+                                unit_method_restart, 0),
         SD_BUS_METHOD_WITH_ARGS("TryRestart", SD_BUS_ARGS("s", mode), SD_BUS_RESULT("o", job),
-                                unit_method_try_restart, SD_BUS_VTABLE_UNPRIVILEGED),
+                                unit_method_try_restart, 0),
         SD_BUS_METHOD_WITH_ARGS("ReloadOrRestart", SD_BUS_ARGS("s", mode), SD_BUS_RESULT("o", job),
-                                unit_method_restart, SD_BUS_VTABLE_UNPRIVILEGED),
+                                unit_method_reload_or_restart, 0),
         SD_BUS_METHOD_WITH_ARGS("ReloadOrTryRestart", SD_BUS_ARGS("s", mode), SD_BUS_RESULT("o", job),
-                                unit_method_try_restart, SD_BUS_VTABLE_UNPRIVILEGED),
+                                unit_method_reload_or_try_restart, 0),
         SD_BUS_METHOD_WITH_ARGS("Kill", SD_BUS_ARGS("s", whom, "i", signal), SD_BUS_NO_RESULT,
-                                unit_method_kill, SD_BUS_VTABLE_UNPRIVILEGED),
-        SD_BUS_METHOD("ResetFailed", NULL, NULL, unit_method_reset_failed, SD_BUS_VTABLE_UNPRIVILEGED),
+                                unit_method_kill, 0),
+        SD_BUS_METHOD("ResetFailed", NULL, NULL, unit_method_reset_failed, 0),
         SD_BUS_METHOD("Ref", NULL, NULL, unit_method_ref, SD_BUS_VTABLE_UNPRIVILEGED),
         SD_BUS_METHOD("Unref", NULL, NULL, unit_method_unref, SD_BUS_VTABLE_UNPRIVILEGED),
 
@@ -3106,29 +3184,29 @@ static const sd_bus_vtable bus_manager_vtable[] = {
         SD_BUS_METHOD_WITH_ARGS("LoadUnit", SD_BUS_ARGS("s", name), SD_BUS_RESULT("o", unit),
                                 method_load_unit, SD_BUS_VTABLE_UNPRIVILEGED),
         SD_BUS_METHOD_WITH_ARGS("StartUnit", SD_BUS_ARGS("s", name, "s", mode), SD_BUS_RESULT("o", job),
-                                method_start_unit, SD_BUS_VTABLE_UNPRIVILEGED),
+                                method_start_unit, 0),
         SD_BUS_METHOD_WITH_ARGS("StopUnit", SD_BUS_ARGS("s", name, "s", mode), SD_BUS_RESULT("o", job),
-                                method_stop_unit, SD_BUS_VTABLE_UNPRIVILEGED),
+                                method_stop_unit, 0),
         SD_BUS_METHOD_WITH_ARGS("RestartUnit", SD_BUS_ARGS("s", name, "s", mode), SD_BUS_RESULT("o", job),
-                                method_restart_unit, SD_BUS_VTABLE_UNPRIVILEGED),
+                                method_restart_unit, 0),
         SD_BUS_METHOD_WITH_ARGS("ReloadUnit", SD_BUS_ARGS("s", name, "s", mode), SD_BUS_RESULT("o", job),
-                                method_reload_unit, SD_BUS_VTABLE_UNPRIVILEGED),
+                                method_reload_unit, 0),
         SD_BUS_METHOD_WITH_ARGS("TryRestartUnit", SD_BUS_ARGS("s", name, "s", mode), SD_BUS_RESULT("o", job),
-                                method_try_restart_unit, SD_BUS_VTABLE_UNPRIVILEGED),
+                                method_try_restart_unit, 0),
         SD_BUS_METHOD_WITH_ARGS("ReloadOrRestartUnit", SD_BUS_ARGS("s", name, "s", mode), SD_BUS_RESULT("o", job),
-                                method_restart_unit, SD_BUS_VTABLE_UNPRIVILEGED),
+                                method_reload_or_restart_unit, 0),
         SD_BUS_METHOD_WITH_ARGS("ReloadOrTryRestartUnit", SD_BUS_ARGS("s", name, "s", mode), SD_BUS_RESULT("o", job),
-                                method_try_restart_unit, SD_BUS_VTABLE_UNPRIVILEGED),
+                                method_reload_or_try_restart_unit, 0),
         SD_BUS_METHOD_WITH_ARGS("ResetFailedUnit", SD_BUS_ARGS("s", name), SD_BUS_NO_RESULT,
-                                method_reset_failed_unit, SD_BUS_VTABLE_UNPRIVILEGED),
+                                method_reset_failed_unit, 0),
         SD_BUS_METHOD_WITH_ARGS("KillUnit", SD_BUS_ARGS("s", name, "s", whom, "i", signal), SD_BUS_NO_RESULT,
-                                method_kill_unit, SD_BUS_VTABLE_UNPRIVILEGED),
-        SD_BUS_METHOD("ResetFailed", NULL, NULL, method_reset_failed, SD_BUS_VTABLE_UNPRIVILEGED),
+                                method_kill_unit, 0),
+        SD_BUS_METHOD("ResetFailed", NULL, NULL, method_reset_failed, 0),
         SD_BUS_METHOD_WITH_ARGS("GetJob", SD_BUS_ARGS("u", id), SD_BUS_RESULT("o", job),
                                 method_get_job, SD_BUS_VTABLE_UNPRIVILEGED),
         SD_BUS_METHOD_WITH_ARGS("CancelJob", SD_BUS_ARGS("u", id), SD_BUS_NO_RESULT,
-                                method_cancel_job, SD_BUS_VTABLE_UNPRIVILEGED),
-        SD_BUS_METHOD("ClearJobs", NULL, NULL, method_reset_failed, SD_BUS_VTABLE_UNPRIVILEGED),
+                                method_cancel_job, 0),
+        SD_BUS_METHOD("ClearJobs", NULL, NULL, method_clear_jobs, 0),
         SD_BUS_METHOD("ListUnits", NULL, "a(ssssssouso)", method_list_units, SD_BUS_VTABLE_UNPRIVILEGED),
         SD_BUS_METHOD_WITH_ARGS("ListUnitsFiltered", SD_BUS_ARGS("as", states),
                                 SD_BUS_RESULT("a(ssssssouso)", units),
@@ -3142,7 +3220,7 @@ static const sd_bus_vtable bus_manager_vtable[] = {
         SD_BUS_METHOD("ListJobs", NULL, "a(usssoo)", method_list_jobs, SD_BUS_VTABLE_UNPRIVILEGED),
         SD_BUS_METHOD("Subscribe", NULL, NULL, method_subscribe, SD_BUS_VTABLE_UNPRIVILEGED),
         SD_BUS_METHOD("Unsubscribe", NULL, NULL, method_unsubscribe, SD_BUS_VTABLE_UNPRIVILEGED),
-        SD_BUS_METHOD("Reload", NULL, NULL, method_reload, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_METHOD("Reload", NULL, NULL, method_reload, 0),
         SD_BUS_METHOD("ListUnitFiles", NULL, "a(ss)", method_list_unit_files, SD_BUS_VTABLE_UNPRIVILEGED),
         SD_BUS_METHOD_WITH_ARGS("ListUnitFilesByPatterns", SD_BUS_ARGS("as", states, "as", patterns),
                                 SD_BUS_RESULT("a(ss)", unit_files),
@@ -3154,14 +3232,14 @@ static const sd_bus_vtable bus_manager_vtable[] = {
         SD_BUS_METHOD_WITH_ARGS("StartTransientUnit",
                                 SD_BUS_ARGS("s", name, "s", mode, "a(sv)", properties, "a(sa(sv))", aux),
                                 SD_BUS_RESULT("o", job),
-                                method_start_transient_unit, SD_BUS_VTABLE_UNPRIVILEGED),
+                                method_start_transient_unit, 0),
         SD_BUS_METHOD_WITH_ARGS("SetEnvironment", SD_BUS_ARGS("as", assignments), SD_BUS_NO_RESULT,
-                                method_set_environment, SD_BUS_VTABLE_UNPRIVILEGED),
+                                method_set_environment, 0),
         SD_BUS_METHOD_WITH_ARGS("UnsetEnvironment", SD_BUS_ARGS("as", names), SD_BUS_NO_RESULT,
-                                method_unset_environment, SD_BUS_VTABLE_UNPRIVILEGED),
+                                method_unset_environment, 0),
         SD_BUS_METHOD_WITH_ARGS("UnsetAndSetEnvironment",
                                 SD_BUS_ARGS("as", names, "as", assignments), SD_BUS_NO_RESULT,
-                                method_unset_and_set_environment, SD_BUS_VTABLE_UNPRIVILEGED),
+                                method_unset_and_set_environment, 0),
         /* dbus-broker forwards org.freedesktop.DBus.UpdateActivationEnvironment
          * here as SetActivationEnvironment(a{ss}) (launch/launcher.c);
          * upstream systemd does not export it, accepting it is a no-op. */
@@ -3238,7 +3316,7 @@ static const sd_bus_vtable bus_manager_vtable[] = {
 
 static const sd_bus_vtable bus_job_vtable[] = {
         SD_BUS_VTABLE_START(0),
-        SD_BUS_METHOD("Cancel", NULL, NULL, job_method_cancel, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_METHOD("Cancel", NULL, NULL, job_method_cancel, 0),
         SD_BUS_PROPERTY("Id", "u", job_prop_id, 0, SD_BUS_VTABLE_PROPERTY_CONST),
         SD_BUS_PROPERTY("Unit", "(so)", job_prop_unit, 0, SD_BUS_VTABLE_PROPERTY_CONST),
         SD_BUS_PROPERTY("JobType", "s", job_prop_type, 0, SD_BUS_VTABLE_PROPERTY_CONST),
@@ -3333,6 +3411,15 @@ static void unit_ref_drop(UnitRef *r) {
                 }
                 p = &(*p)->next;
         }
+        BusContext *c = r->unit->manager->bus;
+        if (c)
+                for (PeerWatch **w = &c->peers; *w; w = &(*w)->next)
+                        if ((*w)->userdata == r) {
+                                PeerWatch *dead = *w;
+                                *w = dead->next;
+                                peer_watch_free(dead);
+                                break;
+                        }
         free(r->name);
         free(r);
 }
@@ -3445,29 +3532,10 @@ unsigned bus_unit_ref_count(Unit *u) {
 }
 
 static void bus_unit_release_refs(Unit *u) {
-        UnitRef **p = &unit_refs;
-
-        while (*p) {
-                UnitRef *q = *p;
-                if (q->unit == u) {
-                        *p = q->next;
-                        /* Detach the peer watcher: it must not fire on a freed unit. */
-                        BusContext *c = u->manager->bus;
-                        if (c) {
-                                PeerWatch **w = &c->peers;
-                                while (*w) {
-                                        if ((*w)->userdata == q) {
-                                                PeerWatch *dead = *w;
-                                                *w = dead->next;
-                                                peer_watch_free(dead);
-                                        } else
-                                                w = &(*w)->next;
-                                }
-                        }
-                        free(q->name);
-                        free(q);
-                } else
-                        p = &q->next;
+        for (UnitRef *q = unit_refs, *next; q; q = next) {
+                next = q->next;
+                if (q->unit == u)
+                        unit_ref_drop(q);
         }
         u->refs = sd_bus_track_unref(u->refs);
 }
@@ -3543,6 +3611,10 @@ static int bus_on_connection(sd_event_source *s _unused_, int fd, uint32_t reven
         TAKE_FD(nfd);
 
         assert_se(sd_id128_randomize(&id) >= 0);
+        /* The private peer UID was checked before accepting this fd. */
+        r = sd_bus_set_trusted(bus, true);
+        if (r < 0)
+                return 0;
         r = sd_bus_set_server(bus, 1, id);
         if (r < 0)
                 return 0;
