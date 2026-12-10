@@ -1042,7 +1042,8 @@ static void unit_enter_dead(Unit *u, bool success) {
         if (u->type == UNIT_PATH)
                 path_disarm(u);
 
-        if (!u->stop_requested && restart_policy_matches(u, success)) {
+        bool start_after_stop = u->job && u->job->start_after_stop;
+        if (!start_after_stop && !u->stop_requested && restart_policy_matches(u, success)) {
                 (void) unit_schedule_restart(u);
                 return;
         }
@@ -1051,6 +1052,17 @@ static void unit_enter_dead(Unit *u, bool success) {
                 unit_set_state(u, UNIT_INACTIVE, "dead");
         else
                 unit_set_state(u, UNIT_FAILED, "failed");
+        if (start_after_stop) {
+                /* The exit belongs to the old activation. Complete the
+                 * waiting start only after its own activation settles. */
+                u->job->start_after_stop = false;
+                if (!u->manager->shutting_down) {
+                        manager_queue_job(u->manager, u->job);
+                        return;
+                }
+                manager_finish_job(u->manager, u, "canceled");
+                return;
+        }
         manager_finish_job(u->manager, u, success ? "done" : "failed");
 }
 
@@ -2155,6 +2167,10 @@ int manager_apply_job(Manager *m, Unit *u, JobKind kind) {
                 break; /* fall through to start */
 
         case JOB_START:
+                if (u->active_state == UNIT_DEACTIVATING && u->job && u->job->kind == JOB_START) {
+                        u->job->start_after_stop = true;
+                        return 0;
+                }
                 break;
 
         default:

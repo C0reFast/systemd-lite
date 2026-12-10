@@ -28,6 +28,7 @@ static void job_free(Job *j) {
 }
 
 Job *manager_enqueue_job(Manager *m, Unit *u, JobKind kind) {
+        bool start_after_stop = kind == JOB_START && u->active_state == UNIT_DEACTIVATING;
         Job *j;
 
         /* try-restart collapses to a no-op unless the unit is active or
@@ -59,8 +60,10 @@ Job *manager_enqueue_job(Manager *m, Unit *u, JobKind kind) {
         }
 
         if (u->job && !u->job->finished) {
-                if (u->job->kind == kind)
+                if (u->job->kind == kind) {
+                        u->job->start_after_stop |= start_after_stop;
                         return u->job;
+                }
 
                 /* JobType is constant for each exported job object. */
                 manager_finish_job(m, u, "canceled");
@@ -72,6 +75,7 @@ Job *manager_enqueue_job(Manager *m, Unit *u, JobKind kind) {
         j->manager = m;
         j->unit = u;
         j->kind = kind;
+        j->start_after_stop = start_after_stop;
         j->id = m->next_job_id++;
         if (asprintf(&j->path, "/org/freedesktop/systemd1/job/%" PRIu32, j->id) < 0) {
                 job_free(j);

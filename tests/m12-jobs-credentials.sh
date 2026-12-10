@@ -43,6 +43,10 @@ printf '%s\n' '[Service]' 'Type=oneshot' 'User=sl-m12-zero' 'WorkingDirectory=~'
 printf '%s\n' '[Service]' 'Type=oneshot' 'User=sl-m12-zero' 'Group=sl-m12-zero-group' \
     "ExecStart=/bin/sh -c 'id -g >$root/home/named-gid'" \
     >"$units/zero-group.service"
+printf '%s\n' '[Service]' 'Type=oneshot' 'RemainAfterExit=yes' \
+    "ExecStart=/bin/sh -c 'echo start >>$root/start-runs; if test -e $root/stopping; then touch $root/second-start; while test ! -e $root/finish-start; do sleep 0.05; done; fi'" \
+    "ExecStop=/bin/sh -c 'touch $root/stopping; while test ! -e $root/finish-stop; do sleep 0.05; done'" \
+    >"$units/start-during-stop.service"
 for account in sl-m12-known sl-m12; do
     printf '%s\n' '[Service]' 'Type=oneshot' "User=$account" 'WorkingDirectory=~' \
         "ExecStart=/bin/sh -c 'pwd >$root/$account.pwd'" >"$units/$account.service"
@@ -98,6 +102,31 @@ done
 for _ in $(seq 1 100); do sc is-active --quiet notify.service && break; sleep 0.05; done
 sc is-active --quiet notify.service
 sc stop notify.service
+
+sc start start-during-stop.service
+sc --no-block stop start-during-stop.service
+wait_file "$root/stopping"
+reply=$(bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+    org.freedesktop.systemd1.Manager StartUnit ss start-during-stop.service replace)
+[[ "$reply" =~ ^o\ \"(/org/freedesktop/systemd1/job/[0-9]+)\"$ ]]
+job_path=${BASH_REMATCH[1]}
+test "$(bc get-property org.freedesktop.systemd1 "$job_path" org.freedesktop.systemd1.Job JobType)" = 's "start"'
+touch "$root/finish-stop"
+wait_file "$root/second-start"
+test "$(bc get-property org.freedesktop.systemd1 "$job_path" org.freedesktop.systemd1.Job JobType)" = 's "start"'
+touch "$root/finish-start"
+for _ in $(seq 1 100); do
+    if ! bc get-property org.freedesktop.systemd1 "$job_path" org.freedesktop.systemd1.Job JobType >/dev/null 2>&1; then
+        break
+    fi
+    sleep 0.05
+done
+runs=$(wc -l <"$root/start-runs")
+state=$(sc show start-during-stop.service -p ActiveState --value)
+if [[ "$runs" != 2 || "$state" != active ]]; then
+    echo "Expected StartUnit during stop to restart the service, got state=$state and ExecStart runs=$runs" >&2
+    fails=1
+fi
 
 for dependency in missing failing; do
     expect_failure start "needs-$dependency.service"

@@ -206,7 +206,8 @@ dbus-broker 的激活监视与 `systemd-run --wait` 依赖此路径。
 Job 语义遵循固定版本的 `src/core/job.c` 与 `src/core/transaction.c`：
 相同的待处理请求合并。restart 在 stop-start 序列中保持相同的 job ID
 和 `JobType`，并在序列完成后结束。类型不同的请求替换待处理 job，
-原 job 发出结果为 `canceled` 的 `JobRemoved`。对非活跃 unit 调用 `TryRestartUnit`
+原 job 发出结果为 `canceled` 的 `JobRemoved`。停止过程中收到的 `StartUnit`
+会等待停止流程结束，再启动并根据新一轮启动的结果结算。对非活跃 unit 调用 `TryRestartUnit`
 会安装一个立即完成的空操作 job。没有 `ExecReload` 时 `ReloadUnit` 以
 `org.freedesktop.systemd1.JobTypeNotApplicable` 失败。
 

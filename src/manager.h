@@ -34,6 +34,7 @@ struct Job {
         JobKind kind;
         char *path;
         bool restart_start;
+        bool start_after_stop;
         bool finished;
         bool retained;
         const char *result;
