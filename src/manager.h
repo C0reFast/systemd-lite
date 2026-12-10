@@ -257,6 +257,9 @@ struct Unit {
         bool sockets_set;
         Command *commands[_PHASE_MAX];
         Command *running_command;
+        Command *main_command;      /* main ExecStart= line, kept across the
+                                     * watcher handoff so a late main exit
+                                     * still sees its own "-" prefix */
         CommandPhase running_phase;
         CommandPhase pending_phase;
         UnitPhase phase;

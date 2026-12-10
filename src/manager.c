@@ -258,6 +258,7 @@ void unit_mark_failed(Unit *u, const char *result) {
         unit_set_result(u, result);
         u->phase = PHASE_IDLE;
         u->running_command = NULL;
+        u->main_command = NULL;
         u->start_requested = false;
         unit_set_state(u, UNIT_FAILED, "failed");
         manager_finish_job(u->manager, u, "failed");
@@ -815,6 +816,8 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
         u->running_phase = phase;
         u->running_pid = pid;
         if (main_process) {
+                if (phase == PHASE_START)
+                        u->main_command = command;
                 u->main_pid = pid;
                 u->main_pid_external = false;
                 u->main_pid_starttime = pid_starttime(pid);
@@ -1108,6 +1111,7 @@ static void unit_enter_dead(Unit *u, bool success) {
         u->main_exec_fd = safe_close(u->main_exec_fd);
         u->phase = PHASE_IDLE;
         u->running_command = NULL;
+        u->main_command = NULL;
         u->start_requested = false;
         u->main_pid = 0;
         u->main_pid_starttime = 0;
@@ -1252,7 +1256,8 @@ void unit_child_exited(Unit *u, pid_t pid, int code, int status) {
         bool separate_main = main && pid != u->running_pid;
         bool main_during_control = separate_main && u->control_pid > 0;
         CommandPhase phase = separate_main ? PHASE_START : u->running_phase;
-        Command *command = separate_main ? u->commands[PHASE_START] : u->running_command;
+        Command *command = main ? u->main_command :
+                           separate_main ? u->commands[PHASE_START] : u->running_command;
         int r;
 
         int *exec_fd = separate_main ? &u->main_exec_fd : &u->exec_fd;

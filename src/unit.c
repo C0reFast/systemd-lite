@@ -243,6 +243,7 @@ void unit_reset_config(Unit *u) {
          * oneshot is still running). Upstream rebuilds units from
          * serialization and likewise resumes from the head of the chain. */
         u->running_command = NULL;
+        u->main_command = NULL;
         for (CommandPhase p = 0; p < _PHASE_MAX; p++) {
                 command_free(u->commands[p]);
                 u->commands[p] = NULL;

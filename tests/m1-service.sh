@@ -42,6 +42,16 @@ done
 printf '%s\n' '[Service]' 'Type=simple' 'ExecStart=/bin/false' \
     "ExecStartPost=/bin/sh -c 'sleep 0.2; touch $root/post-after-failure'" \
     >"$units/failing-with-post.service"
+# A late main-process failure must honour its ExecStart=- prefix even after
+# ExecStartPost= finished first and the main watcher was handed back.
+printf '%s\n' '[Service]' 'Type=simple' \
+    "ExecStart=-/bin/sh -c 'sleep 0.1; exit 1'" \
+    "ExecStartPost=/bin/sh -c 'sleep 0.4; touch $root/ignored-post-done'" \
+    >"$units/ignored-with-post.service"
+printf '%s\n' '[Service]' 'Type=simple' \
+    "ExecStart=-/bin/sh -c 'sleep 0.3; exit 7'" \
+    "ExecStartPost=/bin/sh -c 'sleep 0.1; touch $root/ignored-fastpost-done'" \
+    >"$units/ignored-late-failure.service"
 # forking with PIDFile
 printf '%s\n' '[Service]' 'Type=forking' "PIDFile=$root/fork.pid" 'TimeoutStartSec=5' \
     "ExecStart=/bin/sh -c 'sleep 300 & echo \$! >$root/fork.pid'" >"$units/fork.service"
@@ -110,6 +120,37 @@ if sc start failing-with-post.service; then
 fi
 test -f "$root/post-after-failure"
 test "$(sc show failing-with-post.service -p ExecMainStatus --value)" = 1
+
+# The "-" prefix is on the main ExecStart line; its failure arrives while
+# the post hook is still running.
+if ! sc start ignored-with-post.service; then
+    echo "Start job failed despite ExecStart=- on the failing main command" >&2
+    exit 1
+fi
+test -f "$root/ignored-post-done"
+sc show ignored-with-post.service -p Result | grep -q 'Result=success'
+sc show ignored-with-post.service -p ExecMainStatus | grep -q 'ExecMainStatus=1'
+# Same prefix, opposite ordering: the post hook finishes before the main
+# process fails. The late failure must still be ignored.
+if ! sc start ignored-late-failure.service; then
+    echo "Start job failed despite ExecStart=- (post finished first)" >&2
+    exit 1
+fi
+test -f "$root/ignored-fastpost-done"
+late_ok=0
+for _ in $(seq 1 50); do
+    if sc show ignored-late-failure.service -p ExecMainStatus | grep -q 'ExecMainStatus=7' &&
+       sc show ignored-late-failure.service -p Result | grep -q 'Result=success'; then
+        late_ok=1
+        break
+    fi
+    sleep 0.1
+done
+if [[ $late_ok != 1 ]]; then
+    echo "ExecStart=- was not honoured for a main failure arriving after ExecStartPost" >&2
+    sc show ignored-late-failure.service -p ActiveState -p Result -p ExecMainStatus >&2
+    exit 1
+fi
 
 sc start slow.service || true
 wait_state slow.service failed
