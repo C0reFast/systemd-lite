@@ -36,7 +36,8 @@ ln -s demo.target "$units/default.target"
 printf '%s\n' '[Service]' 'Type=notify' 'TimeoutStartSec=30' \
     'ExecStart=/bin/sleep 300' >"$units/pend.service"
 
-"$binary" --test-mode --unit-path="$units" >"$root/daemon.log" 2>&1 &
+DBUS_SYSTEM_BUS_ADDRESS="tcp:host=127.0.0.1,port=12345" \
+    "$binary" --test-mode --unit-path="$units" >"$root/daemon.log" 2>&1 &
 daemon_pid=$!
 
 for _ in $(seq 1 100); do
@@ -67,6 +68,7 @@ if bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
     echo "GetUnit of a never-loaded unit should fail" >&2
     exit 1
 fi
+grep -q 'DBUS_SYSTEM_BUS_ADDRESS supports only unix: addresses' "$root/daemon.log"
 grep -qE 'org.freedesktop.systemd1.NoSuchUnit|Unit never-loaded.service not loaded' "$root/get.err"
 
 # masked / bad-setting load errors: bus_unit_validate_load_state() in the

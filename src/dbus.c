@@ -3593,6 +3593,14 @@ static int bus_connect_api(BusContext *c) {
                 address = strjoin("unix:path=", escaped, "/bus");
         } else {
                 e = secure_getenv("DBUS_SYSTEM_BUS_ADDRESS");
+                for (const char *entry = e; entry; ) {
+                        if (*entry && *entry != ';' && !startswith(entry, "unix:"))
+                                return -EPROTONOSUPPORT;
+
+                        entry = strchr(entry, ';');
+                        if (entry)
+                                entry++;
+                }
                 address = strdup(e ?: "unix:path=/run/dbus/system_bus_socket");
         }
         if (!address)
@@ -3732,7 +3740,9 @@ int bus_context_new(Manager *m) {
         /* Best-effort connection to the container's message bus; the private
          * socket works regardless. */
         r = bus_connect_api(m->bus);
-        if (r < 0) {
+        if (r == -EPROTONOSUPPORT)
+                log_warning("DBUS_SYSTEM_BUS_ADDRESS supports only unix: addresses.");
+        else if (r < 0) {
                 log_debug_errno(r, "Not connected to system bus (private socket only): %m");
                 /* watch_bind only covers a socket that appears later; when
                  * the connect fails outright (broker not up yet, stale
