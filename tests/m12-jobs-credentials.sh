@@ -18,6 +18,10 @@ units="$root/units"
 mkdir -p "$units" "$root/home"
 printf 'sl-m12-known:x:%s:%s:Test Account:%s:/bin/sh\n' "$(id -u)" "$(id -g)" "$root/home" >>/etc/passwd
 printf 'sl-m12:x:%s:%s::%s:/bin/sh\n' "$(id -u)" "$(id -g)" "$root/home" >>/etc/passwd
+printf 'sl-m12-zero:x:01000:01000::%s:/bin/sh\n' "$root/home" >>/etc/passwd
+printf 'sl-m12-zero-group:x:01001:\n' >>/etc/group
+chmod 0755 "$root"
+chown 1000:1000 "$root/home"
 
 printf '%s\n' '[Service]' 'Type=oneshot' 'RemainAfterExit=yes' \
     "ExecStart=/bin/sh -c 'test ! -e $root/fail-start'" 'ExecReload=/bin/true' \
@@ -29,6 +33,16 @@ for dependency in missing failing; do
         '[Service]' 'Type=oneshot' "ExecStart=/bin/touch $root/$dependency.ran" \
         >"$units/needs-$dependency.service"
 done
+printf '%s\n' '[Service]' 'Type=notify' 'NotifyAccess=all' \
+    "ExecStart=/bin/sh -c 'if test -e $root/restarting; then touch $root/restart-start; while test ! -e $root/resume-start; do sleep 0.05; done; fi; systemd-notify --ready; exec sleep 300'" \
+    "ExecStop=/bin/sh -c 'touch $root/restart-stop; while test ! -e $root/resume-stop; do sleep 0.05; done'" \
+    >"$units/notify.service"
+printf '%s\n' '[Service]' 'Type=oneshot' 'User=sl-m12-zero' 'WorkingDirectory=~' \
+    "ExecStart=/bin/sh -c 'id -u >$root/home/uid; id -g >$root/home/gid'" \
+    >"$units/zero-id.service"
+printf '%s\n' '[Service]' 'Type=oneshot' 'User=sl-m12-zero' 'Group=sl-m12-zero-group' \
+    "ExecStart=/bin/sh -c 'id -g >$root/home/named-gid'" \
+    >"$units/zero-group.service"
 for account in sl-m12-known sl-m12; do
     printf '%s\n' '[Service]' 'Type=oneshot' "User=$account" 'WorkingDirectory=~' \
         "ExecStart=/bin/sh -c 'pwd >$root/$account.pwd'" >"$units/$account.service"
@@ -60,6 +74,31 @@ expect_failure restart demo.service
 unlink "$root/fail-start"
 sc start demo.service
 sc restart demo.service
+
+wait_file() {
+    for _ in $(seq 1 100); do [[ -e "$1" ]] && return 0; sleep 0.05; done
+    echo "Timed out waiting for $1" >&2
+    return 1
+}
+sc start notify.service
+touch "$root/restarting"
+reply=$(bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+    org.freedesktop.systemd1.Manager RestartUnit ss notify.service replace)
+[[ "$reply" =~ ^o\ \"(/org/freedesktop/systemd1/job/[0-9]+)\"$ ]]
+job_path=${BASH_REMATCH[1]}
+for phase in stop start; do
+    wait_file "$root/restart-$phase"
+    type=$(bc get-property org.freedesktop.systemd1 "$job_path" org.freedesktop.systemd1.Job JobType)
+    if [[ "$type" != 's "restart"' ]]; then
+        echo "Expected $job_path JobType=restart in $phase phase, got $type" >&2
+        fails=1
+    fi
+    touch "$root/resume-$phase"
+done
+for _ in $(seq 1 100); do sc is-active --quiet notify.service && break; sleep 0.05; done
+sc is-active --quiet notify.service
+sc stop notify.service
+
 for dependency in missing failing; do
     expect_failure start "needs-$dependency.service"
     if [[ -e "$root/$dependency.ran" ]]; then
@@ -77,6 +116,14 @@ for account in sl-m12-known sl-m12; do
         fails=1
     fi
 done
+if ! sc start zero-id.service || [[ $(cat "$root/home/uid") != 1000 || $(cat "$root/home/gid") != 1000 ]]; then
+    echo "Expected leading-zero passwd UID and GID to resolve to decimal 1000" >&2
+    fails=1
+fi
+if ! sc start zero-group.service || [[ $(cat "$root/home/named-gid") != 1001 ]]; then
+    echo "Expected leading-zero group GID to resolve to decimal 1001" >&2
+    fails=1
+fi
 jobs=$(bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager ListJobs)
 if [[ "$jobs" != 'a(usssoo) 0' ]]; then
     echo "Expected an empty job list, got $jobs" >&2

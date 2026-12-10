@@ -45,7 +45,7 @@ systemd 257 及 `vendor/systemd` 固定版本源码（版本记录见
 
 | 项 | 标准 systemd | systemd-lite | 类别 |
 | --- | --- | --- | --- |
-| `Requires=` 失败传播 | 依赖启动失败（含 After 排序下）则本 unit 不启动/被停止 | 仅把依赖拉入启动闭包；不可加载只警告（manager.c `mark_start_closure`），依赖失败不阻止本 unit 启动 | 简化 |
+| `Requires=` 停止传播 | 显式停止或重启被依赖的 unit 时传播到依赖方 | 启动失败的处理见 COMPATIBILITY.md；显式停止或重启尚未通过 `Requires=` 传播 | 简化 |
 | `Requisite=` | 要求依赖已 active，否则立即失败 | 按 `Requires=` 处理（config.c 表项） | 简化 |
 | `RequiresOverridable=` | 历史别名，弱 requires | 按 `Requires=` 处理 | 简化 |
 | `BindsTo=` | 依赖停止/失活时本 unit 跟着停止 | 只在启动闭包中等同 Wants，无停止跟随 | 简化 |

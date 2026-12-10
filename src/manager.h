@@ -33,6 +33,7 @@ struct Job {
         uint32_t id;
         JobKind kind;
         char *path;
+        bool restart_start;
         bool finished;
         bool retained;
         const char *result;

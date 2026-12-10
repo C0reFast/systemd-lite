@@ -11,6 +11,10 @@ simple、exec、forking、notify、oneshot 执行方式；有序的 start/stop �
 重启策略；start/stop 超时；环境变量；工作目录。依赖覆盖 After、Before、
 Requires、Wants、Conflicts。
 
+`Requires=` 会将依赖拉入启动事务。依赖无法加载，或依赖按排序关系
+先启动且启动失败时，本 unit 的启动 job 以 `dependency` 结束。
+`tests/m12-jobs-credentials.sh` 覆盖 `Requires=` 与 `After=` 同时配置时的场景。
+
 cgroup、命名空间、挂载、设备管理、网络配置、主机时钟/主机名管理、reboot
 系统调用、polkit、SELinux、PAM 均不在范围内。解析到非目标设置时输出一条
 警告，unit 仍保持可加载。不模拟任何资源控制器或 cgroup 进程枚举。
@@ -200,9 +204,9 @@ dbus-broker 的激活监视与 `systemd-run --wait` 依赖此路径。
 无 `SystemdService=` 的服务因此可按需激活（tests/m9-transient.sh）。
 
 Job 语义遵循固定版本的 `src/core/job.c` 与 `src/core/transaction.c`：
-相同的待处理请求合并；restart 吸收先前的 start/stop 请求，并只在
-stop-start 序列完成后结束；冲突请求替换待处理 job，被顶掉的客户端收到
-result 为 `canceled` 的 `JobRemoved`。对非活跃 unit 调用 `TryRestartUnit`
+相同的待处理请求合并。restart 在 stop-start 序列中保持相同的 job ID
+和 `JobType`，并在序列完成后结束。类型不同的请求替换待处理 job，
+原 job 发出结果为 `canceled` 的 `JobRemoved`。对非活跃 unit 调用 `TryRestartUnit`
 会安装一个立即完成的空操作 job。没有 `ExecReload` 时 `ReloadUnit` 以
 `org.freedesktop.systemd1.JobTypeNotApplicable` 失败。
 

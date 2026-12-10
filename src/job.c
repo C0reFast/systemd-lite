@@ -59,21 +59,10 @@ Job *manager_enqueue_job(Manager *m, Unit *u, JobKind kind) {
         }
 
         if (u->job && !u->job->finished) {
-                JobKind a = u->job->kind, b = kind;
-                /* Restart absorbs an earlier start/stop/reload request
-                 * (job_merging_table in src/core/job.c: RESTART wins over
-                 * START/RELOAD; STOP conflicts are resolved by replacement
-                 * since our modes are effectively JOB_REPLACE). */
-                if (a == b)
+                if (u->job->kind == kind)
                         return u->job;
-                if (IN_SET(b, JOB_RESTART, JOB_TRY_RESTART)) {
-                        /* Keep the restart pending until the unit settles;
-                         * dispatch applies the stop->start sequence then. */
-                        u->job->kind = JOB_RESTART;
-                        return u->job;
-                }
-                /* Conflicting request: replace the pending job; the old
-                 * client is told "canceled". */
+
+                /* JobType is constant for each exported job object. */
                 manager_finish_job(m, u, "canceled");
         }
 
@@ -101,12 +90,11 @@ void manager_finish_job(Manager *m, Unit *u, const char *result) {
 
         if (!j || j->finished)
                 return;
-        /* Convert the running restart to a start under the same job ID.
-         * Clients wait for the original job to settle after both phases. */
+        /* Run the start phase under the original job ID and JobType. */
         if (u->restart_after_stop) {
                 u->restart_after_stop = false;
                 if (streq(result, "done") && !m->shutting_down) {
-                        j->kind = JOB_START;
+                        j->restart_start = true;
                         manager_queue_job(m, j);
                         return;
                 }
@@ -140,7 +128,8 @@ void manager_dispatch_jobs(Manager *m) {
         while (m->job_queue) {
                 Job *j = m->job_queue;
                 LIST_REMOVE(queue, m->job_queue, j);
-                if (!j->finished && manager_apply_job(m, j->unit, j->kind) < 0 && j->unit->job == j)
+                JobKind operation = j->restart_start ? JOB_START : j->kind;
+                if (!j->finished && manager_apply_job(m, j->unit, operation) < 0 && j->unit->job == j)
                         manager_finish_job(m, j->unit, "failed");
         }
         m->dispatching = false;

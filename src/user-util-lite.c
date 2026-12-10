@@ -10,6 +10,13 @@
 #include "user-util.h"
 #include "user-util-lite.h"
 
+/* Account files store these fields in decimal and may pad them with zeros. */
+static const char *skip_id_padding(const char *field) {
+        while (field[0] == '0' && field[1] >= '0' && field[1] <= '9')
+                field++;
+        return field;
+}
+
 /* One allocation holds the struct followed by the copied field strings, so
  * a single free() releases everything (matches the _malloc API contract). */
 static void pack_strings(char *p, char **fields, size_t n) {
@@ -47,7 +54,8 @@ static int scan_passwd(uid_t by_uid, const char *by_name, struct passwd **ret) {
                         continue;
                 uid_t uid;
                 gid_t gid;
-                if (parse_uid(uid_s, &uid) < 0 || parse_gid(gid_s, &gid) < 0)
+                if (parse_uid(skip_id_padding(uid_s), &uid) < 0 ||
+                    parse_gid(skip_id_padding(gid_s), &gid) < 0)
                         continue;
                 if (by_name ? !streq(name, by_name) : uid != by_uid)
                         continue;
@@ -112,7 +120,7 @@ int lite_getgrnam(const char *name, struct group **ret) {
                 if (!gname || !pass || !gid_s || !streq(gname, name))
                         continue;
                 gid_t gid;
-                if (parse_gid(gid_s, &gid) < 0)
+                if (parse_gid(skip_id_padding(gid_s), &gid) < 0)
                         continue;
 
                 size_t extra = strlen(gname) + 1 + strlen(pass) + 1 + sizeof(char*);
