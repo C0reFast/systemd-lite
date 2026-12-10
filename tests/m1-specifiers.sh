@@ -5,12 +5,8 @@
 # not performed inside the strings"). $VAR expansion happens only on Exec*
 # command lines. WorkingDirectory= and Exec* resolve specifiers too.
 set -euo pipefail
+source "$(dirname "$0")/require-test-container.sh"
 
-if [[ "${SL_IN_NS:-}" != 1 && "${SL_NO_NS:-}" != 1 ]]; then
-    exec unshare --user --map-root-user --pid --fork --mount-proc \
-        env SL_IN_NS=1 bash "$0" "$@"
-fi
-[[ "${SL_NO_NS:-}" = 1 ]] || mount -t tmpfs tmpfs /run
 binary=$(realpath "${1:?}")
 root=$(mktemp -d)
 cleanup() {

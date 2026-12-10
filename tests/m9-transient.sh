@@ -4,15 +4,10 @@
 # systemd-run / busctl / systemctl clients, plus the broker activation
 # paths that depend on it: a D-Bus service file without SystemdService=
 # (the broker builds dbus-<unique>-<escaped>@<n>.service itself) and
-# SetEnvironment forwarding of UpdateActivationEnvironment. Runs in an
-# unprivileged user+PID namespace.
+# SetEnvironment forwarding of UpdateActivationEnvironment. Runs in a disposable container.
 set -euo pipefail
+source "$(dirname "$0")/require-test-container.sh"
 
-if [[ "${SL_IN_NS:-}" != 1 && "${SL_NO_NS:-}" != 1 ]]; then
-    exec unshare --user --map-root-user --pid --fork --mount-proc \
-        env SL_IN_NS=1 bash "$0" "$@"
-fi
-[[ "${SL_NO_NS:-}" = 1 ]] || mount -t tmpfs tmpfs /run
 mkdir -p /run/systemd/system
 binary=$(realpath "${1:?}")
 root=$(mktemp -d)

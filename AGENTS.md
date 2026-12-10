@@ -5,20 +5,20 @@
   error names, object paths, or socket paths from memory.
 - Write black-box acceptance tests with real `systemctl` and `busctl` before
   implementing each milestone. Do not mock the D-Bus protocol.
-- Run all tests inside a container (or the tests' user+PID namespace wrapper);
-  never let a test touch or interfere with the host environment.
+- Run all tests in disposable containers, including tests launched by Meson
+  and static-link checks. Test scripts must refuse direct host execution.
+  If the runtime or image is unavailable, fail without running on the host.
 - Stable container test method (use this for every full verification):
   `ninja -C build && bash tests/container-all.sh`. It runs the whole
-  acceptance suite (14 black-box scripts + static-linking on AlmaLinux 9 and
+  acceptance suite (15 black-box scripts + static-linking on AlmaLinux 9 and
   10, PID 1 cold boot, distro system-bus boot, unprivileged USER image,
   client version matrix) inside containers. Rules that make it stable:
   - Docker is preferred (`tests/container-lib.sh` picks docker, else rootless
     podman with `--cgroups=disabled --cgroup-manager=cgroupfs
     --events-backend=file`; plain rootless podman fails because host systemd
     denies cgroup delegation to crun). Override with `SL_CONTAINER_RUNTIME`.
-  - Inside a container run the black-box scripts with `SL_NO_NS=1`: the
-    container already provides isolation, and Docker's default seccomp
-    profile forbids `unshare(CLONE_NEWUSER)`.
+  - Use `tests/container-test.sh` for individual black-box and static-link
+    checks. Each invocation starts a fresh container with networking disabled.
   - Mount the static binary and `tests/` read-only; never mount host /run,
     the host bus, or host unit directories. Container-mode tests must not
     scan distro unit dirs either: pass `--unit-path=` at a self-contained

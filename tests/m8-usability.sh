@@ -9,15 +9,10 @@
 #   service guarantees name ownership (needs a message bus, hence the
 #   dbus-broker setup mirroring m4-user).
 set -euo pipefail
+source "$(dirname "$0")/require-test-container.sh"
 
-if [[ "${SL_IN_NS:-}" != 1 && "${SL_NO_NS:-}" != 1 ]]; then
-    exec unshare --user --map-root-user --pid --fork --mount-proc \
-        env SL_IN_NS=1 bash "$0" "$@"
-fi
-[[ "${SL_NO_NS:-}" = 1 ]] || mount -t tmpfs tmpfs /run
 # dbus-broker-launch hardcodes /run/systemd/journal/socket as its log target
-# and exits with ENOENT when absent; bind a drain in both modes (in a
-# container the manager may not have bound its own drain yet).
+# and exits with ENOENT when absent; bind a drain before the manager starts.
 mkdir -p /run/systemd/journal
 rm -f /run/systemd/journal/socket
 python3 - <<'EOF' &
@@ -175,7 +170,7 @@ mkdir -p /run/dbus
 # file and the broker here starts BEFORE the manager (which would initialize
 # it in system mode). Seed it inside the container only; in namespace mode
 # the host's valid machine-id is already present and must not be touched.
-if [[ "${SL_NO_NS:-}" = 1 && ! -s /etc/machine-id ]]; then
+if [[ ! -s /etc/machine-id ]]; then
     systemd-machine-id-setup >/dev/null 2>&1 ||
         python3 -c 'import uuid; print(uuid.uuid4().hex)' >/etc/machine-id
 fi

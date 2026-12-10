@@ -1,13 +1,8 @@
 #!/usr/bin/env bash
 # M5 black-box: timer and path activation through real systemctl.
 set -euo pipefail
+source "$(dirname "$0")/require-test-container.sh"
 
-if [[ "${SL_IN_NS:-}" != 1 && "${SL_NO_NS:-}" != 1 ]]; then
-    exec unshare --user --map-root-user --pid --fork --mount-proc \
-        env SL_IN_NS=1 bash "$0" "$@"
-fi
-
-[[ "${SL_NO_NS:-}" = 1 ]] || mount -t tmpfs tmpfs /run
 binary=$(realpath "${1:?}")
 root=$(mktemp -d)
 cleanup() {
@@ -63,17 +58,8 @@ printf '%s\n' '[Unit]' 'Wants=tick.timer cal.timer exists.path changed.path note
 ln -s multi-user.target "$units/default.target"
 
 # Stamp from one hour ago: the hourly calendar elapse was missed.
-if [[ "${SL_NO_NS:-}" = 1 ]]; then
-    # No privileges at all (container mode): redirect the persistent data
-    # directory, like SYSTEMD_LITE_RUNTIME does for /run.
-    export SYSTEMD_LITE_DATA="$root/data"
-    stampdir="$root/data/systemd/timers"
-else
-    # Host /var/lib is not writable by the mapped root inside the user
-    # namespace; shadow it with a tmpfs (real containers have writable /var).
-    mount -t tmpfs tmpfs /var/lib/systemd
-    stampdir=/var/lib/systemd/timers
-fi
+export SYSTEMD_LITE_DATA="$root/data"
+stampdir="$SYSTEMD_LITE_DATA/systemd/timers"
 mkdir -p "$stampdir"
 touch -d '1 hour ago' "$stampdir/stamp-persist.timer"
 

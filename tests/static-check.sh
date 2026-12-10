@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+source "$(dirname "$0")/require-test-container.sh"
 
 binary=${1:?}
 output=$(ldd "$binary" 2>&1 || true)

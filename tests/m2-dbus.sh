@@ -1,15 +1,9 @@
 #!/usr/bin/env bash
 # M2 black-box: real systemctl/busctl against the manager's private socket
-# at /run/systemd/private inside an unprivileged user+PID namespace with a
-# fresh /run. No protocol mocking.
+# at /run/systemd/private inside a disposable container. No protocol mocking.
 set -euo pipefail
+source "$(dirname "$0")/require-test-container.sh"
 
-if [[ "${SL_IN_NS:-}" != 1 && "${SL_NO_NS:-}" != 1 ]]; then
-    exec unshare --user --map-root-user --pid --fork --mount-proc \
-        env SL_IN_NS=1 bash "$0" "$@"
-fi
-
-[[ "${SL_NO_NS:-}" = 1 ]] || mount -t tmpfs tmpfs /run
 mkdir -p /run/systemd/system
 
 binary=$(realpath "${1:?}")

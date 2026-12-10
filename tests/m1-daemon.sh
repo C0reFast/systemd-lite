@@ -2,6 +2,7 @@
 # M1 black-box: daemon mode (non-PID1 via --test-mode), dependency ordering,
 # targets, restart policy, graceful shutdown on SIGTERM, orphan reaping.
 set -euo pipefail
+source "$(dirname "$0")/require-test-container.sh"
 
 binary=$(realpath "${1:?}")
 root=$(mktemp -d)

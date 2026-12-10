@@ -3,8 +3,6 @@
 # Usage: tests/container-all.sh [binary]
 #   binary defaults to build/src/systemd-lite (build it first: ninja -C build).
 # Runtime: docker when available, else rootless podman (container-lib.sh).
-# Every black-box script runs with SL_NO_NS=1: the container already provides
-# the isolation, and Docker's default seccomp profile forbids unshare(CLONE_NEWUSER).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source tests/container-lib.sh
@@ -17,21 +15,17 @@ blackbox=(m1-cli m1-specifiers m1-daemon m1-service m2-dbus m3-activation
           m9-transient m10-kill m11-restart m12-jobs-credentials)
 
 fails=0
-for image in "$(sl_ctr_image almalinux:9)" "$(sl_ctr_image almalinux:10)"; do
+for image in almalinux:9 almalinux:10; do
     echo "=== black-box suite: $image ==="
-    "${SL_CTR[@]}" --rm --pull=never -e SL_NO_NS=1 \
-        -v "$binary:/sl:ro" -v "$PWD/tests:/tests:ro" "$image" bash -c '
-        fails=0
-        for t in '"${blackbox[*]}"'; do
-            printf "%-16s " "$t"
-            if bash /tests/$t.sh /sl >/tmp/$t.log 2>&1; then
-                echo OK
-            else
-                echo FAIL; tail -3 /tmp/$t.log; fails=1
-            fi
-        done
-        bash /tests/static-check.sh /sl && echo "static-linking   OK" || fails=1
-        exit $fails' || fails=1
+    for test_name in "${blackbox[@]}" static-check; do
+        printf "%-20s " "$test_name"
+        if output=$(bash tests/container-test.sh "$binary" "$test_name" "$image" 2>&1); then
+            echo OK
+        else
+            printf 'FAIL\n%s\n' "$output"
+            fails=1
+        fi
+    done
 done
 
 echo "=== pid1 cold boot ==="

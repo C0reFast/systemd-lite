@@ -4,13 +4,8 @@
 # topology (journal.socket + journal-dev-log.socket). The service must inherit
 # ALL listening fds at boot, before any traffic arrives.
 set -euo pipefail
+source "$(dirname "$0")/require-test-container.sh"
 
-if [[ "${SL_IN_NS:-}" != 1 && "${SL_NO_NS:-}" != 1 ]]; then
-    exec unshare --user --map-root-user --pid --fork --mount-proc \
-        env SL_IN_NS=1 bash "$0" "$@"
-fi
-
-[[ "${SL_NO_NS:-}" = 1 ]] || mount -t tmpfs tmpfs /run
 mkdir -p /run/systemd/system
 
 binary=$(realpath "${1:?}")

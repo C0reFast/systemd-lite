@@ -36,11 +36,9 @@ dnf install --enablerepo=crb meson ninja-build glibc-static
 apt-get install gcc meson ninja-build gperf python3 gawk binutils libc6-dev
 ```
 
-黑盒测试（`meson test`）另需发行版的 `systemd`（systemctl/busctl 客户端）
-与 `dbus-broker`；Debian/Ubuntu 的用户 scope 测试还需 `dbus-user-session`。
-测试用 `unshare` 建非特权命名空间，在 Docker 中运行需
-`--security-opt seccomp=unconfined --security-opt systempaths=unconfined`
-（或 `--privileged`）。发布验证覆盖 AlmaLinux 9（gcc 11 / glibc 2.34 /
+运行测试需要 Docker 或 rootless Podman，以及预先拉取的 `almalinux:10`
+镜像。发行版的 systemd 客户端与 dbus-broker 由测试镜像提供。
+发布验证覆盖 AlmaLinux 9（gcc 11 / glibc 2.34 /
 meson 0.63）、Debian 12（gcc 12 / glibc 2.36 / meson 1.0）、Ubuntu 22.04
 （gcc 11 / glibc 2.35 / meson 0.61）与 AlmaLinux 10 / RHEL 10
 （systemd 257 客户端），全部测试套件通过。
@@ -150,8 +148,9 @@ scope，供测试与嵌入场景使用。
 
 ## 验收测试
 
-`meson test -C build` 在非特权的 user+PID 命名空间里，用真实的
-`systemctl`/`busctl` 运行黑盒测试套件：
+`meson test -C build` 为每项测试启动一个 AlmaLinux 10 容器，用真实的
+`systemctl`/`busctl` 运行黑盒测试，静态链接检查也在容器中执行。
+容器运行时或镜像缺失时，测试直接报错。
 
 - `m1-cli`、`m1-service`、`m1-daemon`：unit 解析/drop-in、服务状态机
   （simple/exec/forking/notify/oneshot、钩子、重启、超时、环境变量、
@@ -197,10 +196,8 @@ scope，供测试与嵌入场景使用。
   `InvalidArgs`；`systemctl kill --kill-whom= -s`；瞬态
   `KillMode=process`（StartTransientUnit）与 kill 属性导出。
 
-受限测试环境的环境变量开关：`SL_NO_NS=1` 跳过 user/PID 命名空间包装
-（改为在容器内运行）；`SYSTEMD_LITE_RUNTIME` 重定位系统模式运行时根目录
-（默认 `/run`）；`SYSTEMD_LITE_DATA` 重定位持久化定时器 stamp（默认
-`/var/lib`）。
+容器只读挂载测试脚本和待测二进制。测试使用各自容器里的 `/run`、
+D-Bus 和服务目录，直接运行内部测试脚本会被拒绝。
 
 容器验收（docker 优先，无 docker 时用 rootless podman；镜像需事先拉取，
 运行时选择见 `tests/container-lib.sh`，可用 `SL_CONTAINER_RUNTIME` 覆盖）：
@@ -208,6 +205,7 @@ scope，供测试与嵌入场景使用。
 ```sh
 tests/container-all.sh                             # 全量：两发行版黑盒套件 + 静态链接
                                                    # + 下列全部容器场景（推荐入口）
+bash tests/container-test.sh build/src/systemd-lite m2-dbus  # 单项测试
 tests/matrix-container.sh build/src/systemd-lite   # AlmaLinux 9 (252) + 10 (257) 客户端
 tests/pid1-container.sh   build/src/systemd-lite   # 真实 PID 1 冷启动 + 关机
 tests/container-bus.sh    build/src/systemd-lite   # machine-id、dbus-broker 激活、
