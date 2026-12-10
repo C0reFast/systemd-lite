@@ -35,7 +35,7 @@ printf '%s\n' '[Socket]' \
     >"$units/journal-dev-log.socket"
 printf '%s\n' \
     '[Unit]' 'Description=multi socket notify demo' \
-    '[Service]' 'Type=notify' 'TimeoutStartSec=3' \
+    '[Service]' 'Type=notify' 'NotifyAccess=all' 'TimeoutStartSec=3' \
     'Sockets=journal.socket journal-dev-log.socket' \
     "ExecStart=/bin/sh -c 'echo \"\$LISTEN_FDS\" >$root/fds; systemd-notify --ready; exec sleep 300'" \
     >"$units/demo.service"
@@ -69,6 +69,12 @@ test "$(cat "$root/fds")" = 3 || {
     sc show demo.service journal.socket journal-dev-log.socket -p ActiveState -p SubState >&2
     exit 1
 }
+# READY=1 is asynchronous: the fds file appears before the notify datagram
+# is dispatched, so wait for the state instead of sampling it once.
+for _ in $(seq 1 100); do
+    sc show demo.service -p ActiveState | grep -q 'ActiveState=active' && break
+    sleep 0.1
+done
 sc show demo.service -p ActiveState | grep -q 'ActiveState=active'
 
 # Every socket path must still be bound by the manager after the service is

@@ -23,6 +23,8 @@
 #include "string-util.h"
 #include "strv.h"
 #include "unit-def.h"
+#include "user-util.h"
+#include "user-util-lite.h"
 #include "unit-name.h"
 
 static void command_free(Command *c) {
@@ -232,6 +234,12 @@ void unit_reset_config(Unit *u) {
         u->default_instance = mfree(u->default_instance);
         u->sockets = strv_free(u->sockets);
         u->sockets_set = false;
+        /* The command chains are about to be freed; a running process must
+         * not keep a cursor into them (use-after-free when its SIGCHLD
+         * arrives after a reload, e.g. enable -> manager_reload while a
+         * oneshot is still running). Upstream rebuilds units from
+         * serialization and likewise resumes from the head of the chain. */
+        u->running_command = NULL;
         for (CommandPhase p = 0; p < _PHASE_MAX; p++) {
                 command_free(u->commands[p]);
                 u->commands[p] = NULL;
@@ -557,7 +565,11 @@ int unit_specifier_printf(Unit *u, const char *format, size_t max_length, char *
                 case 'h': {
                         /* systemd.unit(5): %h/%U/%G resolve against the user
                          * the unit runs as (User=), not the manager itself. */
-                        struct passwd *pw = u->user ? getpwnam(u->user) : getpwuid(geteuid());
+                        _cleanup_free_ struct passwd *pw = NULL;
+                        if (u->user)
+                                (void) lite_getpwnam(u->user, &pw);
+                        else
+                                (void) lite_getpwuid(geteuid(), &pw);
                         if (u->user && !pw)
                                 return -ENOENT;
                         replacement = (pw && pw->pw_dir) ? pw->pw_dir : "/root";
@@ -566,7 +578,8 @@ int unit_specifier_printf(Unit *u, const char *format, size_t max_length, char *
                 case 'U': {
                         uid_t uid = geteuid();
                         if (u->user) {
-                                struct passwd *pw = getpwnam(u->user);
+                                _cleanup_free_ struct passwd *pw = NULL;
+                                (void) lite_getpwnam(u->user, &pw);
                                 if (!pw)
                                         return -ENOENT;
                                 uid = pw->pw_uid;
@@ -579,7 +592,8 @@ int unit_specifier_printf(Unit *u, const char *format, size_t max_length, char *
                 case 'G': {
                         gid_t gid = getegid();
                         if (u->user) {
-                                struct passwd *pw = getpwnam(u->user);
+                                _cleanup_free_ struct passwd *pw = NULL;
+                                (void) lite_getpwnam(u->user, &pw);
                                 if (!pw)
                                         return -ENOENT;
                                 gid = pw->pw_gid;

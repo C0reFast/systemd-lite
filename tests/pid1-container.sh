@@ -3,8 +3,9 @@
 # cold boot to multi-user.target, orphan reaping, SIGTERM shutdown.
 # Usage: tests/pid1-container.sh <binary> [image]
 set -euo pipefail
+source "$(dirname "$0")/container-lib.sh"
 binary=$(realpath "${1:?}")
-image="${2:-docker.io/library/almalinux:10}"
+image=$(sl_ctr_image "${2:-almalinux:10}")
 inner=$(mktemp)
 trap 'rm -f "$inner"' EXIT
 cat >"$inner" <<'INNER'
@@ -33,5 +34,5 @@ ln -sf multi-user.target /etc/systemd/system/default.target
 exec /sl
 INNER
 chmod +x "$inner"
-podman run --rm --pull=never -v "$binary:/sl:ro,Z" -v "$inner:/init:ro,Z" "$image" /init 2>&1 |
+"${SL_CTR[@]}" --rm --pull=never -v "$binary:/sl:ro" -v "$inner:/init:ro" "$image" /init 2>&1 |
     grep -vE 'level=warning|outside systemd-lite|Unknown key|audit log'

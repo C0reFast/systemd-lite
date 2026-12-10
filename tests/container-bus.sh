@@ -3,8 +3,9 @@
 # system bus ownership, enable/disable, and an explicit unprivileged user manager.
 # Usage: tests/container-bus.sh <binary> [image]
 set -euo pipefail
+source "$(dirname "$0")/container-lib.sh"
 binary=$(realpath "${1:?}")
-image="${2:-docker.io/library/almalinux:9}"
+image=$(sl_ctr_image "${2:-almalinux:9}")
 inner=$(mktemp)
 checks=$(mktemp)
 trap 'rm -f "$inner" "$checks"' EXIT
@@ -103,4 +104,4 @@ set -euo pipefail
 exec /sl >/tmp/sl.log 2>&1
 INNER
 chmod +x "$inner"
-podman run --rm --pull=never -v "$binary:/sl:ro,Z" -v "$inner:/init:ro,Z" -v "$checks:/checks:ro,Z" "$image" /init
+"${SL_CTR[@]}" --rm --pull=never -v "$binary:/sl:ro" -v "$inner:/init:ro" -v "$checks:/checks:ro" "$image" /init

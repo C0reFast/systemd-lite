@@ -20,6 +20,7 @@
 #include "alloc-util.h"
 #include "bus-common-errors.h"
 #include "socket-util-lite.h"
+#include "user-util-lite.h"
 #include "dirent-util.h"
 #include "fd-util.h"
 #include "glob-util.h"
@@ -301,7 +302,17 @@ static char **unit_build_environment(Unit *u) {
          * over generated values (source order in systemd.exec(5)), and unit
          * Environment=/EnvironmentFile= assignments take precedence over
          * both. */
-        struct passwd *pw = u->user ? getpwnam(u->user) : getpwuid(geteuid());
+        /* /etc/passwd only: glibc getpwnam/getpwuid (also the _r variants)
+         * dlopen NSS modules, which a static binary must not do; distro
+         * nsswitch lists sss, whose module is absent in minimal images and
+         * crashes glibc with SIGFPE. */
+        _cleanup_free_ struct passwd *pw_storage = NULL;
+        struct passwd *pw = NULL;
+        if (u->user)
+                (void) lite_getpwnam(u->user, &pw_storage);
+        else
+                (void) lite_getpwuid(geteuid(), &pw_storage);
+        pw = pw_storage;
         if (u->user && !pw)
                 log_warning("Cannot resolve passwd entry for user '%s', not setting $USER/$LOGNAME/$HOME/$SHELL.", u->user);
         if (pw) {
@@ -687,13 +698,15 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
                         gid_t gid = getgid();
                         uid_t uid = getuid();
                         if (u->group) {
-                                struct group *gr = getgrnam(u->group);
+                                _cleanup_free_ struct group *gr = NULL;
+                                (void) lite_getgrnam(u->group, &gr);
                                 if (!gr)
                                         child_fail(exec_write_fd);
                                 gid = gr->gr_gid;
                         }
                         if (u->user) {
-                                struct passwd *pw = getpwnam(u->user);
+                                _cleanup_free_ struct passwd *pw = NULL;
+                                (void) lite_getpwnam(u->user, &pw);
                                 if (!pw)
                                         child_fail(exec_write_fd);
                                 uid = pw->pw_uid;
@@ -709,7 +722,8 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
                         const char *wd = u->working_directory;
                         if (streq(wd, "~")) {
                                 if (!creds_home) {
-                                        struct passwd *pw = getpwuid(geteuid());
+                                        _cleanup_free_ struct passwd *pw = NULL;
+                                        (void) lite_getpwuid(geteuid(), &pw);
                                         creds_home = pw ? pw->pw_dir : NULL;
                                 }
                                 wd = creds_home ?: "/";
@@ -1157,6 +1171,16 @@ void unit_child_exited(Unit *u, pid_t pid, int code, int status) {
         success = code == CLD_EXITED && status == 0;
         if (streq_ptr(u->result, "timeout"))
                 success = false;
+        /* is_clean_exit() with EXIT_CLEAN_DAEMON (vendor src/shared/
+         * exit-status.c): a daemon killed by SIGHUP/SIGINT/SIGTERM/SIGPIPE
+         * exited cleanly even when nobody requested the stop. Control
+         * commands use EXIT_CLEAN_COMMAND: only exit status 0 is clean. */
+        if (!success && main && code == CLD_KILLED &&
+            IN_SET(status, SIGHUP, SIGINT, SIGTERM, SIGPIPE)) {
+                success = true;
+                if (!streq_ptr(u->result, "timeout"))
+                        unit_set_result(u, "success");
+        }
         /* On an explicit stop (or STOPPING=1), death by our SIGTERM/SIGKILL
          * is the expected outcome, not a failure (upstream service_sigchld_event). */
         if (!success && u->stop_requested && !streq_ptr(u->result, "timeout") && code == CLD_KILLED &&
@@ -1206,6 +1230,16 @@ void unit_child_exited(Unit *u, pid_t pid, int code, int status) {
         }
 
         if (main) {
+                /* Type=dbus, main process exited cleanly without ever owning
+                 * the name (or after losing it): the service is not good and
+                 * has nothing left to run; settle dead instead of waiting for
+                 * a start timeout (upstream service_good() ->
+                 * service_enter_stop(SERVICE_SUCCESS)). */
+                if (u->type == UNIT_SERVICE && u->service_kind == SERVICE_DBUS &&
+                    success && !u->bus_name_owned && !u->stop_requested) {
+                        unit_enter_dead(u, true);
+                        return;
+                }
                 /* oneshot: run the remaining ExecStart= commands serially
                  * before ExecStartPost (upstream service_enter_start_next). */
                 if (u->type == UNIT_SERVICE && u->service_kind == SERVICE_ONESHOT &&
@@ -1291,7 +1325,11 @@ void unit_exec_ready(Unit *u, pid_t pid) {
 
 void unit_notify(Unit *u, pid_t pid, const char *key, const char *value) {
         if (streq(key, "READY") && streq_ptr(value, "1")) {
-                if (u->type == UNIT_SERVICE && u->service_kind == SERVICE_NOTIFY && pid == u->main_pid) {
+                /* service_notify_message(): READY=1 completes the start
+                 * regardless of the sender pid; NotifyAccess= already
+                 * authorized it (a systemd-notify helper is not the main
+                 * pid). */
+                if (u->type == UNIT_SERVICE && u->service_kind == SERVICE_NOTIFY) {
                         u->timeout_source = sd_event_source_disable_unref(u->timeout_source);
                         unit_enter_running(u);
                 }
@@ -1407,6 +1445,19 @@ static int manager_dispatch_notify_fd(sd_event_source *s, int fd, uint32_t reven
         /* FDSTORE= is a non-goal; close any attached fds instead of leaking. */
         if (n_fds > 0)
                 close_many(fd_array, n_fds);
+
+        /* manager_process_barrier_fd() in the pinned src/core/manager.c:
+         * BARRIER=1 carries one fd whose closure is the whole message.
+         * systemd-notify >= 252 (AlmaLinux 9) waits for that closure before
+         * exiting; keeping the fd open would time out every --ready call.
+         * Closing it above already answers the barrier; drop the message. */
+        for (const char *p = buf; *p;) {
+                const char *e = strchr(p, '\n');
+                size_t len = e ? (size_t) (e - p) : strlen(p);
+                if (len == 9 && memcmp(p, "BARRIER=1", 9) == 0)
+                        return 0;
+                p = e ? e + 1 : p + len;
+        }
 
         if (!ucred || ucred->pid <= 0) {
                 log_warning("Received notify message without valid credentials, ignoring.");
@@ -2582,6 +2633,16 @@ int manager_save_state(Manager *m) {
                 fn = path_join(m->state_path, u->name);
                 if (!fn)
                         return -ENOMEM;
+                /* Units that never loaded and never ran carry no state worth
+                 * persisting; drop any earlier file so a mere name lookup
+                 * (GetUnit miss, failed StopUnit) does not resurrect the unit
+                 * on the next manager start. */
+                if (u->load_state != UNIT_LOADED && u->active_state == UNIT_INACTIVE &&
+                    u->main_pid <= 0 && u->control_pid <= 0) {
+                        if (unlink(fn) < 0 && errno != ENOENT)
+                                log_warning_errno(errno, "%s: failed to remove state file: %m", u->name);
+                        continue;
+                }
                 if (asprintf(&content,
                              "active=%s\nsub=%s\nresult=%s\nmain_pid=" PID_FMT "\n"
                              "start_ts=%" PRIu64 "\nexit_ts=%" PRIu64 "\n"

@@ -6,7 +6,8 @@ manager_sources = files(
         'dbus.c',
         'daemon.c',
         'config.c',
-        'socket-util-lite.c')
+        'socket-util-lite.c',
+        'user-util-lite.c')
 
 systemd_lite = executable('systemd-lite',
         manager_sources,

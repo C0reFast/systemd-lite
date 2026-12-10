@@ -202,9 +202,12 @@ scope，供测试与嵌入场景使用。
 （默认 `/run`）；`SYSTEMD_LITE_DATA` 重定位持久化定时器 stamp（默认
 `/var/lib`）。
 
-容器矩阵（rootless podman，镜像需事先拉取）：
+容器验收（docker 优先，无 docker 时用 rootless podman；镜像需事先拉取，
+运行时选择见 `tests/container-lib.sh`，可用 `SL_CONTAINER_RUNTIME` 覆盖）：
 
 ```sh
+tests/container-all.sh                             # 全量：两发行版黑盒套件 + 静态链接
+                                                   # + 下列全部容器场景（推荐入口）
 tests/matrix-container.sh build/src/systemd-lite   # AlmaLinux 9 (252) + 10 (257) 客户端
 tests/pid1-container.sh   build/src/systemd-lite   # 真实 PID 1 冷启动 + 关机
 tests/container-bus.sh    build/src/systemd-lite   # machine-id、dbus-broker 激活、

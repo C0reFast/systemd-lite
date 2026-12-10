@@ -80,18 +80,36 @@ test -S /run/systemd/private
 # journald is absent (daemon.c: manager_setup_journal_drain). Take that
 # socket over and capture the datagrams so the broker's activation error
 # wording ("could not be found" / "is masked") can be asserted.
-if [[ "${SL_NO_NS:-}" != 1 ]]; then
-    rm -f /run/systemd/journal/socket
+# Always take the drain socket over: the manager binds it at startup and
+# dbus-broker-launch sends its activation errors there; capturing the
+# datagrams is the only way to assert the "could not be found"/"is masked"
+# wording. Retry the bind in case a previous run left a stale inode.
+rm -f /run/systemd/journal/socket
 python3 - "$root/journal.log" <<'EOF' &
-import socket, sys
+import os, socket, sys, time
 s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-s.bind("/run/systemd/journal/socket")
+for _ in range(100):
+    try:
+        s.bind("/run/systemd/journal/socket")
+        break
+    except OSError:
+        try:
+            os.unlink("/run/systemd/journal/socket")
+        except OSError:
+            pass
+        time.sleep(0.1)
+else:
+    sys.exit("cannot bind journal socket")
 with open(sys.argv[1], "wb") as f:
     while True:
         f.write(s.recv(65536)); f.write(b"\n"); f.flush()
 EOF
-    journal_pid=$!
-fi
+journal_pid=$!
+# Do not proceed until the capture socket is really bound: otherwise the
+# manager's drain (or a stale inode) can win the race and the activation
+# wording assertions below would read a journal.log that never appears.
+for _ in $(seq 1 100); do [[ -S /run/systemd/journal/socket ]] && break; sleep 0.1; done
+test -S /run/systemd/journal/socket
 
 # --- StartTransientUnit through busctl ---------------------------------------
 # a(sv) properties: Description, Type=oneshot, RemainAfterExit, Environment,

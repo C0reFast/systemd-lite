@@ -80,7 +80,7 @@ systemd 257 及 `vendor/systemd` 固定版本源码（版本记录见
 | `WatchdogSec=` | 心跳监督 | 警告忽略 | 非目标 |
 | `KillMode=/KillSignal=/RestartKillSignal=/SendSIGKILL=/SendSIGHUP=/FinalKillSignal=/SameProcessGroup=` | 停止信号策略 | 已实现四种 KillMode 与全部信号开关（config.c `parse_kill_mode`/`parse_signal_setting`、manager.c `unit_kill_context`）。无 cgroup，control-group 语义以子进程 `setsid()` 后的进程组 + `/proc` 后代遍历近似（manager.c `unit_kill_group`）：既脱离进程组又被 reparent 到管理器之外的进程无法找到，该逃逸场景仍为缺口；`WatchdogSignal=` 无 watchdog，仅导出默认 SIGABRT | 简化 |
 | `PIDFile=` 安全校验 | 校验属主/符号链接链 | 读取并 `kill(pid,0)` 存活校验，无属主校验 | 简化 |
-| `User=/Group=` | 完整凭据切换（initgroups、PAM 可选） | `setgroups(0)+setgid+setuid`（manager.c），无 supplementary groups 按目标用户初始化、无 PAM | 简化 |
+| `User=/Group=` | 完整凭据切换（initgroups、PAM 可选） | `setgroups(0)+setgid+setuid`（manager.c），无 supplementary groups 按目标用户初始化、无 PAM；passwd/group 查询仅读 `/etc/passwd`、`/etc/group`（src/user-util-lite.c），不走 NSS（静态二进制不得 dlopen NSS 模块，发行版 nsswitch 的 sss 模块在精简镜像中缺失会令 glibc SIGFPE） | 简化 |
 | `SupplementaryGroups=/DynamicUser=` 等 | 支持 | 未知键忽略/非目标 | 非目标 |
 | `UMask=/Nice=/Limit*=/IOScheduling*=/CPUScheduling*=` | 进程属性 | 警告忽略，继承管理器值 | 非目标 |
 | `StandardOutput=/StandardError=` | journal/file/fd 等重定向 | `StandardError=null` 已实现；瞬态 unit 的 `StandardInput/Output/ErrorFileDescriptor`（`systemd-run --pipe`）已实现（dbus.c `transient_set_property`、manager.c `unit_spawn`）；其余值警告忽略，子进程继承管理器 stdio | 简化 |

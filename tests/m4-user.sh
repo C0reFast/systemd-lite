@@ -10,18 +10,40 @@ if [[ "${SL_IN_NS:-}" != 1 && "${SL_NO_NS:-}" != 1 ]]; then
 fi
 
 [[ "${SL_NO_NS:-}" = 1 ]] || mount -t tmpfs tmpfs /run
+# dbus-broker's launcher reads /etc/machine-id itself and exits with
+# ENOMEDIUM when empty; the user-mode manager does not initialize it (only
+# system mode does). Container images ship an empty file: seed it inside
+# the container only, never touch a host machine-id.
+if [[ "${SL_NO_NS:-}" = 1 && ! -s /etc/machine-id ]]; then
+    systemd-machine-id-setup >/dev/null 2>&1 ||
+        python3 -c 'import uuid; print(uuid.uuid4().hex)' >/etc/machine-id
+fi
 [[ "${SL_NO_NS:-}" = 1 ]] || mkdir -p /run/systemd/journal
-# dbus-broker-launch logs to the journal socket; drain it so it never blocks.
-if [[ "${SL_NO_NS:-}" != 1 ]]; then
+# dbus-broker-launch logs to the journal socket and exits with ECONNREFUSED
+# when nothing is bound there; the user-mode manager does not bind a drain
+# (only system mode does). Bind one in both modes, retrying past a stale
+# inode left by an earlier test in the same container.
+mkdir -p /run/systemd/journal
+rm -f /run/systemd/journal/socket
 python3 - <<'EOF' &
-import socket
+import os, socket, time
 s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-s.bind("/run/systemd/journal/socket")
+for _ in range(100):
+    try:
+        s.bind("/run/systemd/journal/socket")
+        break
+    except OSError:
+        try:
+            os.unlink("/run/systemd/journal/socket")
+        except OSError:
+            pass
+        time.sleep(0.1)
 while True:
     s.recv(65536)
 EOF
-    journal_pid=$!
-fi
+journal_pid=$!
+for _ in $(seq 1 100); do [[ -S /run/systemd/journal/socket ]] && break; sleep 0.1; done
+test -S /run/systemd/journal/socket
 binary=$(realpath "${1:?}")
 root=$(mktemp -d)
 cleanup() {
@@ -102,8 +124,31 @@ printf '%s\n' '[Service]' 'Type=oneshot' \
 # bus never starts and the fallback launcher below is not reliable across
 # distros (observed failing on Ubuntu 22.04). When the distro socket wins
 # the bind race the launcher exits quietly.
-printf '%s\n' '[Unit]' 'Wants=demo.service' 'Requires=basic.target' 'After=basic.target' \
-    >"$units/default.target"
+# In container mode --unit-path= replaces the search path, so the distro
+# chain is invisible: materialize the same topology in the test units dir.
+if [[ "${SL_NO_NS:-}" = 1 ]]; then
+    printf '%s\n' '[Unit]' 'Wants=demo.service dbus.socket' 'Requires=basic.target' 'After=basic.target' \
+        >"$units/default.target"
+    printf '%s\n' '[Unit]' 'Description=Basic System' 'Requires=sysinit.target' 'After=sysinit.target' \
+        >"$units/basic.target"
+    printf '%s\n' '[Unit]' 'Description=System Initialization' \
+        >"$units/sysinit.target"
+    printf '%s\n' '[Unit]' 'Description=D-Bus User Message Bus Socket' \
+        '[Socket]' 'ListenStream=%t/bus' \
+        >"$units/dbus.socket"
+    # Mirror the distro dbus.service (alias of dbus-broker.service): the
+    # manager binds %t/bus itself and socket-activates the launcher, exactly
+    # like the distro chain. A fallback launcher binding the same path would
+    # race the manager's own bind (EADDRINUSE) and leave nobody serving.
+    printf '%s\n' '[Unit]' 'Description=D-Bus User Message Bus' \
+        'Requires=dbus.socket' 'After=dbus.socket' \
+        '[Service]' 'Type=notify' 'Sockets=dbus.socket' \
+        "ExecStart=/usr/bin/dbus-broker-launch --scope user --config-file $root/broker.conf" \
+        >"$units/dbus.service"
+else
+    printf '%s\n' '[Unit]' 'Wants=demo.service' 'Requires=basic.target' 'After=basic.target' \
+        >"$units/default.target"
+fi
 # A system-scope unit with the same name must NOT be visible in user scope.
 system_units="${SL_NO_NS:+$root/system-units}"
 system_units="${system_units:-/run/systemd/system}"
@@ -130,8 +175,10 @@ EOF
 # The launcher connects to the scope's systemd private socket on startup.
 # Sentinel identity in the manager environment: inherited values must be
 # propagated as-is (upstream manager-environment precedence).
+# Container mode must not scan the distro's user units (host-side state);
+# the test topology above is self-contained.
 USER=sentinel-user LOGNAME=sentinel-user HOME="$root/sentinel-home" SHELL=/sentinel-shell \
-    "$binary" --user --test-mode >"$root/daemon.log" 2>&1 &
+    "$binary" --user --test-mode ${SL_NO_NS:+--unit-path="$units"} >"$root/daemon.log" 2>&1 &
 daemon_pid=$!
 for _ in $(seq 1 100); do
     [[ -S "$XDG_RUNTIME_DIR/systemd/private" && -S "$XDG_RUNTIME_DIR/systemd/notify" ]] && break
@@ -142,7 +189,11 @@ test -S "$XDG_RUNTIME_DIR/systemd/notify"
 [[ "${SL_NO_NS:-}" = 1 ]] || test ! -e /run/systemd/private
 # dbus-broker-launch requires the listener via socket activation (LISTEN_FDS).
 export BROKER_CONF="$root/broker.conf" BROKER_LOG="$root/broker.log"
-python3 - "$XDG_RUNTIME_DIR/bus" <<'EOF' &
+# Namespace mode only: the distro dbus.socket may win the bind race before
+# the fallback launcher runs. In container mode dbus.service above is
+# activated by the manager, so no fallback is needed (or possible).
+if [[ "${SL_NO_NS:-}" != 1 ]]; then
+    python3 - "$XDG_RUNTIME_DIR/bus" <<'EOF' &
 import os, socket, sys
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.bind(sys.argv[1])
@@ -162,7 +213,8 @@ if logfd > 2:
     os.close(logfd)
 os.execv("/usr/bin/dbus-broker-launch", ["dbus-broker-launch", "--scope=user", "--config-file", os.environ["BROKER_CONF"]])
 EOF
-broker_pid=$!
+    broker_pid=$!
+fi
 for _ in $(seq 1 100); do [[ -S "$XDG_RUNTIME_DIR/bus" ]] && break; sleep 0.1; done
 test -S "$XDG_RUNTIME_DIR/bus"
 export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"

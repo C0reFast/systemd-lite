@@ -41,6 +41,12 @@ passwd 生成值；即启动管理器时传入的 `USER=`/`HOME=` 等会原样�
 `DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus`（unit 显式
 赋值优先）。
 
+passwd/group 查询只读 `/etc/passwd` 与 `/etc/group`
+（src/user-util-lite.c），不经 NSS：glibc 的 getpwnam/getpwuid（含 `_r`
+变体）会按 /etc/nsswitch.conf dlopen NSS 模块，静态二进制不允许，且发行版
+镜像列出的 `sss` 模块在精简环境中缺失，会令 glibc 直接 SIGFPE。LDAP/SSSD
+等 NSS 后端用户因此不可解析，属已记录差距（docs/GAPS.md）。
+
 Exec* 命令行的 `%` 说明符在整个 unit（fragment 与全部 drop-in）加载
 完成后展开，drop-in 提供的 `User=` 对 `%h`/`%U`/`%G` 可见；`$VAR`
 展开仍发生在 spawn 时。

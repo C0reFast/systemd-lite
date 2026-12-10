@@ -170,11 +170,11 @@ grep -qi 'no control process to kill' "$root/ctl.err"
 bc call org.freedesktop.systemd1 /org/freedesktop/systemd1/unit/ku_2eservice \
     org.freedesktop.systemd1.Unit Kill si all "15"
 wait_gone "$grand"; leftover_pid=
-# The main process death was recorded as Result=signal before the implicit
-# stop began, so the stop chain carries that failure through (upstream
-# service_enter_dead keeps s->result).
-wait_state ku.service failed
-sc show ku.service -p Result | grep -q '^Result=signal$'
+# SIGTERM is a clean daemon exit upstream (is_clean_exit(), EXIT_CLEAN_DAEMON),
+# so the externally killed main process settles the unit inactive/dead with
+# Result=success, not failed.
+wait_state ku.service inactive
+sc show ku.service -p Result | grep -q '^Result=success$'
 # *-fail on a settled unit: NoSuchProcess
 if bc call org.freedesktop.systemd1 /org/freedesktop/systemd1/unit/ku_2eservice \
       org.freedesktop.systemd1.Unit Kill si main-fail "15" >/dev/null 2>"$root/fail.err"; then

@@ -46,6 +46,7 @@ done
 test -S /run/systemd/private
 
 sc() { systemctl --no-pager --no-ask-password "$@"; }
+bc() { busctl --address="unix:path=/run/systemd/private" "$@"; }
 wait_state() {
     local i
     for i in $(seq 1 100); do
@@ -55,6 +56,73 @@ wait_state() {
     echo "timed out waiting for $1 to become $2" >&2
     return 1
 }
+
+# NoSuchUnit error for GetUnit on a unit that was never loaded. (Once a unit
+# has been loaded, GetUnit returns its path even if the file is missing;
+# not-found is then expressed via LoadState/LoadError, matching systemd.
+# StartUnit/StopUnit load by name upstream, so this must run before any
+# job method below touches never-loaded.service.)
+if bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+      org.freedesktop.systemd1.Manager GetUnit s never-loaded.service >/dev/null 2>"$root/get.err"; then
+    echo "GetUnit of a never-loaded unit should fail" >&2
+    exit 1
+fi
+grep -qE 'org.freedesktop.systemd1.NoSuchUnit|Unit never-loaded.service not loaded' "$root/get.err"
+
+# masked / bad-setting load errors: bus_unit_validate_load_state() in the
+# pinned src/core/dbus-unit.c. A /dev/null mask must read as UnitMasked
+# ("is masked"), not NoSuchUnit; a unit with a bad setting as BadUnitSetting.
+ln -s /dev/null "$units/masked.service"
+printf '%s\n' '[Service]' 'Type=oneshot' >"$units/bad-setting.service"
+sc show masked.service -p LoadState -p LoadError | grep -q 'LoadState=masked'
+sc show masked.service -p LoadError | grep -q 'UnitMasked'
+if sc start masked.service >"$root/masked.out" 2>&1; then
+    echo "start of a masked unit should fail" >&2
+    exit 1
+fi
+grep -q 'is masked' "$root/masked.out"
+if bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+      org.freedesktop.systemd1.Manager StartUnit ss masked.service replace >/dev/null 2>"$root/masked.err"; then
+    echo "StartUnit of a masked unit should fail" >&2
+    exit 1
+fi
+grep -qE 'org.freedesktop.systemd1.UnitMasked|Unit masked.service is masked' "$root/masked.err"
+# LoadUnit only loads: it returns the path of a masked unit too (upstream
+# method_load_unit -> manager_load_unit + reply_unit_path); the load state is
+# read through LoadState/LoadError, and StartUnit is what reports UnitMasked.
+bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+   org.freedesktop.systemd1.Manager LoadUnit s masked.service | grep -q 'masked_2eservice'
+# LoadUnit returns the object path for a not-found unit too (the load state
+# is reported through LoadState/LoadError); only invalid names are errors.
+bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+   org.freedesktop.systemd1.Manager LoadUnit s never-loaded.service | grep -q 'never_2dloaded_2eservice'
+if bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+      org.freedesktop.systemd1.Manager LoadUnit s not-a-unit >/dev/null 2>&1; then
+    echo "LoadUnit of an invalid name should fail" >&2
+    exit 1
+fi
+sc show bad-setting.service -p LoadState | grep -q 'LoadState=bad-setting'
+if sc start bad-setting.service >"$root/bad.out" 2>&1; then
+    echo "start of a bad-setting unit should fail" >&2
+    exit 1
+fi
+grep -q 'bad unit file setting' "$root/bad.out"
+# StopUnit loads by name (method_start_unit_generic -> manager_load_unit),
+# and bus_unit_queue_job_one() rejects JOB_STOP on an inactive unit in a load
+# error state (UNIT_IS_LOAD_ERROR); the not-found cache retries the disk
+# lookup, so every such stop fails with NoSuchUnit, not just the first.
+if bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+      org.freedesktop.systemd1.Manager StopUnit ss never-loaded.service replace >/dev/null 2>"$root/stop.err"; then
+    echo "StopUnit of a never-loaded unit should fail" >&2
+    exit 1
+fi
+grep -qE 'NoSuchUnit|not (loaded|found)' "$root/stop.err"
+if bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+      org.freedesktop.systemd1.Manager StopUnit ss never-loaded.service replace >/dev/null 2>&1; then
+    echo "repeated StopUnit of a never-loaded unit should fail too" >&2
+    exit 1
+fi
+
 
 # status without GetUnit prequery: direct GetAll on the unit path.
 sc status demo.service | grep -q 'M2 demo service'
@@ -90,7 +158,6 @@ fi
 sc show nonexistent.service -p LoadState | grep -q 'LoadState=not-found'
 
 # busctl against the private socket: Manager methods + unit GetAll("")
-bc() { busctl --address="unix:path=/run/systemd/private" "$@"; }
 bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
    org.freedesktop.systemd1.Manager GetUnit s demo.service | grep -q '/org/freedesktop/systemd1/unit/demo_2eservice'
 bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
@@ -156,62 +223,6 @@ if bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
     exit 1
 fi
 grep -q 'Unknown method Dump' "$root/dump.err"
-
-# NoSuchUnit error for GetUnit on a unit that was never loaded. (Once a unit
-# has been loaded, GetUnit returns its path even if the file is missing;
-# not-found is then expressed via LoadState/LoadError, matching systemd.)
-if bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
-      org.freedesktop.systemd1.Manager GetUnit s never-loaded.service >/dev/null 2>"$root/get.err"; then
-    echo "GetUnit of a never-loaded unit should fail" >&2
-    exit 1
-fi
-grep -qE 'org.freedesktop.systemd1.NoSuchUnit|Unit never-loaded.service not loaded' "$root/get.err"
-
-# masked / bad-setting load errors: bus_unit_validate_load_state() in the
-# pinned src/core/dbus-unit.c. A /dev/null mask must read as UnitMasked
-# ("is masked"), not NoSuchUnit; a unit with a bad setting as BadUnitSetting.
-ln -s /dev/null "$units/masked.service"
-printf '%s\n' '[Service]' 'Type=oneshot' >"$units/bad-setting.service"
-sc show masked.service -p LoadState -p LoadError | grep -q 'LoadState=masked'
-sc show masked.service -p LoadError | grep -q 'UnitMasked'
-if sc start masked.service >"$root/masked.out" 2>&1; then
-    echo "start of a masked unit should fail" >&2
-    exit 1
-fi
-grep -q 'is masked' "$root/masked.out"
-if bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
-      org.freedesktop.systemd1.Manager StartUnit ss masked.service replace >/dev/null 2>"$root/masked.err"; then
-    echo "StartUnit of a masked unit should fail" >&2
-    exit 1
-fi
-grep -qE 'org.freedesktop.systemd1.UnitMasked|Unit masked.service is masked' "$root/masked.err"
-# LoadUnit only loads: it returns the path of a masked unit too (upstream
-# method_load_unit -> manager_load_unit + reply_unit_path); the load state is
-# read through LoadState/LoadError, and StartUnit is what reports UnitMasked.
-bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
-   org.freedesktop.systemd1.Manager LoadUnit s masked.service | grep -q 'masked_2eservice'
-# LoadUnit returns the object path for a not-found unit too (the load state
-# is reported through LoadState/LoadError); only invalid names are errors.
-bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
-   org.freedesktop.systemd1.Manager LoadUnit s never-loaded.service | grep -q 'never_2dloaded_2eservice'
-if bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
-      org.freedesktop.systemd1.Manager LoadUnit s not-a-unit >/dev/null 2>&1; then
-    echo "LoadUnit of an invalid name should fail" >&2
-    exit 1
-fi
-sc show bad-setting.service -p LoadState | grep -q 'LoadState=bad-setting'
-if sc start bad-setting.service >"$root/bad.out" 2>&1; then
-    echo "start of a bad-setting unit should fail" >&2
-    exit 1
-fi
-grep -q 'bad unit file setting' "$root/bad.out"
-# Stopping a unit that was never loaded is NoSuchUnit as well.
-if bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
-      org.freedesktop.systemd1.Manager StopUnit ss never-loaded.service replace >/dev/null 2>"$root/stop.err"; then
-    echo "StopUnit of a never-loaded unit should fail" >&2
-    exit 1
-fi
-grep -qE 'NoSuchUnit|not loaded' "$root/stop.err"
 
 # Manager environment block: SetEnvironment / UnsetEnvironment /
 # UnsetAndSetEnvironment (man/org.freedesktop.systemd1.xml). The block is

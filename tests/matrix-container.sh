@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 # M5 cross-version matrix: run the real systemctl/busctl from AlmaLinux 9
-# (systemd 252) and AlmaLinux 10 (systemd 257) inside rootless podman against
+# (systemd 252) and AlmaLinux 10 (systemd 257) inside a container against
 # the static binary. No protocol mocking; the fallback paths are exercised by
 # the clients themselves.
 set -euo pipefail
+source "$(dirname "$0")/container-lib.sh"
 
 binary=$(realpath "${1:?}")
-images=("${2:-docker.io/library/almalinux:9}" "${3:-docker.io/library/almalinux:10}")
+images=("$(sl_ctr_image "${2:-almalinux:9}")" "$(sl_ctr_image "${3:-almalinux:10}")")
 
 for image in "${images[@]}"; do
     echo "=== $image ==="
-    podman run --rm --pull=never -v "$binary:/sl:ro,Z" "$image" bash -euo pipefail -c '
+    "${SL_CTR[@]}" --rm --pull=never -v "$binary:/sl:ro" "$image" bash -euo pipefail -c '
         systemctl --version | head -1
         # Boot our own target; distro units are left untouched.
         printf "[Unit]\nWants=demo.service\n" >/etc/systemd/system/matrix.target

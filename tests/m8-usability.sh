@@ -15,17 +15,30 @@ if [[ "${SL_IN_NS:-}" != 1 && "${SL_NO_NS:-}" != 1 ]]; then
         env SL_IN_NS=1 bash "$0" "$@"
 fi
 [[ "${SL_NO_NS:-}" = 1 ]] || mount -t tmpfs tmpfs /run
-[[ "${SL_NO_NS:-}" = 1 ]] || mkdir -p /run/systemd/journal
-if [[ "${SL_NO_NS:-}" != 1 ]]; then
+# dbus-broker-launch hardcodes /run/systemd/journal/socket as its log target
+# and exits with ENOENT when absent; bind a drain in both modes (in a
+# container the manager may not have bound its own drain yet).
+mkdir -p /run/systemd/journal
+rm -f /run/systemd/journal/socket
 python3 - <<'EOF' &
-import socket
+import os, socket, time
 s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-s.bind("/run/systemd/journal/socket")
+for _ in range(100):
+    try:
+        s.bind("/run/systemd/journal/socket")
+        break
+    except OSError:
+        try:
+            os.unlink("/run/systemd/journal/socket")
+        except OSError:
+            pass
+        time.sleep(0.1)
 while True:
     s.recv(65536)
 EOF
-    journal_pid=$!
-fi
+journal_pid=$!
+for _ in $(seq 1 100); do [[ -S /run/systemd/journal/socket ]] && break; sleep 0.1; done
+test -S /run/systemd/journal/socket
 binary=$(realpath "${1:?}")
 root=$(mktemp -d)
 cleanup() {
@@ -157,9 +170,22 @@ EOF
 export DBUS_SYSTEM_BUS_ADDRESS="unix:path=/run/dbus/system_bus_socket"
 export BROKER_CONF="$root/broker.conf" BROKER_LOG="$root/broker.log"
 mkdir -p /run/dbus
+# dbus-broker's launcher reads /etc/machine-id itself (sd_id128_get_machine)
+# and exits with ENOMEDIUM when it is empty. Container images ship an empty
+# file and the broker here starts BEFORE the manager (which would initialize
+# it in system mode). Seed it inside the container only; in namespace mode
+# the host's valid machine-id is already present and must not be touched.
+if [[ "${SL_NO_NS:-}" = 1 && ! -s /etc/machine-id ]]; then
+    systemd-machine-id-setup >/dev/null 2>&1 ||
+        python3 -c 'import uuid; print(uuid.uuid4().hex)' >/etc/machine-id
+fi
 python3 - <<'EOF' &
 import os, socket
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    os.unlink("/run/dbus/system_bus_socket")
+except FileNotFoundError:
+    pass
 s.bind("/run/dbus/system_bus_socket")
 s.listen(128)
 fd = s.detach()
@@ -288,10 +314,19 @@ wait_for 50 "$root/osd-dep.ran"
 sc show osd.service -p Type | grep -q 'Type=dbus'
 sc show osd.service -p BusName | grep -q 'BusName=org.example.SlOsd'
 busctl --no-pager list | grep -q org.example.SlOsd
-# Killing the main process fails the service (signal death); the name watch
-# must be torn down with it.
+# Killing the main process with SIGTERM is a clean daemon exit upstream
+# (is_clean_exit(), EXIT_CLEAN_DAEMON: SIGHUP/SIGINT/SIGTERM/SIGPIPE), so the
+# service settles inactive/dead with Result=success, not failed; the name
+# watch must be torn down with it. Verified against systemd 257 as PID 1.
 kill "$(sc show osd.service -p MainPID --value)"
-wait_state osd.service failed
+wait_state osd.service inactive
+sc show osd.service -p Result | grep -q 'Result=success'
+# Restart must work afterwards: the name watch was released with the unit.
+sc start osd.service
+wait_state osd.service active
+busctl --no-pager list | grep -q org.example.SlOsd
+sc stop osd.service
+wait_state osd.service inactive
 if sc start osd-never.service 2>/dev/null; then
     echo "Type=dbus with an unowned name must time out" >&2; exit 1
 fi

@@ -50,6 +50,7 @@
 #include "time-util.h"
 #include "unit-name.h"
 #include "user-util.h"
+#include "user-util-lite.h"
 
 typedef struct BusContext {
         Manager *manager;
@@ -599,11 +600,13 @@ static int unit_prop_identity_u(sd_bus *bus, const char *path, const char *inter
                 if (parse_uid(name, &uid) >= 0)
                         v = uid;
                 else if (streq(property, "UID")) {
-                        struct passwd *pw = getpwnam(name);
+                        _cleanup_free_ struct passwd *pw = NULL;
+                        (void) lite_getpwnam(name, &pw);
                         if (pw)
                                 v = pw->pw_uid;
                 } else {
-                        struct group *gr = getgrnam(name);
+                        _cleanup_free_ struct group *gr = NULL;
+                        (void) lite_getgrnam(name, &gr);
                         if (gr)
                                 v = gr->gr_gid;
                 }
@@ -3759,8 +3762,13 @@ int bus_context_new(Manager *m) {
         /* Best-effort connection to the container's message bus; the private
          * socket works regardless. */
         r = bus_connect_api(m->bus);
-        if (r < 0)
+        if (r < 0) {
                 log_debug_errno(r, "Not connected to system bus (private socket only): %m");
+                /* watch_bind only covers a socket that appears later; when
+                 * the connect fails outright (broker not up yet, stale
+                 * inode), keep retrying like on_api_disconnected does. */
+                (void) bus_api_arm_reconnect(m->bus);
+        }
         return 0;
 }
 
@@ -3921,8 +3929,18 @@ static void bus_name_lost(Unit *u) {
                 return;
         u->bus_name_owned = false;
         if (u->type == UNIT_SERVICE && u->service_kind == SERVICE_DBUS &&
-            u->active_state == UNIT_ACTIVE && !u->stop_requested)
+            u->active_state == UNIT_ACTIVE && !u->stop_requested) {
+                /* service_bus_name_owner_change() -> service_enter_running()
+                 * -> service_good(): with the name gone a RUNNING service is
+                 * no longer good and stops cleanly; a vanished name is not
+                 * by itself a failure (the child's SIGCHLD may still be
+                 * queued behind this signal). While still ACTIVATING keep
+                 * waiting: upstream SERVICE_START only acts on a new owner,
+                 * so a crash before acquiring the name is reported by
+                 * unit_child_exited(), and a clean exit without the name
+                 * settles dead there too. */
                 unit_stop_now_public(u);
+        }
 }
 
 static int on_name_owner_changed(sd_bus_message *message, void *userdata, sd_bus_error *error) {

@@ -8,8 +8,9 @@
 # exercised by real systemctl --user / busctl --user clients.
 # Usage: tests/container-user.sh <binary> [image]
 set -euo pipefail
+source "$(dirname "$0")/container-lib.sh"
 binary=$(realpath "${1:?}")
-image="${2:-docker.io/library/almalinux:9}"
+image=$(sl_ctr_image "${2:-almalinux:9}")
 inner=$(mktemp)
 checks=$(mktemp)
 checks2=$(mktemp)
@@ -73,22 +74,22 @@ INNER
 chmod +x "$inner"
 chmod 0755 "$inner" "$checks" "$checks2" "$mid"
 name="sl-user-test-$$"
-trap 'podman rm -f "$name" >/dev/null 2>&1 || true; rm -f "$inner" "$checks" "$checks2" "$mid"' EXIT
-run_phase() { # run_phase <checks-file> <marker> [extra podman args...]
+trap '"$SL_CTR_NAME" rm -f "$name" >/dev/null 2>&1 || true; rm -f "$inner" "$checks" "$checks2" "$mid"' EXIT
+run_phase() { # run_phase <checks-file> <marker> [extra runtime args...]
     local cf=$1 marker=$2
     shift 2
-    podman run -d --name "$name" --pull=never --user 1000:1000 \
+    "${SL_CTR[@]}" -d --name "$name" --pull=never --user 1000:1000 \
         -e HOME=/tmp -e CHECKS_FILE=/checks-phase \
-        -v "$binary:/sl:ro,Z" -v "$inner:/init:ro,Z" -v "$cf:/checks-phase:ro,Z" \
+        -v "$binary:/sl:ro" -v "$inner:/init:ro" -v "$cf:/checks-phase:ro" \
         "$@" "$image" /init >/dev/null
     for _ in $(seq 1 300); do
         # The checks end with `kill -TERM 1`; the container exiting 0 is the
-        # success signal (podman exec is unreliable against a dying PID 1).
+        # success signal (exec into a dying PID 1 is unreliable).
         local state rc
-        state=$(podman inspect "$name" --format '{{.State.Status}}' 2>/dev/null || echo gone)
+        state=$("$SL_CTR_NAME" inspect "$name" --format '{{.State.Status}}' 2>/dev/null || echo gone)
         if [[ "$state" != running ]]; then
-            rc=$(podman inspect "$name" --format '{{.State.ExitCode}}' 2>/dev/null || echo 1)
-            podman rm -f "$name" >/dev/null 2>&1 || true
+            rc=$("$SL_CTR_NAME" inspect "$name" --format '{{.State.ExitCode}}' 2>/dev/null || echo 1)
+            "$SL_CTR_NAME" rm -f "$name" >/dev/null 2>&1 || true
             if [[ "$rc" == 0 ]]; then
                 echo "$marker"
                 return 0
@@ -104,6 +105,6 @@ run_phase() { # run_phase <checks-file> <marker> [extra podman args...]
 run_phase "$checks" CONTAINER-USER-FALLBACK-OK
 run_phase "$checks2" CONTAINER-USER-BUS-OK \
     --tmpfs /run:rw,mode=1777 \
-    --mount type=tmpfs,dst=/run/user,tmpfs-mode=1777 \
-    --mount type=tmpfs,dst=/run/systemd,tmpfs-mode=1777 \
-    -v "$mid:/etc/machine-id:ro,Z"
+    --tmpfs /run/user:rw,mode=1777 \
+    --tmpfs /run/systemd:rw,mode=1777 \
+    -v "$mid:/etc/machine-id:ro"

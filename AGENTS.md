@@ -7,6 +7,34 @@
   implementing each milestone. Do not mock the D-Bus protocol.
 - Run all tests inside a container (or the tests' user+PID namespace wrapper);
   never let a test touch or interfere with the host environment.
+- Stable container test method (use this for every full verification):
+  `ninja -C build && bash tests/container-all.sh`. It runs the whole
+  acceptance suite (13 black-box scripts + static-linking on AlmaLinux 9 and
+  10, PID 1 cold boot, distro system-bus boot, unprivileged USER image,
+  client version matrix) inside containers. Rules that make it stable:
+  - Docker is preferred (`tests/container-lib.sh` picks docker, else rootless
+    podman with `--cgroups=disabled --cgroup-manager=cgroupfs
+    --events-backend=file`; plain rootless podman fails because host systemd
+    denies cgroup delegation to crun). Override with `SL_CONTAINER_RUNTIME`.
+  - Inside a container run the black-box scripts with `SL_NO_NS=1`: the
+    container already provides isolation, and Docker's default seccomp
+    profile forbids `unshare(CLONE_NEWUSER)`.
+  - Mount the static binary and `tests/` read-only; never mount host /run,
+    the host bus, or host unit directories. Container-mode tests must not
+    scan distro unit dirs either: pass `--unit-path=` at a self-contained
+    test topology (see m4-user.sh).
+  - When a test topology includes a socket unit, include its service too
+    (e.g. dbus.socket + dbus.service with `Sockets=`) and let the manager
+    socket-activate it; a second launcher binding the same path races the
+    manager's bind and dies with EADDRINUSE (see m4-user.sh).
+  - dbus-broker needs a non-empty `/etc/machine-id` and a bound
+    `/run/systemd/journal/socket`; seed/bind them inside the container only,
+    and unlink stale socket inodes before binding so reruns in one
+    container stay clean.
+  - Never call glibc `getpwnam/getpwuid/getgrnam` (or their `_r` variants)
+    from the manager: they dlopen NSS modules (distro nsswitch lists `sss`,
+    absent in minimal images -> SIGFPE). Use `src/user-util-lite.h`
+    (/etc/passwd, /etc/group only).
 - Do not add runtime dynamic dependencies or `dlopen`. Verify static linking
   after every implementation change.
 - Ignore unsupported/non-goal unit settings with one warning per setting; do not
