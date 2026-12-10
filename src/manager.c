@@ -86,7 +86,7 @@ static int socket_listen_type(const char *kind) {
 static int socket_open_fds(Unit *u) {
         int r;
 
-        for (SocketListen *s = u->listen; s; s = s->next) {
+        for (SocketListen *s = u->bound_before_reload ?: u->listen; s; s = s->next) {
                 SocketAddress a;
                 int type;
 
@@ -120,14 +120,14 @@ static int socket_open_fds(Unit *u) {
 }
 
 static void socket_watch_fds(Unit *u, bool enabled) {
-        for (SocketListen *s = u->listen; s; s = s->next)
+        for (SocketListen *s = u->bound_before_reload ?: u->listen; s; s = s->next)
                 if (s->source)
                         (void) sd_event_source_set_enabled(s->source,
                                                            enabled ? SD_EVENT_ON : SD_EVENT_OFF);
 }
 
 static void socket_close_fds(Unit *u) {
-        for (SocketListen *s = u->listen; s; s = s->next) {
+        for (SocketListen *s = u->bound_before_reload ?: u->listen; s; s = s->next) {
                 s->source = sd_event_source_disable_unref(s->source);
                 if (s->fd >= 0) {
                         if (u->remove_on_stop && s->address[0] == '/')
@@ -135,6 +135,8 @@ static void socket_close_fds(Unit *u) {
                         s->fd = safe_close(s->fd);
                 }
         }
+        socket_listen_free(u->bound_before_reload);
+        u->bound_before_reload = NULL;
 }
 
 static Unit *socket_service_unit(Unit *u) {
@@ -209,7 +211,7 @@ static int unit_collect_socket_fds(Unit *u, int **ret_fds, char ***ret_names, si
                 if (!streq_ptr(other->socket_service, u->name) &&
                     !(u->sockets_set && strv_contains(u->sockets, other->name)))
                         continue;
-                for (SocketListen *s = other->listen; s; s = s->next) {
+                for (SocketListen *s = other->bound_before_reload ?: other->listen; s; s = s->next) {
                         if (s->fd < 0)
                                 continue;
                         if (!GREEDY_REALLOC(fds, n + 1))
@@ -258,11 +260,16 @@ void unit_set_status(Unit *u, const char *status) {
                 log_oom();
 }
 
+static void unit_clear_running_command(Unit *u) {
+        u->running_command = NULL;
+        command_free(u->executing_chain);
+        u->executing_chain = NULL;
+}
+
 void unit_mark_failed(Unit *u, const char *result) {
         unit_set_result(u, result);
         u->phase = PHASE_IDLE;
-        u->running_command = NULL;
-        u->main_command = NULL;
+        unit_clear_running_command(u);
         u->start_requested = false;
         unit_set_state(u, UNIT_FAILED, "failed");
         manager_finish_job(u->manager, u, "failed");
@@ -270,17 +277,17 @@ void unit_mark_failed(Unit *u, const char *result) {
 
 /* --- process supervision -------------------------------------------------- */
 
-static char **unit_build_environment(Unit *u) {
+static int unit_build_environment(Unit *u, char ***ret) {
         _cleanup_strv_free_ char **env = NULL;
 
         STRV_FOREACH(name, u->pass_environment) {
                 const char *v = secure_getenv(*name);
                 if (v && strv_extendf(&env, "%s=%s", *name, v) < 0)
-                        return NULL;
+                        return -ENOMEM;
         }
         char **configured = strv_env_merge(env, u->manager->environment, u->environment);
         if (!configured)
-                return NULL;
+                return -ENOMEM;
         strv_free(env);
         env = configured;
         STRV_FOREACH(fn, u->environment_files) {
@@ -293,10 +300,10 @@ static char **unit_build_environment(Unit *u) {
                         path++;
                 r = load_env_file(NULL, path, &file_env);
                 if (r < 0 && !optional)
-                        log_warning_errno(r, "%s: cannot read EnvironmentFile %s, ignoring.", u->name, path);
+                        return log_error_errno(r, "%s: cannot read EnvironmentFile %s: %m", u->name, path);
                 STRV_FOREACH(e, file_env)
                         if (strv_env_replace_strdup(&env, *e) < 0)
-                                return NULL;
+                                return -ENOMEM;
         }
 
         /* systemd.exec(5) "Environment Variables Set or Propagated by the
@@ -335,13 +342,13 @@ static char **unit_build_environment(Unit *u) {
                     (pw->pw_shell && !strv_env_get(env, "SHELL") &&
                      (u->user || !secure_getenv("SHELL")) &&
                      strv_extendf(&env, "SHELL=%s", pw->pw_shell) < 0))
-                        return NULL;
+                        return -ENOMEM;
         }
         if (u->manager->user_mode) {
                 if (!strv_env_get(env, "XDG_RUNTIME_DIR")) {
                         const char *xrd = getenv("XDG_RUNTIME_DIR");
                         if (xrd && strv_extendf(&env, "XDG_RUNTIME_DIR=%s", xrd) < 0)
-                                return NULL;
+                                return -ENOMEM;
                 }
                 /* The user manager's session bus address, so clients inside
                  * the service (and shells it spawns) reach the right bus. */
@@ -351,9 +358,9 @@ static char **unit_build_environment(Unit *u) {
                         if (xrd) {
                                 address = path_join(xrd, "bus");
                                 if (!address)
-                                        return NULL;
+                                        return -ENOMEM;
                                 if (strv_extendf(&env, "DBUS_SESSION_BUS_ADDRESS=unix:path=%s", address) < 0)
-                                        return NULL;
+                                        return -ENOMEM;
                         }
                 }
         }
@@ -363,9 +370,10 @@ static char **unit_build_environment(Unit *u) {
         if (!env) {
                 env = new0(char*, 1);
                 if (!env)
-                        return NULL;
+                        return -ENOMEM;
         }
-        return TAKE_PTR(env);
+        *ret = TAKE_PTR(env);
+        return 0;
 }
 
 static int unit_child_handler(sd_event_source *s, const siginfo_t *si, void *userdata) {
@@ -555,6 +563,11 @@ static int unit_timeout_handler(sd_event_source *s _unused_, uint64_t usec _unus
 
         log_warning("%s: operation timed out, %s.", u->name,
                     stopping && !u->send_sigkill ? "skipping SIGKILL" : "killing");
+        if (!stopping && u->running_phase == PHASE_RELOAD && u->control_pid > 0) {
+                (void) free_and_strdup(&u->reload_result, "timeout");
+                (void) kill(u->control_pid, SIGKILL);
+                return 0;
+        }
         unit_set_result(u, "timeout");
         if (!stopping)
                 u->stop_requested = true;
@@ -624,9 +637,9 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
                 }
         }
 
-        env = unit_build_environment(u);
-        if (!env)
-                return -ENOMEM;
+        r = unit_build_environment(u, &env);
+        if (r < 0)
+                return r;
 
         if (!command->no_env_expand) {
                 r = replace_env_argv(command->argv, env, &argv, NULL, NULL);
@@ -812,7 +825,7 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
         u->running_pid = pid;
         if (main_process) {
                 if (phase == PHASE_START)
-                        u->main_command = command;
+                        u->main_ignore_failure = command->ignore_failure;
                 u->main_pid = pid;
                 u->main_pid_external = false;
                 u->main_pid_starttime = pid_starttime(pid);
@@ -886,7 +899,7 @@ static int unit_exec_ready_handler(sd_event_source *s _unused_, int fd, uint32_t
         return 0;
 }
 
-/* Spawn the next command of a phase's chain; returns -ENOENT when exhausted. */
+/* Spawn the next command of a phase's chain; returns -ENODATA when exhausted. */
 int unit_spawn_next(Unit *u, CommandPhase phase) {
         Command *c;
         usec_t timeout;
@@ -897,7 +910,7 @@ int unit_spawn_next(Unit *u, CommandPhase phase) {
         else
                 c = u->commands[phase];
         if (!c)
-                return -ENOENT;
+                return -ENODATA;
 
         r = unit_spawn(u, c, phase, phase == PHASE_START);
         if (r < 0)
@@ -957,7 +970,7 @@ static int unit_begin_phase(Unit *u, CommandPhase phase) {
         int r;
 
         unit_set_phase_state(u, phase);
-        u->running_command = NULL; /* start from the head of the chain */
+        unit_clear_running_command(u); /* start from the head of the chain */
         r = unit_spawn_next(u, phase);
         if (r >= 0 && phase == PHASE_START && u->service_kind == SERVICE_SIMPLE)
                 return unit_start_post_or_running(u);
@@ -998,9 +1011,9 @@ static int unit_restart_handler(sd_event_source *s _unused_, uint64_t usec _unus
         u->stop_requested = false;
         unit_set_result(u, "success");
         r = unit_begin_phase(u, PHASE_CONDITION);
-        if (r == -ENOENT)
+        if (r == -ENODATA)
                 r = unit_begin_phase(u, PHASE_START_PRE);
-        if (r == -ENOENT)
+        if (r == -ENODATA)
                 r = unit_begin_phase(u, PHASE_START);
         if (r < 0)
                 unit_mark_failed(u, "resources");
@@ -1029,7 +1042,7 @@ static int unit_schedule_restart(Unit *u) {
                                           u->restart_usec, 0, unit_restart_handler, u);
 }
 
-static void unit_enter_running(Unit *u) {
+static void unit_enter_running_with_result(Unit *u, const char *job_result) {
         const char *sub = "running";
 
         if (u->main_child_source && !u->child_source) {
@@ -1039,7 +1052,7 @@ static void unit_enter_running(Unit *u) {
                 u->running_phase = PHASE_START;
         }
         u->phase = PHASE_IDLE;
-        u->running_command = NULL;
+        unit_clear_running_command(u);
         u->start_requested = false;
         u->stop_requested = false;
         unit_set_result(u, "success");
@@ -1052,7 +1065,11 @@ static void unit_enter_running(Unit *u) {
         else if (u->type == UNIT_SERVICE && u->main_pid <= 0)
                 sub = "exited";
         unit_set_state(u, UNIT_ACTIVE, sub);
-        manager_finish_job(u->manager, u, "done");
+        manager_finish_job(u->manager, u, job_result);
+}
+
+static void unit_enter_running(Unit *u) {
+        unit_enter_running_with_result(u, "done");
 }
 
 void unit_enter_running_public(Unit *u) {
@@ -1105,8 +1122,7 @@ static void unit_enter_dead(Unit *u, bool success) {
         u->main_child_source = sd_event_source_disable_unref(u->main_child_source);
         u->main_exec_fd = safe_close(u->main_exec_fd);
         u->phase = PHASE_IDLE;
-        u->running_command = NULL;
-        u->main_command = NULL;
+        unit_clear_running_command(u);
         u->start_requested = false;
         u->main_pid = 0;
         u->main_pid_starttime = 0;
@@ -1153,6 +1169,16 @@ static void unit_enter_dead(Unit *u, bool success) {
         manager_finish_job(u->manager, u, success ? "done" : "failed");
 }
 
+static void unit_finish_reload(Unit *u, const char *result) {
+        u->reload_requested = false;
+        (void) free_and_strdup(&u->reload_result, result);
+        if (u->main_pid <= 0 && !u->remain_after_exit) {
+                manager_finish_job(u->manager, u, "failed");
+                unit_enter_dead(u, streq_ptr(u->result, "success"));
+        } else
+                unit_enter_running_with_result(u, streq(result, "success") ? "done" : "failed");
+}
+
 static int unit_control_done(Unit *u, CommandPhase phase, bool success) {
         int r;
 
@@ -1173,7 +1199,7 @@ static int unit_control_done(Unit *u, CommandPhase phase, bool success) {
                         return 0;
                 }
                 r = unit_spawn_next(u, PHASE_CONDITION);
-                if (r != -ENOENT)
+                if (r != -ENODATA)
                         return r < 0 ? (unit_mark_failed(u, "resources"), r) : 0;
                 if (u->commands[PHASE_START_PRE])
                         r = unit_begin_phase(u, PHASE_START_PRE);
@@ -1188,7 +1214,7 @@ static int unit_control_done(Unit *u, CommandPhase phase, bool success) {
                         return 0;
                 }
                 r = unit_spawn_next(u, PHASE_START_PRE);
-                if (r != -ENOENT)
+                if (r != -ENODATA)
                         return r < 0 ? (unit_mark_failed(u, "resources"), r) : 0;
                 r = unit_begin_phase(u, PHASE_START);
                 if (r < 0)
@@ -1200,7 +1226,7 @@ static int unit_control_done(Unit *u, CommandPhase phase, bool success) {
                         return 0;
                 }
                 r = unit_spawn_next(u, PHASE_START_POST);
-                if (r != -ENOENT)
+                if (r != -ENODATA)
                         return r < 0 ? (unit_mark_failed(u, "resources"), r) : 0;
                 if (IN_SET(u->service_kind, SERVICE_SIMPLE, SERVICE_EXEC) && u->main_pid <= 0) {
                         bool main_success = streq_ptr(u->result, "success");
@@ -1212,19 +1238,20 @@ static int unit_control_done(Unit *u, CommandPhase phase, bool success) {
                 unit_enter_running(u);
                 return 0;
         case PHASE_RELOAD:
-                u->reload_requested = false;
-                if (!success) {
-                        unit_mark_failed(u, u->result);
-                        return 0;
+                if (success) {
+                        r = unit_spawn_next(u, phase);
+                        if (r == 0)
+                                return 0;
+                        if (r != -ENODATA) {
+                                unit_finish_reload(u, "resources");
+                                return 0;
+                        }
                 }
-                r = unit_spawn_next(u, PHASE_RELOAD);
-                if (r != -ENOENT)
-                        return r < 0 ? (unit_mark_failed(u, "resources"), r) : 0;
-                unit_enter_running(u);
+                unit_finish_reload(u, success ? "success" : u->reload_result ?: "exit-code");
                 return 0;
         case PHASE_STOP:
                 r = unit_spawn_next(u, PHASE_STOP);
-                if (r != -ENOENT)
+                if (r != -ENODATA)
                         return r < 0 ? (unit_enter_dead(u, false), r) : 0;
                 if (u->main_pid > 0) {
                         unit_enter_stop_signal(u, u->restart_after_stop ? KILL_RESTART : KILL_TERMINATE, success);
@@ -1236,7 +1263,7 @@ static int unit_control_done(Unit *u, CommandPhase phase, bool success) {
                 return 0;
         case PHASE_STOP_POST:
                 r = unit_spawn_next(u, PHASE_STOP_POST);
-                if (r != -ENOENT)
+                if (r != -ENODATA)
                         return r < 0 ? (unit_enter_dead(u, false), r) : 0;
                 unit_enter_dead(u, streq_ptr(u->result, "success"));
                 return 0;
@@ -1251,8 +1278,8 @@ void unit_child_exited(Unit *u, pid_t pid, int code, int status) {
         bool separate_main = main && pid != u->running_pid;
         bool main_during_control = separate_main && u->control_pid > 0;
         CommandPhase phase = separate_main ? PHASE_START : u->running_phase;
-        Command *command = main ? u->main_command :
-                           separate_main ? u->commands[PHASE_START] : u->running_command;
+        bool ignore_failure = main ? u->main_ignore_failure :
+                              u->running_command && u->running_command->ignore_failure;
         int r;
 
         int *exec_fd = separate_main ? &u->main_exec_fd : &u->exec_fd;
@@ -1273,8 +1300,8 @@ void unit_child_exited(Unit *u, pid_t pid, int code, int status) {
         }
         *exec_fd = safe_close(*exec_fd);
 
-        if (main || phase != PHASE_START_POST || u->main_pid > 0 ||
-            !IN_SET(u->service_kind, SERVICE_SIMPLE, SERVICE_EXEC)) {
+        if (phase != PHASE_RELOAD && (main || phase != PHASE_START_POST || u->main_pid > 0 ||
+            !IN_SET(u->service_kind, SERVICE_SIMPLE, SERVICE_EXEC))) {
                 u->exit_timestamp = now(CLOCK_REALTIME);
                 u->exit_timestamp_monotonic = now(CLOCK_MONOTONIC);
                 u->exit_code = code;
@@ -1301,11 +1328,15 @@ void unit_child_exited(Unit *u, pid_t pid, int code, int status) {
                 success = true;
                 unit_set_result(u, "success");
         }
-        if (!success && !streq_ptr(u->result, "timeout"))
+        if (phase == PHASE_RELOAD && streq_ptr(u->reload_result, "timeout"))
+                success = false;
+        else if (phase == PHASE_RELOAD && !success)
+                (void) free_and_strdup(&u->reload_result, code == CLD_EXITED ? "exit-code" : "signal");
+        else if (!success && !streq_ptr(u->result, "timeout"))
                 unit_set_result(u, code == CLD_EXITED ? "exit-code" : "signal");
         if (!success && status == 203 && code == CLD_EXITED)
                 log_warning("%s: failed to execute command.", u->name);
-        if (!success && command && command->ignore_failure) {
+        if (!success && ignore_failure) {
                 success = true;
                 unit_set_result(u, "success");
         }
@@ -1374,7 +1405,7 @@ void unit_child_exited(Unit *u, pid_t pid, int code, int status) {
                 if (u->type == UNIT_SERVICE && u->service_kind == SERVICE_ONESHOT &&
                     phase == PHASE_START && success && !u->stop_requested) {
                         r = unit_spawn_next(u, PHASE_START);
-                        if (r < 0 && r != -ENOENT) {
+                        if (r < 0 && r != -ENODATA) {
                                 unit_mark_failed(u, "resources");
                                 return;
                         }
@@ -1928,11 +1959,12 @@ static int path_dispatch_io(sd_event_source *s _unused_, int fd, uint32_t revent
                         triggered = true;
                         break;
                 }
-                if (STR_IN_SET(p->kind, "PathChanged", "PathModified") && !streq(p->path, "/")) {
-                        struct stat st;
-                        if (stat(p->path, &st) >= 0 && S_ISDIR(st.st_mode))
-                                triggered = true;
-                }
+                if (STR_IN_SET(p->kind, "PathChanged", "PathModified"))
+                        FOREACH_INOTIFY_EVENT(e, buffer, (size_t) n)
+                                if (e->wd == p->target_wd && (e->mask & path_flags(p->kind))) {
+                                        triggered = true;
+                                        break;
+                                }
         }
         if (triggered)
                 path_trigger(u);
@@ -1961,6 +1993,7 @@ static int path_arm(Unit *u) {
                 _cleanup_free_ char *copy = strdup(p->path);
                 uint32_t flags = path_flags(p->kind);
 
+                p->target_wd = -1;
                 if (!copy)
                         return -ENOMEM;
                 if (flags == 0) {
@@ -1984,14 +2017,13 @@ static int path_arm(Unit *u) {
                                 char *cut = slash + (slash == copy);
                                 tmp = *cut;
                                 *cut = 0;
-                                if (inotify_add_watch(u->path_inotify_fd, copy, f) < 0) {
+                                if (inotify_add_watch(u->path_inotify_fd, copy, f|IN_MASK_ADD) < 0) {
                                         *cut = tmp;
                                         break;
                                 }
                                 *cut = tmp;
                         } else {
-                                (void) inotify_add_watch(u->path_inotify_fd, copy, f);
-                                (void) inotify_add_watch(u->path_inotify_fd, copy, f|IN_DONT_FOLLOW);
+                                p->target_wd = inotify_add_watch(u->path_inotify_fd, copy, f|IN_MASK_ADD);
                                 break;
                         }
                 }
@@ -2037,12 +2069,11 @@ static int unit_start_now(Unit *u) {
                 return -ESHUTDOWN;
         if (u->load_state != UNIT_LOADED)
                 return -ENOENT;
-        if (u->refuse_manual_start)
-                return -ECANCELED;
         if (u->active_state == UNIT_ACTIVE || u->phase != PHASE_IDLE)
                 return 0;
 
         u->stop_requested = false;
+        u->reload_result = mfree(u->reload_result);
         u->restart_after_stop = false;
         u->start_requested = false;
         u->post_done = false;
@@ -2116,8 +2147,6 @@ static int unit_start_now(Unit *u) {
 static int unit_stop_now(Unit *u) {
         int r;
 
-        if (u->refuse_manual_stop)
-                return -ECANCELED;
         if (u->type == UNIT_TIMER && u->timer_stamp_path) {
                 /* timer_stop() in the pinned src/core/timer.c removes the
                  * stamp so a later start does not catch up again. */
@@ -2244,7 +2273,10 @@ int manager_apply_job(Manager *m, Unit *u, JobKind kind) {
                 if (!u->commands[PHASE_RELOAD])
                         return -ENOTSUP;
                 u->reload_requested = true;
-                return unit_begin_phase(u, PHASE_RELOAD);
+                u->reload_result = mfree(u->reload_result);
+                if (unit_begin_phase(u, PHASE_RELOAD) < 0)
+                        unit_finish_reload(u, "resources");
+                return 0;
 
         case JOB_RESTART:
         case JOB_TRY_RESTART:
@@ -3057,6 +3089,8 @@ int manager_reload(Manager *m) {
                 r = unit_load(u);
                 if (r < 0)
                         log_warning_errno(r, "%s: failed to reload unit: %m", u->name);
+                if (r >= 0 && u->type == UNIT_PATH && u->path_source)
+                        (void) path_arm(u);
                 u->need_daemon_reload = false;
         }
         return 0;

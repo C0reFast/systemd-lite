@@ -36,6 +36,11 @@ printf '%s\n' '[Service]' 'Type=oneshot' \
     "ExecStart=/bin/sh -c 'sleep 0.3 & exit 0'" \
     >"$units/orphan.service"
 
+printf '%s\n' '[Unit]' 'RefuseManualStart=yes' 'RefuseManualStop=yes' '[Service]' \
+    'ExecStart=/bin/sleep 300' "ExecStop=/usr/bin/touch $root/guard-stopped" >"$units/guard.service"
+printf '%s\n' '[Unit]' 'Requires=guard.service' 'After=guard.service' >"$units/guard.target"
+mkdir -p /run/systemd/system
+ln -s "$SYSTEMD_LITE_RUNTIME/systemd/private" /run/systemd/private
 "$binary" --test-mode --unit-path="$units" >"$root/daemon.log" 2>&1 &
 daemon_pid=$!
 
@@ -58,6 +63,10 @@ sleep 1
 zombies=$(ps -o stat= --ppid "$daemon_pid" | grep -c '^Z' || true)
 test "$zombies" = 0
 
+if systemctl start guard.service; then exit 1; fi
+systemctl start guard.target
+systemctl is-active --quiet guard.service
+if systemctl stop guard.service; then exit 1; fi
 # Graceful shutdown: SIGTERM stops services (sleep gets SIGTERM) and exits.
 kill -TERM "$daemon_pid"
 for _ in $(seq 1 100); do
@@ -73,4 +82,5 @@ daemon_pid=
 kill -0 "$main_pid" 2>/dev/null && { echo "service survived shutdown" >&2; exit 1; }
 grep -q 'shutting down' "$root/daemon.log"
 
+test -f "$root/guard-stopped"
 echo "m1-daemon OK"

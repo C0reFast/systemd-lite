@@ -45,7 +45,11 @@ while True:
 EOF
 chmod +x "$root/echo-server"
 
-"$binary" --test-mode --unit-path="$units" >"$root/daemon.log" 2>&1 &
+mkdir -p "$root/vendor/multi-user.target.wants"
+ln -s "$units/install-demo.service" "$root/vendor/multi-user.target.wants/install-demo.service"
+printf '%s\n' 'Alias=demo-alias.service' 'Also=companion.service' >>"$units/install-demo.service"
+printf '%s\n' '[Service]' 'ExecStart=/bin/true' '[Install]' 'WantedBy=multi-user.target' >"$units/companion.service"
+"$binary" --test-mode --unit-path="$units" --unit-path="$root/vendor" >"$root/daemon.log" 2>&1 &
 daemon_pid=$!
 for _ in $(seq 1 100); do
     [[ -S /run/systemd/private ]] && break
@@ -59,8 +63,14 @@ bc() { busctl --address="unix:path=/run/systemd/private" "$@"; }
 sc enable install-demo.service
 test -L "$units/multi-user.target.wants/install-demo.service"
 test "$(sc is-enabled install-demo.service || true)" = enabled
+test -L "$units/demo-alias.service"
+test -L "$units/multi-user.target.wants/companion.service"
 sc disable install-demo.service
 test ! -e "$units/multi-user.target.wants/install-demo.service"
+test -L "$root/vendor/multi-user.target.wants/install-demo.service"
+test ! -L "$units/demo-alias.service"
+test ! -L "$units/multi-user.target.wants/companion.service"
+rm "$root/vendor/multi-user.target.wants/install-demo.service"
 test "$(sc is-enabled install-demo.service || true)" = disabled
 
 bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 \

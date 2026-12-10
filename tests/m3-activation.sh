@@ -116,6 +116,7 @@ sc show echo.socket -p ActiveState | grep -q 'ActiveState=active'
 sc show echo.service -p ActiveState | grep -q 'ActiveState=inactive'
 sc show echo.socket -p Listen | grep -q 'Stream'
 
+sc daemon-reload
 # First connection triggers echo.service and is served on the passed fd.
 answer=$(python3 -c '
 import socket

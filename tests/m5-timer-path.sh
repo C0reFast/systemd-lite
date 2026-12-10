@@ -125,4 +125,13 @@ test "$(wc -l <"$root/ticks")" -eq "$n2"
 sc stop exists.path
 wait_state exists.path inactive
 
+touch "$root/existing-file"
+printf '%s\n' '[Path]' "PathChanged=$root/existing-file" >"$units/file.path"
+printf '%s\n' '[Service]' 'Type=oneshot' "ExecStart=/usr/bin/touch $root/file-fired" >"$units/file.service"
+sc start file.path
+touch "$root/unrelated"
+sleep .2
+test ! -e "$root/file-fired"
+echo changed >>"$root/existing-file"
+wait_for 50 "$root/file-fired"
 echo "m5-timer-path OK"

@@ -145,6 +145,7 @@ typedef struct PathSpec {
         char *path;
         bool satisfied;
         bool previous_exists;
+        int target_wd;
         struct PathSpec *next;
 } PathSpec;
 
@@ -190,6 +191,7 @@ struct Unit {
         char *default_instance;
         char *load_error;
         char *result;
+        char *reload_result;
         char *status_text;
         bool remain_after_exit;
         /* KillContext (systemd.kill(5)); no cgroup, so control-group scope is
@@ -259,9 +261,8 @@ struct Unit {
         bool sockets_set;
         Command *commands[_PHASE_MAX];
         Command *running_command;
-        Command *main_command;      /* main ExecStart= line, kept across the
-                                     * watcher handoff so a late main exit
-                                     * still sees its own "-" prefix */
+        Command *executing_chain; /* Owns a phase's old configuration across daemon-reload. */
+        bool main_ignore_failure;
         CommandPhase running_phase;
         CommandPhase pending_phase;
         UnitPhase phase;
@@ -288,6 +289,7 @@ struct Unit {
         sd_event_source *poll_source;
 
         SocketListen *listen;
+        SocketListen *bound_before_reload;
         char *socket_service;
         Unit *activated_service;   /* socket -> service triggered on connect */
         bool accept;
@@ -417,6 +419,8 @@ void manager_gc_units(Manager *m);
 int manager_environment_modify(Manager *m, char **minus, char **plus);
 Unit *unit_new(Manager *m, const char *name);
 void unit_free(Unit *u);
+void command_free(Command *c);
+void socket_listen_free(SocketListen *s);
 void unit_reset_config(Unit *u);
 int unit_make_transient(Unit *u);
 int unit_load_transient(Unit *u);

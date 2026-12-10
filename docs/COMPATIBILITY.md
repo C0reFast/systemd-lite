@@ -293,3 +293,9 @@ AlmaLinux 10 客户端。静态链接同时用 `ldd` 和 ELF 动态段检查验�
 | Manager.SetEnvironment 与 unit 环境 | execve 收到的环境中每个变量名唯一，unit 赋值覆盖 manager 同名变量 | m12-jobs-credentials |
 | socket 激活 | 每个监听 FD 对应一个来源 socket unit 名；2 和 17 个端点均完整传递 | m3-activation |
 | 公共总线的管理操作 | 普通用户可查询系统管理器属性，系统管理写请求受发送者权限检查；用户可管理自己的 user scope | container-bus |
+| daemon-reload | 活动 socket 保留监听 FD 和等待连接，运行中命令保留启动时的 `-` 前缀语义 | m3-activation、m1-service |
+| ExecReload | 重载命令失败时作业报告失败，仍在运行的服务保持 active，ReloadResult 记录原因 | m1-service |
+| RefuseManualStart、RefuseManualStop | 手动请求受限，依赖可以拉起服务，管理器关机时执行 ExecStop | m1-daemon |
+| DisableUnitFiles | 仅清理选定配置层里的启用链接，包括别名和 Also 指定的伴随 unit，保留发行版链接 | m6-install |
+| PathChanged | 写入并关闭已有普通文件可触发服务 | m5-timer-path |
+| EnvironmentFile | 缺少必需文件会阻止命令执行，带 `-` 前缀的文件可以缺失 | m1-service |

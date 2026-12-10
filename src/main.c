@@ -189,6 +189,9 @@ static int run_cli(Manager *m, const char *verb, char **units, char **properties
                                 log_error("Unit %s not found.", *name);
                                 return -ENOENT;
                         }
+                        if ((u->refuse_manual_start && STR_IN_SET(verb, "start", "restart", "try-restart")) ||
+                            (u->refuse_manual_stop && STR_IN_SET(verb, "stop", "restart", "try-restart")))
+                                return -EPERM;
                         if (streq(verb, "start"))
                                 r = manager_start_unit(m, u, true);
                         else if (streq(verb, "stop"))

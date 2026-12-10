@@ -229,6 +229,7 @@ PROP_GETTER(unit_prop_active_state, unit_active_state_to_string(u->active_state)
 PROP_GETTER(unit_prop_sub_state, u->substate)
 PROP_GETTER(unit_prop_fragment_path, u->fragment_path)
 PROP_GETTER(unit_prop_result, u->result)
+PROP_GETTER(unit_prop_reload_result, u->reload_result ?: "success")
 PROP_GETTER(unit_prop_status_text, u->status_text)
 PROP_GETTER(unit_prop_pid_file, u->pid_file)
 PROP_GETTER(unit_prop_working_directory, u->working_directory)
@@ -941,7 +942,9 @@ static int unit_prop_const_s(sd_bus *bus _unused_, const char *path _unused_, co
                 v = "default";
         else if (streq(property, "Timestamping"))
                 v = "off";
-        else if (streq(property, "Result") || streq(property, "ReloadResult") ||
+        else if (streq(property, "ReloadResult"))
+                v = ((Unit*) userdata)->reload_result ?: "success";
+        else if (streq(property, "Result") ||
                  streq(property, "CleanResult") || streq(property, "LiveMountResult")) {
                 Unit *u = ASSERT_PTR(userdata);
                 v = u->result ?: "success";
@@ -2996,7 +2999,7 @@ static const sd_bus_vtable bus_service_vtable[] = {
         UNIT_PROP("StatusBusError", "s", unit_prop_empty_s, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
         UNIT_PROP("StatusVarlinkError", "s", unit_prop_empty_s, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
         UNIT_PROP("Result", "s", unit_prop_result, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
-        UNIT_PROP("ReloadResult", "s", unit_prop_result, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+        UNIT_PROP("ReloadResult", "s", unit_prop_reload_result, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
         UNIT_PROP("CleanResult", "s", unit_prop_const_s, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
         UNIT_PROP("LiveMountResult", "s", unit_prop_const_s, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
         UNIT_PROP("USBFunctionDescriptors", "s", unit_prop_empty_s, SD_BUS_VTABLE_PROPERTY_CONST),
@@ -3900,7 +3903,7 @@ void bus_unit_send_change(Unit *u) {
                                                       "ActiveState", "SubState", NULL);
         if (u->type == UNIT_SERVICE) {
                 static const char *const service_props[] = {
-                        "Result", "ExecMainStatus", "ExecMainCode", "ExecMainPID", "MainPID",
+                        "Result", "ReloadResult", "ExecMainStatus", "ExecMainCode", "ExecMainPID", "MainPID",
                         "ExecMainExitTimestamp", "ExecMainExitTimestampMonotonic",
                         "InactiveEnterTimestamp", "InactiveEnterTimestampMonotonic",
                         "ActiveEnterTimestamp", "ActiveEnterTimestampMonotonic",

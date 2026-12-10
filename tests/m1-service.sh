@@ -189,4 +189,23 @@ wait_state hooks.service inactive
 test -f "$root/stopped"
 sc stop hooks.service
 
+printf '%s\n' '[Service]' 'ExecStart=/bin/sleep 300' 'ExecReload=/bin/false' >"$units/bad-reload.service"
+printf '%s\n' '[Service]' "ExecStart=-/bin/sh -c 'while test ! -e $root/finish; do sleep .1; done; exit 7'" >"$units/ignore.service"
+printf '%s\n' '[Service]' 'Type=oneshot' "EnvironmentFile=$root/missing" "ExecStart=/usr/bin/touch $root/ran" >"$units/env.service"
+sc start bad-reload.service ignore.service
+pid=$(sc show bad-reload.service -p MainPID --value)
+if sc reload bad-reload.service; then exit 1; fi
+wait_state bad-reload.service active
+test "$(sc show bad-reload.service -p MainPID --value)" = "$pid"
+test "$(sc show bad-reload.service -p ReloadResult --value)" = exit-code
+sc daemon-reload
+touch "$root/finish"
+wait_state ignore.service inactive
+test "$(sc show ignore.service -p Result --value)" = success
+if sc start env.service; then exit 1; fi
+test ! -e "$root/ran"
+sed -i 's|EnvironmentFile=|EnvironmentFile=-|' "$units/env.service"
+sc daemon-reload
+sc start env.service
+test -f "$root/ran"
 echo "m1-service OK"

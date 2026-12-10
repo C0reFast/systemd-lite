@@ -20,6 +20,7 @@
 #include "mkdir.h"
 #include "path-util.h"
 #include "stat-util.h"
+#include "set.h"
 #include "string-util.h"
 #include "strv.h"
 #include "unit-def.h"
@@ -27,7 +28,7 @@
 #include "user-util-lite.h"
 #include "unit-name.h"
 
-static void command_free(Command *c) {
+void command_free(Command *c) {
         while (c) {
                 Command *next = c->next;
                 free(c->path);
@@ -46,7 +47,7 @@ static void dependency_free(Dependency *d) {
         }
 }
 
-static void socket_listen_free(SocketListen *s) {
+void socket_listen_free(SocketListen *s) {
         while (s) {
                 SocketListen *next = s->next;
                 free(s->kind);
@@ -109,6 +110,9 @@ void unit_free(Unit *u) {
         free(u->default_instance);
         free(u->load_error);
         free(u->result);
+        free(u->reload_result);
+        command_free(u->executing_chain);
+        socket_listen_free(u->bound_before_reload);
         free(u->status_text);
         dependency_free(u->dependencies);
         free(u->pid_file);
@@ -237,13 +241,8 @@ void unit_reset_config(Unit *u) {
         u->default_instance = mfree(u->default_instance);
         u->sockets = strv_free(u->sockets);
         u->sockets_set = false;
-        /* The command chains are about to be freed; a running process must
-         * not keep a cursor into them (use-after-free when its SIGCHLD
-         * arrives after a reload, e.g. enable -> manager_reload while a
-         * oneshot is still running). Upstream rebuilds units from
-         * serialization and likewise resumes from the head of the chain. */
-        u->running_command = NULL;
-        u->main_command = NULL;
+        if (u->running_command && !u->executing_chain)
+                u->executing_chain = TAKE_PTR(u->commands[u->running_phase]);
         for (CommandPhase p = 0; p < _PHASE_MAX; p++) {
                 command_free(u->commands[p]);
                 u->commands[p] = NULL;
@@ -277,7 +276,9 @@ void unit_reset_config(Unit *u) {
         u->path_directory_mode = 0755;
         u->socket_service = mfree(u->socket_service);
         u->activated_service = NULL;
-        /* Listen specs are re-parsed; close any previously opened fds. */
+        /* Keep the live endpoints and their accept queues until the next stop. */
+        if (u->type == UNIT_SOCKET && u->active_state == UNIT_ACTIVE && !u->bound_before_reload)
+                u->bound_before_reload = TAKE_PTR(u->listen);
         socket_listen_free(u->listen);
         u->listen = NULL;
         timer_spec_free(u->timers);
@@ -781,11 +782,14 @@ char *manager_unit_config_path(Manager *m, bool runtime) {
         return strdup(m->unit_paths[0]);
 }
 
-static int enable_one_unit(Manager *m, Unit *u, const char *config, bool force,
+static int enable_one_unit(Manager *m, Unit *u, const char *config, bool force, Set **visited,
                            bool *install_info, UnitFileChange **changes, size_t *n) {
         _cleanup_free_ char *source = NULL;
         int r;
 
+        r = set_put_strdup(visited, u->name);
+        if (r <= 0)
+                return r;
         if (u->load_state == UNIT_MASKED)
                 return -ERFKILL;
         if (u->load_state != UNIT_LOADED)
@@ -856,7 +860,7 @@ static int enable_one_unit(Manager *m, Unit *u, const char *config, bool force,
                 Unit *other = manager_load_unit(m, *also);
                 if (!other)
                         return -EINVAL;
-                r = enable_one_unit(m, other, config, force, install_info, changes, n);
+                r = enable_one_unit(m, other, config, force, visited, install_info, changes, n);
                 if (r < 0)
                         return r;
         }
@@ -866,6 +870,7 @@ static int enable_one_unit(Manager *m, Unit *u, const char *config, bool force,
 int manager_enable_unit_files(Manager *m, char **files, bool runtime, bool force,
                               bool *ret_install_info, UnitFileChange **ret_changes, size_t *ret_n) {
         _cleanup_free_ char *config = NULL;
+        _cleanup_set_free_ Set *visited = NULL;
         UnitFileChange *changes = NULL;
         size_t n = 0;
         bool install_info = false;
@@ -896,7 +901,7 @@ int manager_enable_unit_files(Manager *m, char **files, bool runtime, bool force
                         if (!u)
                                 return -EINVAL;
                 }
-                r = enable_one_unit(m, u, config, force, &install_info, &changes, &n);
+                r = enable_one_unit(m, u, config, force, &visited, &install_info, &changes, &n);
                 if (r < 0)
                         goto fail;
         }
@@ -909,13 +914,75 @@ fail:
         return r;
 }
 
+/* Only remove links in the selected installation layer. Other search paths
+ * supply fragments and vendor defaults, even if they are writable. */
+static int remove_install_links(Unit *u, const char *dir, bool dependency_dir,
+                                UnitFileChange **changes, size_t *n) {
+        _cleanup_closedir_ DIR *d = NULL;
+        int r;
+
+        d = opendir(dir);
+        if (!d)
+                return errno == ENOENT ? 0 : -errno;
+        FOREACH_DIRENT(de, d, return -errno) {
+                _cleanup_free_ char *path = path_join(dir, de->d_name);
+                if (!path)
+                        return -ENOMEM;
+                if (!dependency_dir && STRPTR_IN_SET(strrchr(de->d_name, '.'), ".wants", ".requires")) {
+                        struct stat st;
+                        if (fstatat(dirfd(d), de->d_name, &st, AT_SYMLINK_NOFOLLOW) < 0)
+                                return -errno;
+                        if (S_ISDIR(st.st_mode)) {
+                                r = remove_install_links(u, path, true, changes, n);
+                                if (r < 0)
+                                        return r;
+                        }
+                        continue;
+                }
+                if (!unit_name_is_valid(de->d_name, UNIT_NAME_ANY) || is_symlink(path) <= 0)
+                        continue;
+                if (!(dependency_dir && streq(de->d_name, u->name)) &&
+                    !(u->fragment_path && u->load_state != UNIT_MASKED &&
+                      link_points_to_unit(path, u->fragment_path)))
+                        continue;
+                if (unlink(path) < 0)
+                        return -errno;
+                r = unit_file_change_add(changes, n, "unlink", path, NULL);
+                if (r < 0)
+                        return r;
+        }
+        return 0;
+}
+
+static int disable_one_unit(Manager *m, Unit *u, const char *config, Set **visited,
+                            bool *install_info, UnitFileChange **changes, size_t *n) {
+        int r = set_put_strdup(visited, u->name);
+        if (r <= 0)
+                return r;
+
+        *install_info |= unit_has_install_info(u);
+        STRV_FOREACH(name, u->also) {
+                Unit *other = manager_load_unit(m, *name);
+                if (!other)
+                        return -EINVAL;
+                r = disable_one_unit(m, other, config, visited, install_info, changes, n);
+                if (r < 0)
+                        return r;
+        }
+        return remove_install_links(u, config, false, changes, n);
+}
+
 int manager_disable_unit_files(Manager *m, char **files, bool runtime,
                                bool *ret_install_info, UnitFileChange **ret_changes, size_t *ret_n) {
+        _cleanup_free_ char *config = manager_unit_config_path(m, runtime);
+        _cleanup_set_free_ Set *visited = NULL;
         UnitFileChange *changes = NULL;
         size_t n = 0;
         bool install_info = false;
         int r;
 
+        if (!config)
+                return -ENOMEM;
         STRV_FOREACH(file, files) {
                 _cleanup_free_ char *base = NULL;
                 Unit *u;
@@ -927,58 +994,9 @@ int manager_disable_unit_files(Manager *m, char **files, bool runtime,
                         r = -EINVAL;
                         goto fail;
                 }
-                if (!strv_isempty(u->aliases) || !strv_isempty(u->wanted_by) ||
-                    !strv_isempty(u->required_by) || !strv_isempty(u->also))
-                        install_info = true;
-                STRV_FOREACH(dir, m->unit_paths) {
-                        bool is_runtime = path_startswith(*dir, "/run") ||
-                                          (m->user_mode && path_startswith(*dir, m->runtime_root));
-                        _cleanup_closedir_ DIR *d = NULL;
-                        if (runtime != is_runtime)
-                                continue;
-                        d = opendir(*dir);
-                        if (!d)
-                                continue;
-                        FOREACH_DIRENT(de, d, break) {
-                                _cleanup_free_ char *path = path_join(*dir, de->d_name);
-                                const char *suffix = strrchr(de->d_name, '.');
-                                if (!path)
-                                        return -ENOMEM;
-                                if (streq(de->d_name, u->name) && u->fragment_path &&
-                                    link_points_to_unit(path, u->fragment_path)) {
-                                        if (unlink(path) < 0 && errno != ENOENT) {
-                                                r = -errno;
-                                                goto fail;
-                                        }
-                                        r = unit_file_change_add(&changes, &n, "unlink", path, NULL);
-                                        if (r < 0)
-                                                goto fail;
-                                }
-                                if (!STRPTR_IN_SET(suffix, ".wants", ".requires"))
-                                        continue;
-                                _cleanup_closedir_ DIR *wants = opendir(path);
-                                if (!wants)
-                                        continue;
-                                FOREACH_DIRENT(we, wants, break) {
-                                        _cleanup_free_ char *link = NULL;
-                                        if (!unit_name_is_valid(we->d_name, UNIT_NAME_ANY))
-                                                continue;
-                                        link = path_join(path, we->d_name);
-                                        if (!link)
-                                                return -ENOMEM;
-                                        if (streq(we->d_name, u->name) ||
-                                            (u->fragment_path && link_points_to_unit(link, u->fragment_path))) {
-                                                if (unlink(link) < 0 && errno != ENOENT) {
-                                                        r = -errno;
-                                                        goto fail;
-                                                }
-                                                r = unit_file_change_add(&changes, &n, "unlink", link, NULL);
-                                                if (r < 0)
-                                                        goto fail;
-                                        }
-                                }
-                        }
-                }
+                r = disable_one_unit(m, u, config, &visited, &install_info, &changes, &n);
+                if (r < 0)
+                        goto fail;
         }
         *ret_changes = changes;
         *ret_n = n;
