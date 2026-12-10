@@ -9,7 +9,7 @@
   never let a test touch or interfere with the host environment.
 - Stable container test method (use this for every full verification):
   `ninja -C build && bash tests/container-all.sh`. It runs the whole
-  acceptance suite (13 black-box scripts + static-linking on AlmaLinux 9 and
+  acceptance suite (14 black-box scripts + static-linking on AlmaLinux 9 and
   10, PID 1 cold boot, distro system-bus boot, unprivileged USER image,
   client version matrix) inside containers. Rules that make it stable:
   - Docker is preferred (`tests/container-lib.sh` picks docker, else rootless

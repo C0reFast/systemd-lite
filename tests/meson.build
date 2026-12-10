@@ -80,3 +80,9 @@ test('m10-kill',
      args: systemd_lite,
      suite: 'black-box',
      timeout: 120)
+
+test('m11-restart',
+     find_program('m11-restart.sh'),
+     args: systemd_lite,
+     suite: 'black-box',
+     timeout: 120)

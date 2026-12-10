@@ -260,6 +260,7 @@ struct Unit {
         pid_t control_pid;
         pid_t running_pid;
         bool main_pid_external;
+        uint64_t main_pid_starttime; /* /proc stat field 22, pid-recycle guard */
         int exec_fd;
         int exit_code;
         int exit_status;
@@ -379,6 +380,7 @@ void unit_file_changes_free(UnitFileChange *changes, size_t n);
 char *manager_unit_config_path(Manager *m, bool runtime);
 int manager_save_state(Manager *m);
 int manager_restore_state(Manager *m);
+int manager_coldplug(Manager *m);
 int manager_run_daemon(Manager *m);
 int manager_setup_notify(Manager *m);
 bool manager_has_pending_work(Manager *m);

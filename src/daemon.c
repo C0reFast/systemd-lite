@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -174,7 +175,25 @@ int manager_run_daemon(Manager *m) {
         Unit *target;
         int r;
 
+        /* One manager per runtime scope: a second instance would unlink and
+         * re-bind the private/notify sockets and the listening fds, leaving
+         * clients talking to whichever bound last while the other manager
+         * owns the services (the "half-dead bus" after a botched restart).
+         * The lock lives in the state dir and is released by the kernel when
+         * the holder dies, so a crash never leaves a stale lock. */
+        _cleanup_free_ char *lock_path = path_join(m->state_path, "lock");
+        if (!lock_path)
+                return log_oom();
+        _cleanup_close_ int lock_fd = open(lock_path, O_RDWR|O_CREAT|O_CLOEXEC, 0600);
+        if (lock_fd < 0)
+                return log_error_errno(errno, "Failed to open manager lock %s: %m", lock_path);
+        if (flock(lock_fd, LOCK_EX|LOCK_NB) < 0)
+                return log_error_errno(errno, "Another manager already runs for %s: %m", m->runtime_root);
+
+        /* Only the daemon adopts persisted state: a separate CLI process
+         * must not re-bind sockets or rewrite state files. */
         (void) manager_restore_state(m);
+        (void) manager_coldplug(m);
 
         if (!m->user_mode) {
                 r = manager_setup_machine_id();
