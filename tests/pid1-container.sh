@@ -7,7 +7,8 @@ source "$(dirname "$0")/container-lib.sh"
 binary=$(realpath "${1:?}")
 image=$(sl_ctr_image "${2:-almalinux:10}")
 inner=$(mktemp)
-trap 'rm -f "$inner"' EXIT
+name="sl-pid1-test-$$"
+trap '"$SL_CTR_NAME" rm -f "$name" >/dev/null 2>&1 || true; rm -f "$inner"' EXIT
 cat >"$inner" <<'INNER'
 #!/bin/bash
 set -euo pipefail
@@ -28,11 +29,28 @@ ln -sf multi-user.target /etc/systemd/system/default.target
   sleep 0.5
   z=$(awk '$4==1 && $3=="Z"' /proc/[0-9]*/stat 2>/dev/null | wc -l)
   test "$z" = 0
+  # Leave a start request waiting behind an activating notify service.
+  printf '%s\n' '[Service]' 'Type=notify' 'ExecStart=/bin/sleep 300' >/etc/systemd/system/blocker.service
+  printf '%s\n' '[Unit]' 'Requires=blocker.service' 'After=blocker.service' \
+      '[Service]' 'ExecStart=/usr/bin/touch /tmp/unwanted' >/etc/systemd/system/waiting.service
+  systemctl --no-block start waiting.service
+  for _ in $(seq 50); do
+      [[ "$(systemctl show blocker.service -p ActiveState --value)" == activating ]] && break
+      sleep .1
+  done
+  test "$(systemctl show blocker.service -p ActiveState --value)" = activating
+  test "$(systemctl show waiting.service -p ActiveState --value)" = inactive
   echo PID1-CHECKS-OK
   kill -TERM 1
 ) &
 exec /sl
 INNER
 chmod +x "$inner"
-"${SL_CTR[@]}" --rm --pull=never -v "$binary:/sl:ro" -v "$inner:/init:ro" "$image" /init 2>&1 |
-    grep -vE 'level=warning|outside systemd-lite|Unknown key|audit log'
+"${SL_CTR[@]}" -d --name "$name" --pull=never --network=none -v "$binary:/sl:ro" -v "$inner:/init:ro" "$image" /init >/dev/null
+rc=$(timeout 30 "$SL_CTR_NAME" wait "$name") || { "$SL_CTR_NAME" logs "$name" >&2; exit 1; }
+test "$rc" = 0
+"$SL_CTR_NAME" logs "$name" 2>&1 | grep 'PID1-CHECKS-OK'
+if "$SL_CTR_NAME" cp "$name:/tmp/unwanted" - >/dev/null 2>&1; then
+    echo "PID 1 dispatched a waiting start during shutdown" >&2
+    exit 1
+fi

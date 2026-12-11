@@ -169,6 +169,19 @@ int sockaddr_listen_parse(SocketAddress *a, const char *s) {
         return 0;
 }
 
+/* A datagram probe never queues a stream connection on a live listener.
+ * A different socket type gives EPROTOTYPE, a live datagram socket accepts
+ * the connect, and a stale filesystem socket gives ECONNREFUSED. */
+static bool socket_path_is_stale(const SocketAddress *a, const char *path) {
+        struct stat before, after;
+        if (lstat(path, &before) < 0 || !S_ISSOCK(before.st_mode))
+                return false;
+        _cleanup_close_ int probe = socket(AF_UNIX, SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK, 0);
+        if (probe < 0 || connect(probe, &a->sockaddr.sa, a->size) >= 0 || errno != ECONNREFUSED)
+                return false;
+        return lstat(path, &after) >= 0 && before.st_dev == after.st_dev && before.st_ino == after.st_ino;
+}
+
 int sockaddr_listen_open(const SocketAddress *a, int flags, int backlog,
                          mode_t directory_mode, mode_t socket_mode) {
         _cleanup_close_ int fd = -EBADF;
@@ -198,8 +211,7 @@ int sockaddr_listen_open(const SocketAddress *a, int flags, int backlog,
 
                 WITH_UMASK(~socket_mode) {
                         r = RET_NERRNO(bind(fd, &a->sockaddr.sa, a->size));
-                        if (r == -EADDRINUSE) {
-                                /* Unlink and try again */
+                        if (r == -EADDRINUSE && socket_path_is_stale(a, p)) {
                                 if (unlink(p) < 0)
                                         return r;
                                 r = RET_NERRNO(bind(fd, &a->sockaddr.sa, a->size));

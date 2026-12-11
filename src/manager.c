@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <inttypes.h>
+#include <linux/net.h>
 #include <pwd.h>
 #include <signal.h>
 #include <stdio.h>
@@ -83,7 +84,39 @@ static int socket_listen_type(const char *kind) {
         return -EOPNOTSUPP; /* ListenFIFO and friends are not supported */
 }
 
-static int socket_open_fds(Unit *u) {
+/* After a manager crash an adopted service may still own the listening
+ * queue. Match the Unix endpoint to a socket fd in that process before
+ * deferring the bind. A busy path alone is not evidence of ownership. */
+static bool service_holds_unix_socket(Unit *service, const char *path, int type) {
+        if (!service || !service->main_pid_external || service->main_pid <= 0 || path[0] != '/')
+                return false;
+
+        _cleanup_fclose_ FILE *table = fopen("/proc/net/unix", "re");
+        _cleanup_closedir_ DIR *fds = opendir(procfs_file_alloca(service->main_pid, "fd"));
+        _cleanup_free_ char *line = NULL;
+        size_t allocated = 0;
+        if (!table || !fds)
+                return false;
+        while (getline(&line, &allocated, table) >= 0) {
+                unsigned flags, socket_type;
+                unsigned long long inode;
+                int offset = 0;
+
+                if (sscanf(line, "%*s %*x %*x %x %x %*x %llu %n", &flags, &socket_type, &inode, &offset) != 3 ||
+                    socket_type != (unsigned) type || (type != SOCK_DGRAM && !(flags & __SO_ACCEPTCON)) ||
+                    !streq(truncate_nl(line + offset), path))
+                        continue;
+                rewinddir(fds);
+                FOREACH_DIRENT(de, fds, return false) {
+                        struct stat st;
+                        if (fstatat(dirfd(fds), de->d_name, &st, 0) >= 0 && S_ISSOCK(st.st_mode) && st.st_ino == inode)
+                                return true;
+                }
+        }
+        return false;
+}
+
+static int socket_open_fds(Unit *u, Unit *adopted) {
         int r;
 
         for (SocketListen *s = u->bound_before_reload ?: u->listen; s; s = s->next) {
@@ -103,6 +136,10 @@ static int socket_open_fds(Unit *u) {
                 a.type = type;
                 s->fd = sockaddr_listen_open(&a, SOCK_CLOEXEC|SOCK_NONBLOCK,
                                              u->backlog ?: SOMAXCONN, 0755, u->socket_mode);
+                if (s->fd == -EADDRINUSE && service_holds_unix_socket(adopted, s->address, type)) {
+                        u->socket_bind_deferred = true;
+                        continue;
+                }
                 if (s->fd < 0)
                         return log_error_errno(s->fd, "%s: failed to listen on %s: %m", u->name, s->address);
 
@@ -151,8 +188,21 @@ static void socket_close_fds(Unit *u) {
                         s->fd = safe_close(s->fd);
                 }
         }
+        u->socket_bind_deferred = false;
         socket_listen_free(u->bound_before_reload);
         u->bound_before_reload = NULL;
+}
+
+static int socket_rebind_deferred(Unit *socket_unit) {
+        if (!socket_unit->socket_bind_deferred)
+                return 0;
+        socket_unit->socket_bind_deferred = false;
+        int r = socket_open_fds(socket_unit, NULL);
+        if (r < 0) {
+                socket_close_fds(socket_unit);
+                unit_mark_failed(socket_unit, "resources");
+        }
+        return r;
 }
 
 static Unit *socket_service_unit(Unit *u) {
@@ -208,6 +258,8 @@ static void socket_service_notify(Unit *service) {
                         unit_set_state(u, UNIT_ACTIVE, "running");
                 } else if (IN_SET(service->active_state, UNIT_INACTIVE, UNIT_FAILED) &&
                            service->phase == PHASE_IDLE && !service->start_requested) {
+                        if (socket_rebind_deferred(u) < 0)
+                                continue;
                         u->socket_triggered = false;
                         socket_watch_fds(u, true);
                         unit_set_state(u, UNIT_ACTIVE, "listening");
@@ -227,6 +279,9 @@ static int unit_collect_socket_fds(Unit *u, int **ret_fds, char ***ret_names, si
                 if (!streq_ptr(other->socket_service, u->name) &&
                     !(u->sockets_set && strv_contains(u->sockets, other->name)))
                         continue;
+                int r = socket_rebind_deferred(other);
+                if (r < 0)
+                        return r;
                 for (SocketListen *s = other->bound_before_reload ?: other->listen; s; s = s->next) {
                         if (s->fd < 0)
                                 continue;
@@ -1024,13 +1079,8 @@ static int unit_restart_handler(sd_event_source *s _unused_, uint64_t usec _unus
 
         u->timeout_source = sd_event_source_disable_unref(u->timeout_source);
         u->n_restarts++;
-        u->stop_requested = false;
-        unit_set_result(u, "success");
-        r = unit_begin_phase(u, PHASE_CONDITION);
-        if (r == -ENODATA)
-                r = unit_begin_phase(u, PHASE_START_PRE);
-        if (r == -ENODATA)
-                r = unit_begin_phase(u, PHASE_START);
+        u->phase = PHASE_IDLE;
+        r = unit_start_now(u);
         if (r < 0)
                 unit_mark_failed(u, "resources");
         return 0;
@@ -1164,7 +1214,7 @@ static void unit_enter_dead(Unit *u, bool success) {
                 path_disarm(u);
 
         bool start_after_stop = u->job && u->job->start_after_stop;
-        if (!start_after_stop && !u->stop_requested && restart_policy_matches(u, success)) {
+        if (!start_after_stop && !u->stop_requested && !streq_ptr(u->result, "condition") && restart_policy_matches(u, success)) {
                 (void) unit_schedule_restart(u);
                 return;
         }
@@ -2012,13 +2062,7 @@ static int path_arm(Unit *u) {
                         log_warning("%s: unsupported %s=, ignoring.", u->name, p->kind);
                         continue;
                 }
-                if (streq(p->kind, "PathExistsGlob")) {
-                        _cleanup_free_ char *dir = NULL;
-                        if (path_extract_directory(p->path, &dir) >= 0)
-                                (void) inotify_add_watch(u->path_inotify_fd, dir, IN_CREATE|IN_MOVED_TO|IN_DELETE|IN_MOVE_SELF);
-                        continue;
-                }
-                if (u->path_make_directory && !streq(p->kind, "PathExists"))
+                if (u->path_make_directory && !STR_IN_SET(p->kind, "PathExists", "PathExistsGlob"))
                         (void) mkdir_parents(p->path, u->path_directory_mode);
 
                 /* Watch the target plus every existing ancestor. */
@@ -2040,6 +2084,14 @@ static int path_arm(Unit *u) {
                         }
                 }
         }
+
+        /* Close the check/watch race when several missing components appear
+         * during setup and no further filesystem event follows. */
+        for (PathSpec *p = u->paths; p; p = p->next)
+                if (streq(p->kind, "PathExistsGlob") && path_spec_good(u, p, true)) {
+                        path_trigger(u);
+                        return 0;
+                }
 
         r = sd_event_add_io(m->event, &u->path_source, u->path_inotify_fd, EPOLLIN, path_dispatch_io, u);
         if (r < 0)
@@ -2112,7 +2164,7 @@ static int unit_start_now(Unit *u) {
                 return 0;
         }
         if (u->type == UNIT_SOCKET) {
-                r = socket_open_fds(u);
+                r = socket_open_fds(u, NULL);
                 if (r < 0) {
                         socket_close_fds(u);
                         return r;
@@ -2226,15 +2278,10 @@ int unit_stop_now_public(Unit *u) {
         return unit_stop_now(u);
 }
 
-static void mark_start_closure(Unit *u, Set **seen) {
-        if (set_contains(*seen, u->name))
-                return;
-        if (set_put_strdup(seen, u->name) < 0)
-                return;
-        if (u->active_state != UNIT_ACTIVE) {
-                u->start_requested = true;
-                u->start_dependency_failed = false;
-        }
+static int collect_start_closure(Unit *u, Set **closure) {
+        int r = set_ensure_put(closure, NULL, u);
+        if (r <= 0)
+                return r;
 
         for (Dependency *d = u->dependencies; d; d = d->next) {
                 Unit *other;
@@ -2246,12 +2293,67 @@ static void mark_start_closure(Unit *u, Set **seen) {
                                 log_warning("%s: required dependency %s is not loadable.", u->name, d->name);
                         continue;
                 }
-                mark_start_closure(other, seen);
+                r = collect_start_closure(other, closure);
+                if (r < 0)
+                        return r;
         }
+        return 0;
+}
+
+static bool unit_has_ordering_before(Unit *first, Unit *second) {
+        for (Dependency *d = first->dependencies; d; d = d->next)
+                if (d->kind == DEP_BEFORE && manager_get_unit(first->manager, d->name) == second)
+                        return true;
+        for (Dependency *d = second->dependencies; d; d = d->next)
+                if (d->kind == DEP_AFTER && manager_get_unit(second->manager, d->name) == first)
+                        return true;
+        return false;
+}
+
+/* Check the combined ordering graph before changing any pending request.
+ * An already running activation no longer waits for its predecessors. */
+static int visit_start_order(Unit *u, Set *closure, Set **visiting, Set **done) {
+        if (u->active_state == UNIT_ACTIVE || u->phase != PHASE_IDLE ||
+            (!u->start_requested && !set_contains(closure, u)) || set_contains(*done, u))
+                return 0;
+        int r = set_ensure_put(visiting, NULL, u);
+        if (r <= 0)
+                return r < 0 ? r : -ELOOP;
+
+        for (Unit *other = u->manager->units; other; other = other->next)
+                if (unit_has_ordering_before(other, u)) {
+                        r = visit_start_order(other, closure, visiting, done);
+                        if (r < 0)
+                                return r;
+                }
+        set_remove(*visiting, u);
+        return set_ensure_put(done, NULL, u);
+}
+
+static int request_start_closure(Unit *root) {
+        _cleanup_set_free_ Set *closure = NULL, *visiting = NULL, *done = NULL;
+        Unit *u;
+        int r = collect_start_closure(root, &closure);
+        if (r < 0)
+                return r;
+        SET_FOREACH(u, closure) {
+                r = visit_start_order(u, closure, &visiting, &done);
+                if (r < 0)
+                        return log_warning_errno(r, "%s: cannot order start transaction: %m", root->name);
+        }
+        SET_FOREACH(u, closure)
+                if (u->active_state != UNIT_ACTIVE) {
+                        u->start_requested = true;
+                        u->start_dependency_failed = false;
+                }
+        return 0;
 }
 
 int manager_apply_job(Manager *m, Unit *u, JobKind kind) {
-        Set *seen = NULL;
+        int r;
+
+        if (m->shutting_down && kind != JOB_STOP)
+                return -ESHUTDOWN;
 
         switch (kind) {
         case JOB_STOP:
@@ -2306,8 +2408,9 @@ int manager_apply_job(Manager *m, Unit *u, JobKind kind) {
         if (u->load_state != UNIT_LOADED)
                 return -ENOENT;
 
-        mark_start_closure(u, &seen);
-        seen = set_free(seen);
+        r = request_start_closure(u);
+        if (r < 0)
+                return r;
 
         /* An already-settled unit completes its start job immediately
          * (upstream job_install: a start on an active unit is a no-op that
@@ -2427,16 +2530,6 @@ static bool unit_ordering_ready(Unit *u) {
         return true;
 }
 
-static bool unit_has_ordering_before(Unit *first, Unit *second) {
-        for (Dependency *d = first->dependencies; d; d = d->next)
-                if (d->kind == DEP_BEFORE && manager_get_unit(first->manager, d->name) == second)
-                        return true;
-        for (Dependency *d = second->dependencies; d; d = d->next)
-                if (d->kind == DEP_AFTER && manager_get_unit(second->manager, d->name) == first)
-                        return true;
-        return false;
-}
-
 static bool unit_start_pending(Unit *u) {
         if (!u->start_requested || u->load_state != UNIT_LOADED ||
             u->phase != PHASE_IDLE || u->main_pid > 0 || u->control_pid > 0 ||
@@ -2545,8 +2638,8 @@ static bool unit_may_gc(Unit *u) {
                 return false;
 
         for (Unit *other = u->manager->units; other; other = other->next) {
-                if (other == u || other->job || other->start_requested ||
-                    other->phase != PHASE_IDLE || other->main_pid > 0 || other->control_pid > 0)
+                if (other == u || (!other->job && !unit_is_busy(other) &&
+                                   IN_SET(other->active_state, UNIT_INACTIVE, UNIT_FAILED)))
                         continue;
                 for (Dependency *d = other->dependencies; d; d = d->next)
                         if (IN_SET(d->kind, DEP_REQUIRES, DEP_WANTS, DEP_BINDS_TO, DEP_PART_OF) &&
@@ -3015,7 +3108,7 @@ int manager_coldplug(Manager *m) {
                 }
                 switch (u->type) {
                 case UNIT_SOCKET: {
-                        int r = socket_open_fds(u);
+                        int r = socket_open_fds(u, manager_get_unit(m, u->socket_service ?: ""));
                         if (r < 0) {
                                 log_warning_errno(r, "%s: failed to re-bind listening sockets, resetting: %m", u->name);
                                 socket_close_fds(u);
@@ -3100,9 +3193,14 @@ int manager_reload(Manager *m) {
 
 void manager_request_shutdown(Manager *m) {
         m->shutting_down = true;
-        for (Unit *u = m->units; u; u = u->next)
+        for (Unit *u = m->units; u; u = u->next) {
+                u->start_requested = false;
+                u->restart_after_stop = false;
+                if (u->job && u->job->kind != JOB_STOP)
+                        manager_finish_job(m, u, "canceled");
                 if (!IN_SET(u->active_state, UNIT_INACTIVE, UNIT_FAILED) || u->main_pid > 0)
                         (void) unit_stop_now(u);
+        }
         /* The daemon loop keeps pumping until all stop jobs settle; do not
          * run the event loop re-entrantly from a signal callback here. */
 }

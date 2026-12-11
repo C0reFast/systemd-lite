@@ -270,9 +270,42 @@ sc stop demo.service
 wait_state demo.service inactive
 sc start demo.service
 wait_state demo.service active
+for entry in manager job; do
+    path=$(bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartUnit ss pend.service replace | cut -d'"' -f2)
+    wait_state pend.service activating
+    if [[ $entry == manager ]]; then
+        bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager CancelJob u "${path##*/}"
+    else
+        bc call org.freedesktop.systemd1 "$path" org.freedesktop.systemd1.Job Cancel
+    fi
+    sc stop pend.service
+done
 sleep 0.3
 kill "$(cat "$root/monitor.pid")" 2>/dev/null || true
 grep -q 'PropertiesChanged' "$root/monitor"
 grep -q 'ActiveState' "$root/monitor"
 
+test "$(grep -c '"canceled"' "$root/monitor")" -eq 2
+# A closed direct connection releases its sd-bus allocations.
+rss() { awk '/^VmRSS:/ {print $2}' "/proc/$daemon_pid/status"; }
+before=$(rss)
+# Bus clients expect the Hello reply before any other message, even when
+# another client is generating job and property signals during the handshake.
+(
+    for _ in $(seq 30); do
+        sc stop demo.service
+        sc start demo.service
+    done
+) &
+churn=$!
+for _ in $(seq 150); do bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager ListJobs >/dev/null; done
+wait "$churn"
+test "$(( $(rss) - before ))" -lt 4096
+
+printf '%s\n' '[Unit]' 'Requires=b.target' 'After=b.target' >"$units/a.target"
+printf '%s\n' '[Unit]' 'After=a.target' >"$units/b.target"
+rc=0
+timeout 4 systemctl start a.target || rc=$?
+test "$rc" -ne 0 && test "$rc" -ne 124 || exit 1
+test "$(sc show a.target -p ActiveState --value)" = inactive
 echo "m2-dbus OK"

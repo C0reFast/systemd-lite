@@ -152,6 +152,18 @@ if [[ $late_ok != 1 ]]; then
     exit 1
 fi
 
+printf '%s\n' '[Unit]' "ConditionPathExists=$root/gate" '[Service]' 'Restart=always' 'RestartSec=100ms' \
+    "ExecStart=/bin/sh -c 'echo run >>$root/condition-runs; rm -f $root/gate'" >"$units/gated.service"
+timeout 5 systemctl start gated.service
+sleep .5
+test ! -e "$root/condition-runs"
+test "$(sc show gated.service -p NRestarts --value)" = 0
+touch "$root/gate"
+sc start gated.service
+wait_for 50 "$root/condition-runs"
+sleep .6
+wait_state gated.service inactive
+test "$(wc -l <"$root/condition-runs")" = 1
 sc start slow.service || true
 wait_state slow.service failed
 sc show slow.service -p Result | grep -q 'Result=timeout'

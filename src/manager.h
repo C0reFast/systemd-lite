@@ -216,6 +216,7 @@ struct Unit {
         bool reload_requested;
         bool restart_after_stop;
         bool socket_triggered;
+        bool socket_bind_deferred;
         bool post_done;
         bool transient;              /* created via StartTransientUnit, no fragment on disk */
         bool collect_inactive_or_failed; /* CollectMode=inactive-or-failed */

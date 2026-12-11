@@ -35,6 +35,21 @@ wait_for 'test "$(/sl show default.target -p ActiveState 2>/dev/null)" = ActiveS
 /sl show dbus.socket -p LoadState | grep -q 'LoadState=loaded'
 # A system-scope unit must NOT be visible.
 /sl show systemd-journald.service -p LoadState | grep -q 'LoadState=not-found'
+mkdir -p "$HOME/.config/systemd/user"
+printf '%s\n' '[Service]' 'ExecStart=/bin/sleep 60' 'Restart=on-failure' 'RestartSec=100ms' >"$HOME/.config/systemd/user/owned.service"
+/sl daemon-reload
+/sl start owned.service
+private="unix:path=$HOME/.local/state/systemd-lite/runtime/systemd/private"
+prop() {
+    busctl --address="$private" get-property org.freedesktop.systemd1 \
+        /org/freedesktop/systemd1/unit/owned_2eservice org.freedesktop.systemd1.Service "$1"
+}
+read -r _ pid <<<"$(prop MainPID)"
+test "$pid" -gt 1
+test "$(awk '{print $4}' "/proc/$pid/stat")" = 1
+kill -KILL "$pid"
+wait_for '[[ "$(prop NRestarts)" = "u 1" ]]'
+/sl stop owned.service
 echo CONTAINER-USER-FALLBACK-OK
 kill -TERM 1
 CHECKS

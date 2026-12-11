@@ -162,4 +162,31 @@ for count in 2 17; do
     sc start "many$count.socket"
     sc start "many$count.service"
 done
+printf '%s\n' '[Socket]' "ListenStream=$root/occupied" >"$units/occupied.socket"
+printf '%s\n' '[Service]' 'ExecStart=/bin/true' >"$units/occupied.service"
+echo keep >"$root/occupied"
+if sc start occupied.socket; then exit 1; fi
+test "$(cat "$root/occupied")" = keep
+rm "$root/occupied"
+python3 - "$root/occupied" <<'PYTHON' &
+import socket, sys
+with socket.socket(socket.AF_UNIX) as listener:
+    listener.bind(sys.argv[1])
+    listener.listen()
+    conn, _ = listener.accept()
+    conn.sendall(b'original')
+PYTHON
+listener=$!
+wait_for 50 "$root/occupied"
+if sc start occupied.socket; then exit 1; fi
+python3 - "$root/occupied" <<'PYTHON'
+import socket, sys
+with socket.socket(socket.AF_UNIX) as client:
+    client.settimeout(2)
+    client.connect(sys.argv[1])
+    assert client.recv(8) == b'original'
+PYTHON
+wait "$listener"
+sc start occupied.socket
+wait_state occupied.socket active
 echo "m3-activation OK"

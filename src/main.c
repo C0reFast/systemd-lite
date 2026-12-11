@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include "alloc-util.h"
+#include "bus-internal.h"
 #include "format-util.h"
 #include "dirent-util.h"
 #include "fd-util.h"
@@ -138,8 +139,87 @@ static int cli_list_unit_files(Manager *m) {
         return 0;
 }
 
+/* Direct peers receive JobRemoved on the same connection as the method
+ * reply, including jobs completed before the caller begins waiting. */
+static int cli_wait_job(sd_bus *bus, const char *job) {
+        for (;;) {
+                _cleanup_(sd_bus_message_unrefp) sd_bus_message *message = NULL;
+                const char *path, *result;
+                int r = sd_bus_process(bus, &message);
+                if (r < 0)
+                        return r;
+                if (r == 0) {
+                        r = sd_bus_wait(bus, UINT64_MAX);
+                        if (r < 0)
+                                return r;
+                        continue;
+                }
+                if (!message || !sd_bus_message_is_signal(message, "org.freedesktop.systemd1.Manager", "JobRemoved"))
+                        continue;
+                r = sd_bus_message_read(message, "uoss", NULL, &path, NULL, &result);
+                if (r < 0)
+                        return r;
+                if (streq(path, job))
+                        return streq(result, "done") ? 0 : -EIO;
+        }
+}
+
+static int cli_user_control(Manager *m, const char *verb, char **units) {
+        static const char *const methods[][2] = {
+                { "start", "StartUnit" }, { "stop", "StopUnit" }, { "restart", "RestartUnit" },
+                { "try-restart", "TryRestartUnit" }, { "reload", "ReloadUnit" }, { "daemon-reload", "Reload" },
+        };
+        const char *method = NULL;
+        for (size_t i = 0; i < ELEMENTSOF(methods); i++)
+                if (streq(verb, methods[i][0]))
+                        method = methods[i][1];
+        if (!method)
+                return -EINVAL;
+
+        _cleanup_(sd_bus_close_unrefp) sd_bus *bus = NULL;
+        _cleanup_(sd_bus_error_free) sd_bus_error error = SD_BUS_ERROR_NULL;
+        _cleanup_free_ char *escaped = bus_address_escape(m->runtime_root);
+        _cleanup_free_ char *addr = escaped ? strjoin("unix:path=", escaped, "/systemd/private") : NULL;
+        if (!addr)
+                return -ENOMEM;
+        int r = sd_bus_new(&bus);
+        if (r < 0)
+                return r;
+        r = sd_bus_set_address(bus, addr);
+        if (r < 0)
+                return r;
+        r = sd_bus_start(bus);
+        if (r < 0)
+                return r;
+        const char *dest = "org.freedesktop.systemd1", *path = "/org/freedesktop/systemd1",
+                   *iface = "org.freedesktop.systemd1.Manager";
+        if (streq(method, "Reload"))
+                return sd_bus_call_method(bus, dest, path, iface, method, &error, NULL, NULL);
+        if (strv_isempty(units))
+                return -EINVAL;
+        STRV_FOREACH(name, units) {
+                _cleanup_(sd_bus_message_unrefp) sd_bus_message *reply = NULL;
+                const char *job;
+                r = sd_bus_call_method(bus, dest, path, iface, method, &error, &reply, "ss", *name, "replace");
+                if (r < 0)
+                        return log_error_errno(r, "%s %s: %s", verb, *name, error.message ?: strerror(-r));
+                r = sd_bus_message_read(reply, "o", &job);
+                if (r < 0)
+                        return r;
+                r = cli_wait_job(bus, job);
+                if (r < 0)
+                        return r;
+        }
+        return 0;
+}
+
 static int run_cli(Manager *m, const char *verb, char **units, char **properties, bool daemon) {
         int r;
+
+        if (m->user_mode && !STR_IN_SET(verb, "show", "status", "list-units", "list-unit-files")) {
+                r = cli_user_control(m, verb, units);
+                return r < 0 ? log_error_errno(r, "User manager %s failed: %m", verb) : 0;
+        }
 
         /* A separate CLI process only reads persisted state; it must not
          * waitpid() the live daemon's children. Only the daemon drives jobs. */

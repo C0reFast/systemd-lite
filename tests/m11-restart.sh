@@ -90,6 +90,7 @@ wait_state demo.service active
 
 # --- restart 2: manager SIGKILLed, service survives (adoption) --------------
 svc_pid=$(sc show demo.service -p MainPID --value)
+socket_id=$(stat -c '%d:%i' "$root/bus")
 kill -KILL "$daemon_pid"; wait "$daemon_pid" 2>/dev/null || true; daemon_pid=
 start_manager
 wait_state demo.socket active
@@ -98,6 +99,18 @@ wait_state demo.socket active
 sc show demo.service -p ActiveState | grep -q 'ActiveState=active'
 test "$(sc show demo.service -p MainPID --value)" = "$svc_pid"
 sc show demo.socket -p SubState | grep -q 'SubState=running'
+
+# Keep the original listening queue reachable during adoption. Once the
+# surviving service exits, the manager must listen and activate again.
+test "$(stat -c '%d:%i' "$root/bus")" = "$socket_id"
+timeout 8 systemctl stop demo.service
+sc show demo.socket -p SubState | grep -q 'SubState=listening'
+: >"$root/fds"
+connect_bus
+wait_file "$root/fds"
+test "$(cat "$root/fds")" = 1
+wait_state demo.service active
+svc_pid=$(sc show demo.service -p MainPID --value)
 
 # --- restart 3: stale state with a recycled pid must not fake active --------
 stop_manager

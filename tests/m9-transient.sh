@@ -412,4 +412,15 @@ if busctl --no-pager call org.freedesktop.DBus /org/freedesktop/DBus \
 fi
 grep -q "is masked" "$root/journal.log"
 
+systemd-run --unit=pinned.service --collect /bin/sleep 60
+printf '%s\n' '[Unit]' 'Wants=pinned.service' '[Service]' 'ExecStart=/bin/sleep 60' >"$units/holder.service"
+sc start holder.service
+sc stop pinned.service
+test "$(sc show pinned.service -p Transient --value)" = yes
+sc stop holder.service
+for _ in $(seq 50); do
+    [[ "$(sc show pinned.service -p LoadState --value)" == not-found ]] && break
+    sleep .1
+done
+test "$(sc show pinned.service -p LoadState --value)" = not-found
 echo "m9-transient OK"

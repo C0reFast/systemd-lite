@@ -22,5 +22,5 @@ systemd_lite = executable('systemd-lite',
         dependencies: vendor_dep.as_system('system'),
         override_options: ['werror=true'],
         c_args: ['-include', meson.current_build_dir() / '../config.h'],
-        link_args: ['-static', '-Wl,--gc-sections', '-Wl,--fatal-warnings'] + lookup_wrap_args,
+        link_args: ['-static', '-Wl,--gc-sections', '-Wl,--emit-relocs', '-Wl,--fatal-warnings'] + lookup_wrap_args,
         install: true)

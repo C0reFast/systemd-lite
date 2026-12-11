@@ -147,4 +147,10 @@ sleep .2
 test ! -e "$root/file-fired"
 echo changed >>"$root/existing-file"
 wait_for 50 "$root/file-fired"
+printf '%s\n' '[Path]' "PathExistsGlob=$root/later/deeper/*.ready" >"$units/glob.path"
+printf '%s\n' '[Service]' 'Type=oneshot' 'RemainAfterExit=yes' "ExecStart=/usr/bin/touch $root/glob-fired" >"$units/glob.service"
+sc start glob.path
+mkdir -p "$root/later/deeper"
+touch "$root/later/deeper/a.ready"
+wait_for 50 "$root/glob-fired"
 echo "m5-timer-path OK"

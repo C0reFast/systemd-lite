@@ -52,16 +52,21 @@
 #include "user-util.h"
 #include "user-util-lite.h"
 
+typedef struct PrivatePeer {
+        sd_bus *bus;
+        uint64_t id;
+        bool received_method;
+} PrivatePeer;
+
 typedef struct BusContext {
         Manager *manager;
         int private_fd;
         sd_event_source *private_source;
         sd_bus *api_bus;             /* client connection to dbus-broker */
-        sd_bus **connections;        /* accepted private connections */
+        PrivatePeer *connections;        /* accepted private connections */
         size_t n_connections;
         sd_bus_track *subscribed;
         uint64_t next_peer_id;       /* synthetic unique names for Hello */
-        uint64_t *peer_ids;          /* per-connection Hello id (parallel to connections) */
         struct PeerWatch *peers;     /* per-connection disconnect callbacks */
         sd_event_source *api_reconnect;
 } BusContext;
@@ -92,6 +97,17 @@ static int bus_driver_filter(sd_bus_message *message, void *userdata, sd_bus_err
 
         if (!sd_bus_message_is_method_call(message, NULL, NULL))
                 return 0;
+        PrivatePeer *peer = NULL;
+        for (size_t i = 0; i < c->n_connections; i++)
+                if (c->connections[i].bus == bus) {
+                        peer = &c->connections[i];
+                        break;
+                }
+        if (!peer)
+                return 0;
+        /* A bus client requires Hello's reply as its first message. Direct
+         * systemctl clients skip Hello and begin with an ordinary method. */
+        peer->received_method = true;
         if (streq_ptr(iface, "org.freedesktop.DBus.Monitoring") &&
             streq_ptr(member, "BecomeMonitor")) {
                 /* busctl monitor: on a direct connection every message is
@@ -100,19 +116,10 @@ static int bus_driver_filter(sd_bus_message *message, void *userdata, sd_bus_err
                  * sends this when a connection becomes a monitor), so emit
                  * it here after the method reply. */
                 _cleanup_free_ char *unique = NULL;
-                size_t idx = SIZE_MAX;
                 r = sd_bus_message_skip(message, "asu");
                 if (r < 0)
                         return r;
-                for (size_t i = 0; i < c->n_connections; i++)
-                        if (c->connections[i] == bus) {
-                                idx = i;
-                                break;
-                        }
-                if (idx == SIZE_MAX)
-                        return sd_bus_error_setf(error, SD_BUS_ERROR_FAILED,
-                                                 "BecomeMonitor on unknown connection.");
-                if (asprintf(&unique, ":1.%llu", (unsigned long long) c->peer_ids[idx]) < 0)
+                if (asprintf(&unique, ":1.%llu", (unsigned long long) peer->id) < 0)
                         return -ENOMEM;
                 r = sd_bus_reply_method_return(message, NULL);
                 if (r < 0)
@@ -126,11 +133,7 @@ static int bus_driver_filter(sd_bus_message *message, void *userdata, sd_bus_err
         if (streq_ptr(member, "Hello")) {
                 _cleanup_free_ char *name = NULL;
                 uint64_t id = c->next_peer_id++;
-                for (size_t i = 0; i < c->n_connections; i++)
-                        if (c->connections[i] == bus) {
-                                c->peer_ids[i] = id;
-                                break;
-                        }
+                peer->id = id;
                 if (asprintf(&name, ":1.%llu", (unsigned long long) id) < 0)
                         return -ENOMEM;
                 return sd_bus_reply_method_return(message, "s", name);
@@ -2651,7 +2654,7 @@ static int method_cancel_job(sd_bus_message *message, void *userdata, sd_bus_err
                 return r;
         for (Job *j = m->jobs; j; j = j->next)
                 if (j->id == id && !j->finished) {
-                        manager_finish_job(m, j->unit, "cancelled");
+                        manager_finish_job(m, j->unit, "canceled");
                         return sd_bus_reply_method_return(message, NULL);
                 }
         return sd_bus_error_setf(error, BUS_ERROR_NO_SUCH_JOB, "Job %u not found.", id);
@@ -2816,7 +2819,7 @@ static int job_prop_state(sd_bus *bus _unused_, const char *path _unused_, const
 static int job_method_cancel(sd_bus_message *message, void *userdata, sd_bus_error *error _unused_) {
         Job *j = ASSERT_PTR(userdata);
         if (!j->finished)
-                manager_finish_job(j->manager, j->unit, "cancelled");
+                manager_finish_job(j->manager, j->unit, "canceled");
         return sd_bus_reply_method_return(message, NULL);
 }
 
@@ -3386,7 +3389,7 @@ sd_bus *bus_context_sender_bus(Manager *m, sd_bus_message *message) {
         if (bus == c->api_bus)
                 return bus;
         for (size_t i = 0; i < c->n_connections; i++)
-                if (c->connections[i] == bus)
+                if (c->connections[i].bus == bus)
                         return bus;
         return NULL;
 }
@@ -3585,6 +3588,20 @@ static int bus_setup_vtables(BusContext *c, sd_bus *bus) {
         return 0;
 }
 
+static int private_disconnected(sd_bus_message *message, void *userdata, sd_bus_error *error _unused_) {
+        BusContext *c = userdata;
+        sd_bus *bus = sd_bus_message_get_bus(message);
+
+        for (size_t i = 0; i < c->n_connections; i++)
+                if (c->connections[i].bus == bus) {
+                        size_t last = --c->n_connections;
+                        c->connections[i] = c->connections[last];
+                        sd_bus_unref(bus);
+                        break;
+                }
+        return 0; /* let the unit-reference disconnect handlers run too */
+}
+
 static int bus_on_connection(sd_event_source *s _unused_, int fd, uint32_t revents _unused_, void *userdata) {
         BusContext *c = ASSERT_PTR(userdata);
         _cleanup_(sd_bus_close_unrefp) sd_bus *bus = NULL;
@@ -3640,12 +3657,13 @@ static int bus_on_connection(sd_event_source *s _unused_, int fd, uint32_t reven
         if (r < 0)
                 return 0;
 
+        r = sd_bus_match_signal(bus, NULL, "org.freedesktop.DBus.Local", "/org/freedesktop/DBus/Local",
+                                "org.freedesktop.DBus.Local", "Disconnected", private_disconnected, c);
+        if (r < 0)
+                return 0;
         if (!GREEDY_REALLOC(c->connections, c->n_connections + 1))
                 return 0;
-        if (!GREEDY_REALLOC(c->peer_ids, c->n_connections + 1))
-                return 0;
-        c->peer_ids[c->n_connections] = 0;
-        c->connections[c->n_connections++] = TAKE_PTR(bus);
+        c->connections[c->n_connections++] = (PrivatePeer) { .bus = TAKE_PTR(bus) };
         return 0;
 }
 
@@ -3840,9 +3858,8 @@ void bus_context_free(Manager *m) {
         }
         sd_event_source_disable_unref(c->api_reconnect);
         for (size_t i = 0; i < c->n_connections; i++)
-                sd_bus_close_unref(c->connections[i]);
+                sd_bus_close_unref(c->connections[i].bus);
         free(c->connections);
-        free(c->peer_ids);
         sd_bus_track_unref(c->subscribed);
         sd_bus_close_unref(c->api_bus);
         sd_event_source_disable_unref(c->private_source);
@@ -3858,16 +3875,26 @@ void bus_context_free(Manager *m) {
 
 /* --- signals --------------------------------------------------------------------- */
 
+static sd_bus *next_signal_peer(BusContext *c, size_t *index) {
+        while (*index < c->n_connections) {
+                PrivatePeer *peer = &c->connections[(*index)++];
+                if (peer->received_method)
+                        return peer->bus;
+        }
+        return NULL;
+}
+
 static void bus_emit_all(Manager *m, const char *path, const char *interface,
                          const char *member, const char *types, ...) {
         BusContext *c = m->bus;
+        sd_bus *bus;
         if (!c)
                 return;
 
-        for (size_t i = 0; i < c->n_connections; i++) {
+        for (size_t i = 0; (bus = next_signal_peer(c, &i)); ) {
                 va_list ap;
                 va_start(ap, types);
-                (void) sd_bus_emit_signalv(c->connections[i], path, interface, member, types, ap);
+                (void) sd_bus_emit_signalv(bus, path, interface, member, types, ap);
                 va_end(ap);
         }
         if (c->api_bus) {
@@ -3880,6 +3907,7 @@ static void bus_emit_all(Manager *m, const char *path, const char *interface,
 
 void bus_unit_send_change(Unit *u) {
         BusContext *c = u->manager->bus;
+        sd_bus *bus;
         if (!c)
                 return;
 
@@ -3893,8 +3921,8 @@ void bus_unit_send_change(Unit *u) {
 
         /* systemctl status / systemd-run --wait watch these: the unit result
          * and main exit status must travel with the state change. */
-        for (size_t i = 0; i < c->n_connections; i++)
-                (void) sd_bus_emit_properties_changed(c->connections[i], u->bus_path,
+        for (size_t i = 0; (bus = next_signal_peer(c, &i)); )
+                (void) sd_bus_emit_properties_changed(bus, u->bus_path,
                                                       "org.freedesktop.systemd1.Unit",
                                                       "ActiveState", "SubState", NULL);
         if (api)
@@ -3912,16 +3940,16 @@ void bus_unit_send_change(Unit *u) {
                 };
                 /* Job lives on the Unit interface, not Service. */
                 static const char *const unit_extra_props[] = { "Job", NULL };
-                for (size_t i = 0; i < c->n_connections; i++)
-                        (void) sd_bus_emit_properties_changed_strv(c->connections[i], u->bus_path,
+                for (size_t i = 0; (bus = next_signal_peer(c, &i)); )
+                        (void) sd_bus_emit_properties_changed_strv(bus, u->bus_path,
                                                                    "org.freedesktop.systemd1.Service",
                                                                    (char**) service_props);
                 if (api)
                         (void) sd_bus_emit_properties_changed_strv(c->api_bus, u->bus_path,
                                                                    "org.freedesktop.systemd1.Service",
                                                                    (char**) service_props);
-                for (size_t i = 0; i < c->n_connections; i++)
-                        (void) sd_bus_emit_properties_changed_strv(c->connections[i], u->bus_path,
+                for (size_t i = 0; (bus = next_signal_peer(c, &i)); )
+                        (void) sd_bus_emit_properties_changed_strv(bus, u->bus_path,
                                                                    "org.freedesktop.systemd1.Unit",
                                                                    (char**) unit_extra_props);
                 if (api)
@@ -3938,11 +3966,12 @@ void bus_unit_new(Unit *u) {
 
 void bus_unit_removed(Unit *u) {
         BusContext *c = u->manager->bus;
+        sd_bus *bus;
 
         bus_unit_release_refs(u);
         if (c) {
-                for (size_t i = 0; i < c->n_connections; i++)
-                        (void) sd_bus_emit_object_removed(c->connections[i], u->bus_path);
+                for (size_t i = 0; (bus = next_signal_peer(c, &i)); )
+                        (void) sd_bus_emit_object_removed(bus, u->bus_path);
                 if (c->api_bus)
                         (void) sd_bus_emit_object_removed(c->api_bus, u->bus_path);
         }
