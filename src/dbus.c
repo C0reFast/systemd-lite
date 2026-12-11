@@ -1384,13 +1384,17 @@ static int unit_method_try_restart(sd_bus_message *message, void *userdata, sd_b
         return unit_method_start_generic(message, userdata, JOB_TRY_RESTART, error);
 }
 
-static int unit_method_reset_failed(sd_bus_message *message, void *userdata, sd_bus_error *error _unused_) {
-        Unit *u = ASSERT_PTR(userdata);
-
+static void unit_reset_failed(Unit *u) {
+        u->n_restarts = 0;
+        u->restart_window_start = 0;
         if (u->active_state == UNIT_FAILED) {
                 unit_set_result(u, "success");
                 unit_set_state(u, UNIT_INACTIVE, "dead");
         }
+}
+
+static int unit_method_reset_failed(sd_bus_message *message, void *userdata, sd_bus_error *error _unused_) {
+        unit_reset_failed(ASSERT_PTR(userdata));
         return sd_bus_reply_method_return(message, NULL);
 }
 
@@ -1570,7 +1574,9 @@ static int method_list_units_generic(
                 return r;
         for (Unit *u = m->units; u; u = u->next) {
                 if (!strv_isempty(states) &&
-                    !strv_contains(states, unit_active_state_to_string(u->active_state)))
+                    !strv_contains(states, unit_active_state_to_string(u->active_state)) &&
+                    !strv_contains(states, unit_load_state_to_string(u->load_state)) &&
+                    !strv_contains(states, u->substate))
                         continue;
                 if (!strv_isempty(patterns)) {
                         bool match = false;
@@ -1658,7 +1664,7 @@ static int method_list_unit_files_generic(
                         _cleanup_free_ char *state = NULL, *full = NULL;
                         Unit *u;
 
-                        if (!unit_name_is_valid(de->d_name, UNIT_NAME_PLAIN|UNIT_NAME_TEMPLATE))
+                        if (!unit_name_is_valid(de->d_name, UNIT_NAME_ANY))
                                 continue;
                         if (set_contains(seen, de->d_name))
                                 continue;
@@ -2860,10 +2866,7 @@ static int method_reset_failed(sd_bus_message *message, void *userdata, sd_bus_e
         Manager *m = ASSERT_PTR(userdata);
 
         for (Unit *u = m->units; u; u = u->next)
-                if (u->active_state == UNIT_FAILED) {
-                        unit_set_result(u, "success");
-                        unit_set_state(u, UNIT_INACTIVE, "dead");
-                }
+                unit_reset_failed(u);
         return sd_bus_reply_method_return(message, NULL);
 }
 
@@ -4371,9 +4374,8 @@ static void bus_name_acquired(Unit *u) {
                 return;
         u->bus_name_owned = true;
         if (u->type == UNIT_SERVICE && u->service_kind == SERVICE_DBUS &&
-            u->active_state == UNIT_ACTIVATING && u->main_pid > 0) {
-                u->timeout_source = sd_event_source_disable_unref(u->timeout_source);
-                unit_enter_running(u);
+            u->phase == PHASE_MAIN && u->main_pid > 0) {
+                unit_start_post_or_running(u);
         }
 }
 

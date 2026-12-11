@@ -93,3 +93,9 @@ test('m12-jobs-credentials',
      args: [container_test, systemd_lite, 'm12-jobs-credentials'],
      suite: 'black-box',
      timeout: 120)
+
+test('m13-lifecycle',
+     bash,
+     args: [container_test, systemd_lite, 'm13-lifecycle'],
+     suite: 'black-box',
+     timeout: 120)

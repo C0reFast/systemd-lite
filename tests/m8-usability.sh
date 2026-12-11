@@ -214,10 +214,11 @@ time.sleep(300)
 EOF
 printf '%s\n' '[Service]' 'Type=dbus' 'BusName=org.example.SlOsd' 'TimeoutStartSec=10' \
     "ExecStart=/usr/bin/python3 $root/name-owner.py org.example.SlOsd 0.5" \
+    "ExecStartPost=/usr/bin/touch $root/osd-post" \
     >"$units/osd.service"
 printf '%s\n' '[Unit]' 'After=osd.service' 'Requires=osd.service' \
     '[Service]' 'Type=oneshot' 'RemainAfterExit=yes' \
-    "ExecStart=/bin/sh -c 'busctl --no-pager list | grep -q org.example.SlOsd && printf ready >$root/osd-dep.ran'" \
+    "ExecStart=/bin/sh -c 'test -e $root/osd-post && busctl --no-pager list | grep -q org.example.SlOsd && printf ready >$root/osd-dep.ran'" \
     >"$units/osd-dep.service"
 # BusName= never appears: the start must time out, not hang or succeed.
 printf '%s\n' '[Service]' 'Type=dbus' 'BusName=org.example.SlNever' 'TimeoutStartSec=1' \

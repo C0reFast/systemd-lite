@@ -77,6 +77,8 @@ void manager_finish_job(Manager *m, Unit *u, const char *result) {
 
         if (!j || j->finished)
                 return;
+        if (streq(result, "canceled") && u->phase == PHASE_IDLE)
+                u->start_requested = false;
         /* Run the start phase under the original job ID and JobType. */
         if (u->restart_after_stop) {
                 u->restart_after_stop = false;

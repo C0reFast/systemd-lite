@@ -265,6 +265,10 @@ void unit_reset_config(Unit *u) {
         u->timer_random_usec = 0;
         u->path_make_directory = false;
         u->path_directory_mode = 0755;
+        u->accept = false;
+        u->socket_mode = 0666;
+        u->backlog = SOMAXCONN;
+        u->remove_on_stop = false;
         u->socket_service = mfree(u->socket_service);
         u->activated_service = NULL;
         /* Keep the live endpoints and their accept queues until the next stop. */

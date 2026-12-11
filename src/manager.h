@@ -299,6 +299,7 @@ struct Unit {
         usec_t exit_timestamp_monotonic;
         usec_t active_enter_timestamp;
         usec_t inactive_enter_timestamp;
+        usec_t inactive_enter_monotonic;
         sd_event_source *child_source;
         sd_event_source *main_child_source;
         sd_event_source *timeout_source;
@@ -382,7 +383,7 @@ void manager_dispatch_jobs(Manager *m);
 void manager_request_shutdown(Manager *m);
 void unit_set_state(Unit *u, UnitActiveState active, const char *substate);
 void unit_set_result(Unit *u, const char *result);
-void unit_enter_running(Unit *u);
+void unit_start_post_or_running(Unit *u);
 int unit_stop_now(Unit *u);
 int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process);
 void unit_child_exited(Unit *u, pid_t pid, int code, int status);
