@@ -153,4 +153,49 @@ sc start glob.path
 mkdir -p "$root/later/deeper"
 touch "$root/later/deeper/a.ready"
 wait_for 50 "$root/glob-fired"
+
+# Drop-ins can reset triggers across directive types and install a replacement.
+mkdir -p "$units/reset.timer.d" "$units/reset.path.d"
+printf '%s\n' '[Timer]' 'OnCalendar=daily' 'OnBootSec=1h' >"$units/reset.timer"
+printf '%s\n' '[Timer]' 'OnActiveSec=' 'OnActiveSec=100ms' >"$units/reset.timer.d/override.conf"
+printf '%s\n' '[Path]' "PathExists=$root/already-there" >"$units/reset.path"
+printf '%s\n' '[Path]' 'DirectoryNotEmpty=' "PathExists=$root/%p.ready" >"$units/reset.path.d/override.conf"
+touch "$root/already-there"
+printf '%s\n' '[Service]' 'Type=oneshot' 'RemainAfterExit=yes' 'ExecStart=/bin/true' >"$units/reset.service"
+sc start reset.timer
+wait_state reset.service active
+property() {
+    local object_path
+    object_path=$(busctl --address=unix:path=/run/systemd/private call org.freedesktop.systemd1 \
+        /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager GetUnit s "$1" | cut -d'"' -f2)
+    busctl --address=unix:path=/run/systemd/private get-property org.freedesktop.systemd1 "$object_path" \
+        "org.freedesktop.systemd1.$2" "$3"
+}
+test "$(property reset.timer Timer TimersCalendar)" = 'a(sst) 0'
+[[ $(property reset.timer Timer TimersMonotonic) == 'a(stt) 1 '* ]]
+sc stop reset.timer reset.service
+sc start reset.path
+test "$(property reset.path Path Paths)" = "a(ss) 1 \"PathExists\" \"$root/reset.ready\""
+test "$(sc show reset.service -p ActiveState --value)" = inactive
+touch "$root/reset.ready"
+wait_state reset.service active
+
+# PathModified must fire on a write while the writer still holds the file open.
+touch "$root/open-file"
+printf '%s\n' '[Path]' "PathModified=$root/open-file" >"$units/write.path"
+printf '%s\n' '[Service]' 'Type=oneshot' 'RemainAfterExit=yes' 'ExecStart=/bin/true' >"$units/write.service"
+sc start write.path
+test "$(sc show write.service -p ActiveState --value)" = inactive
+exec 3>>"$root/open-file"
+echo modified >&3
+wait_state write.service active
+exec 3>&-
+
+# With no future elapses, RemainAfterElapse=no releases the one-shot timer.
+printf '%s\n' '[Timer]' 'OnActiveSec=100ms' 'AccuracySec=1ms' 'RemainAfterElapse=no' >"$units/once.timer"
+printf '%s\n' '[Service]' 'Type=oneshot' "ExecStart=/usr/bin/touch $root/once-fired" >"$units/once.service"
+sc start once.timer
+wait_for 50 "$root/once-fired"
+wait_state once.timer inactive
+
 echo "m5-timer-path OK"

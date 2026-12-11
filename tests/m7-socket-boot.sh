@@ -20,6 +20,9 @@ units="$root/units"
 mkdir -p "$units" "$root/journal"
 
 printf '%s\n' '[Socket]' \
+    "ListenDatagram=$root/obsolete-dgram" \
+    "ListenStream=$root/obsolete-stream" \
+    'ListenFIFO=' \
     "ListenDatagram=$root/journal/socket" \
     "ListenStream=$root/journal/stdout" \
     'Service=demo.service' \
@@ -64,6 +67,8 @@ test "$(cat "$root/fds")" = 3 || {
     sc show demo.service journal.socket journal-dev-log.socket -p ActiveState -p SubState >&2
     exit 1
 }
+test ! -e "$root/obsolete-dgram"
+test ! -e "$root/obsolete-stream"
 # READY=1 is asynchronous: the fds file appears before the notify datagram
 # is dispatched, so wait for the state instead of sampling it once.
 for _ in $(seq 1 100); do

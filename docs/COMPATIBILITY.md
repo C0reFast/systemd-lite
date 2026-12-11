@@ -21,11 +21,15 @@ cgroup、命名空间、挂载、设备管理、网络配置、主机时钟/主�
 
 说明符与环境变量展开遵循 systemd.exec(5)/systemd.service(5)：
 `Environment=`、`WorkingDirectory=`、Exec* 命令行及依赖名、`Sockets=`、
-`Listen*=` 在加载时展开 `%` 说明符（支持 `%n %p %N %i %j %t %h %U %G`，
+`Listen*=` 及 [Path] 的监视路径在加载时展开 `%` 说明符（支持 `%n %p %N %i %j %t %h %U %G`，
 `%%` 转义为 `%`）；无法解析的说明符按设置项警告并忽略。`Environment=` 与
 `EnvironmentFile=` 中的 `$VAR` 保持字面量，`$VAR`/`${VAR}` 展开只发生在
 Exec* 命令行参数上；可执行路径的 `:` 前缀禁用整条命令行的变量展开，
 `@` 前缀设置独立 argv[0]。`show -p Environment` 报告展开后的赋值。
+
+在 socket、timer 或 path 单元中，给任一监听地址、触发时间或监视路径指令
+赋空值，会清空该单元此前配置的同类列表，包含其他指令名添加的条目。
+后续赋值会建立新列表，drop-in 也可据此替换主文件的配置。
 
 用户 scope 下管理器按 systemd.exec(5) "Environment Variables Set or
 Propagated by the Service Manager" 传播 `XDG_RUNTIME_DIR`，并按自身

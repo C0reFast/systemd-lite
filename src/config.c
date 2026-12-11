@@ -501,8 +501,11 @@ static int parse_socket_listen(const char *unit, const char *filename, unsigned 
         SocketListen *s;
         int r;
 
-        if (isempty(rvalue))
+        if (isempty(rvalue)) {
+                socket_listen_free(u->listen);
+                u->listen = NULL;
                 return 0;
+        }
         r = unit_specifier_printf(u, rvalue, PATH_MAX, &address);
         if (r < 0) {
                 log_syntax(unit, LOG_WARNING, filename, line, r,
@@ -554,8 +557,11 @@ static int parse_timer_setting(const char *unit, const char *filename, unsigned 
         usec_t usec = 0;
         int r;
 
-        if (isempty(rvalue))
+        if (isempty(rvalue)) {
+                timer_spec_free(u->timers);
+                u->timers = NULL;
                 return 0;
+        }
         if (!streq(lvalue, "OnCalendar") && parse_sec(rvalue, &usec) < 0) {
                 log_syntax(unit, LOG_WARNING, filename, line, 0, "Invalid timer value, ignoring: %s", rvalue);
                 return 0;
@@ -589,20 +595,31 @@ static int parse_timer_setting(const char *unit, const char *filename, unsigned 
         return 0;
 }
 
-static int parse_path_setting(const char *unit _unused_, const char *filename _unused_, unsigned line _unused_,
+static int parse_path_setting(const char *unit, const char *filename, unsigned line,
                               const char *section _unused_, unsigned section_line _unused_, const char *lvalue,
                               int ltype _unused_, const char *rvalue, void *data _unused_, void *userdata) {
         Unit *u = ASSERT_PTR(userdata);
+        _cleanup_free_ char *path = NULL;
         PathSpec *p;
+        int r;
 
-        if (isempty(rvalue) || !path_is_absolute(rvalue))
+        if (isempty(rvalue)) {
+                path_spec_free(u->paths);
+                u->paths = NULL;
                 return 0;
+        }
+        r = unit_specifier_printf(u, rvalue, PATH_MAX, &path);
+        if (r == -ENOMEM)
+                return r;
+        if (r < 0 || !path_is_absolute(path)) {
+                log_syntax(unit, LOG_WARNING, filename, line, r, "Invalid path for %s, ignoring: %s", lvalue, rvalue);
+                return 0;
+        }
         p = new0(PathSpec, 1);
         if (!p)
                 return -ENOMEM;
-        *p = (PathSpec) { .kind = strdup(lvalue), .path = strdup(rvalue) };
-        if (!p->kind || !p->path) {
-                free(p->kind);
+        *p = (PathSpec) { .kind = strdup(lvalue), .path = TAKE_PTR(path) };
+        if (!p->kind) {
                 free(p->path);
                 free(p);
                 return -ENOMEM;

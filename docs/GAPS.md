@@ -106,6 +106,7 @@ systemd 257 及 `vendor/systemd` 固定版本源码（版本记录见
 | `MaxConnections=/MaxConnectionsPerSource=` | 连接上限 | 未知键忽略（只有事件源限流 15/2s、150/2s） | 非目标 |
 | `TriggerLimitIntervalSec=/TriggerLimitBurst=` | 触发限流可配 | 未知键忽略，限流参数硬编码 | 简化 |
 | Timer `OnCalendar=` | 完整日历语法 | 用 vendor calendarspec 解析，已对齐 | — |
+| Timer `RandomizedDelaySec=` | 在触发时间上追加随机延迟 | 解析并通过 D-Bus 暴露配置值，但 manager.c 的 `timer_arm` 计算触发时间时未使用该值 | 简化 |
 | Timer `WakeSystem=/OnClockChange=/OnTimezoneChange=/FixedRandomDelay=` | 支持 | `WakeSystem=` 警告忽略，其余未知键忽略 | 非目标 |
 | Path `PathExistsGlob=` | glob 匹配 | 已实现（inotify + glob） | — |
 | Path 触发语义 | `DirectoryNotEmpty=` 等电平/边沿区分 | 已实现五类；inotify 限流 15/2s 硬编码，上游 `TriggerLimit*` 不可配 | 简化 |

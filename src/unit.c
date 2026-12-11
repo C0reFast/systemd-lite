@@ -60,7 +60,7 @@ void socket_listen_free(SocketListen *s) {
         }
 }
 
-static void path_spec_free(PathSpec *p) {
+void path_spec_free(PathSpec *p) {
         while (p) {
                 PathSpec *next = p->next;
                 free(p->kind);
@@ -80,7 +80,7 @@ static void unit_condition_free(UnitCondition *c) {
         }
 }
 
-static void timer_spec_free(TimerSpec *t) {
+void timer_spec_free(TimerSpec *t) {
         while (t) {
                 TimerSpec *next = t->next;
                 free(t->kind);

@@ -422,6 +422,8 @@ Unit *unit_new(Manager *m, const char *name);
 void unit_free(Unit *u);
 void command_free(Command *c);
 void socket_listen_free(SocketListen *s);
+void path_spec_free(PathSpec *p);
+void timer_spec_free(TimerSpec *t);
 void unit_reset_config(Unit *u);
 int unit_make_transient(Unit *u);
 int unit_load_transient(Unit *u);
