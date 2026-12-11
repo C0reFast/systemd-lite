@@ -208,4 +208,57 @@ sed -i 's|EnvironmentFile=|EnvironmentFile=-|' "$units/env.service"
 sc daemon-reload
 sc start env.service
 test -f "$root/ran"
+# A stop hook setup failure must still terminate the original process.
+touch "$root/stop-env"
+printf '%s\n' '[Service]' "EnvironmentFile=$root/stop-env" 'ExecStart=/bin/sleep 300' \
+    'ExecStop=/bin/true' 'ExecStopPost=/bin/true' >"$units/stop-env.service"
+sc start stop-env.service
+pid=$(sc show stop-env.service -p MainPID --value)
+rm "$root/stop-env"
+if sc stop stop-env.service; then exit 1; fi
+wait_state stop-env.service failed
+test "$(sc show stop-env.service -p Result --value)" = resources
+test ! -d "/proc/$pid"
+
+# Reap the main process even if the reload command exits first during stop.
+printf '%s\n' '[Service]' 'TimeoutStopSec=500ms' \
+    "ExecStart=/bin/sh -c 'trap \"\" TERM; touch $root/main-ready; exec sleep 300'" \
+    "ExecReload=/bin/sh -c 'touch $root/control-ready; exec sleep 300'" >"$units/stop-reload.service"
+sc start stop-reload.service
+wait_for 50 "$root/main-ready"
+pid=$(sc show stop-reload.service -p MainPID --value)
+sc --no-block reload stop-reload.service
+wait_for 50 "$root/control-ready"
+sc stop stop-reload.service || true
+test ! -d "/proc/$pid"
+wait_state stop-reload.service failed
+
+# Ignore a prefixed reload failure throughout the remaining command chain.
+printf '%s\n' '[Service]' 'ExecStart=/bin/sleep 300' 'ExecReload=-/bin/false' \
+    "ExecReload=/bin/sh -c 'touch $root/in-reload; while test ! -e $root/end-reload; do sleep .05; done'" \
+    >"$units/ignore-reload.service"
+sc start ignore-reload.service
+sc --no-block reload ignore-reload.service
+wait_for 50 "$root/in-reload"
+test "$(sc show ignore-reload.service -p ReloadResult --value)" = success
+touch "$root/end-reload"
+wait_state ignore-reload.service active
+
+# A successful reload hook cannot hide the main process's exit status.
+printf '%s\n' '[Service]' 'RemainAfterExit=yes' \
+    "ExecStart=/bin/sh -c 'while test ! -e $root/main-exit; do sleep .05; done; exit 7'" \
+    "ExecReload=/bin/sh -c 'touch $root/main-exit; while test ! -e $root/reload-done; do sleep .05; done'" \
+    >"$units/main-failed.service"
+sc start main-failed.service
+sc --no-block reload main-failed.service
+for _ in $(seq 100); do
+    [[ $(sc show main-failed.service -p MainPID --value) = 0 ]] && break
+    sleep .05
+done
+test "$(sc show main-failed.service -p MainPID --value)" = 0
+touch "$root/reload-done"
+wait_state main-failed.service failed
+test "$(sc show main-failed.service -p Result --value)" = exit-code
+test "$(sc show main-failed.service -p ExecMainStatus --value)" = 7
+
 echo "m1-service OK"

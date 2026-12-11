@@ -116,6 +116,19 @@ test ! -e "$root/notempty"
 touch "$root/watched2/f"
 wait_for 50 "$root/notempty"
 
+printf '%s\n' '[Timer]' 'OnActiveSec=1h' 'AccuracySec=1ms' >"$units/edited.timer"
+printf '%s\n' '[Service]' 'Type=oneshot' "ExecStart=/usr/bin/touch $root/edited" >"$units/edited.service"
+sc start edited.timer
+sed -i 's/OnActiveSec=1h/OnActiveSec=100ms/' "$units/edited.timer"
+n1=$(wc -l <"$root/ticks")
+sc daemon-reload
+wait_for 50 "$root/edited"
+for _ in $(seq 50); do
+    [[ $(wc -l <"$root/ticks") -ge $((n1 + 2)) ]] && break
+    sleep .1
+done
+test "$(wc -l <"$root/ticks")" -ge "$((n1 + 2))"
+
 # Stopping a timer disarms it.
 sc stop tick.timer
 wait_state tick.timer inactive

@@ -60,6 +60,17 @@ test -S /run/systemd/private
 sc() { systemctl --no-pager --no-ask-password "$@"; }
 bc() { busctl --address="unix:path=/run/systemd/private" "$@"; }
 
+printf '%s\n' '[Service]' 'ExecStart=/bin/true' '[Install]' \
+    'Alias=alias@%i.service' 'WantedBy=multi-user.target' >"$root/vendor/w@.service"
+sc enable w@a.service w@b.service
+sc disable w@a.service
+test ! -L "$units/alias@a.service"
+test ! -L "$units/multi-user.target.wants/w@a.service"
+test -L "$units/alias@b.service"
+test -L "$units/multi-user.target.wants/w@b.service"
+test "$(sc is-enabled w@a.service || true)" = disabled
+test "$(sc is-enabled w@b.service)" = enabled
+
 sc enable install-demo.service
 test -L "$units/multi-user.target.wants/install-demo.service"
 test "$(sc is-enabled install-demo.service || true)" = enabled

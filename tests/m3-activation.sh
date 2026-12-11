@@ -116,7 +116,11 @@ sc show echo.socket -p ActiveState | grep -q 'ActiveState=active'
 sc show echo.service -p ActiveState | grep -q 'ActiveState=inactive'
 sc show echo.socket -p Listen | grep -q 'Stream'
 
+echo "ListenStream=$root/additional" >>"$units/echo.socket"
 sc daemon-reload
+grep -F "echo.socket: restart required" "$root/daemon.log"
+sc show echo.socket -p Listen | grep -F "$root/additional"
+test ! -S "$root/additional"
 # First connection triggers echo.service and is served on the passed fd.
 answer=$(python3 -c '
 import socket
@@ -149,6 +153,10 @@ if python3 -c 'import socket; socket.create_connection(("127.0.0.1", 4711), time
     echo "listener still open after stop" >&2
     exit 1
 fi
+
+sc start echo.socket
+test -S "$root/additional"
+sc stop echo.socket
 
 for count in 2 17; do
     sc start "many$count.socket"

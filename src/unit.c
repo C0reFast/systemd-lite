@@ -110,7 +110,6 @@ void unit_free(Unit *u) {
         free(u->default_instance);
         free(u->load_error);
         free(u->result);
-        free(u->reload_result);
         command_free(u->executing_chain);
         socket_listen_free(u->bound_before_reload);
         free(u->status_text);
@@ -645,6 +644,14 @@ static bool link_points_to_unit(const char *link, const char *fragment) {
         return path_equal_or_inode_same(target, fragment, 0);
 }
 
+/* Instances and their aliases may all point at the same template fragment.
+ * The part from '@' onwards includes both the instance and the unit suffix. */
+static bool install_instance_matches(Unit *u, const char *name) {
+        if (!unit_name_is_valid(u->name, UNIT_NAME_INSTANCE))
+                return true;
+        return streq_ptr(strchr(u->name, '@'), strchr(name, '@'));
+}
+
 static int unit_enabled_state(Unit *u, bool *persistent, bool *runtime) {
         _cleanup_free_ char *fragment = NULL;
         int r;
@@ -687,7 +694,7 @@ static int unit_enabled_state(Unit *u, bool *persistent, bool *runtime) {
                                 link = path_join(path, we->d_name);
                                 if (!link)
                                         return -ENOMEM;
-                                if (link_points_to_unit(link, fragment)) {
+                                if (install_instance_matches(u, we->d_name) && link_points_to_unit(link, fragment)) {
                                         if (is_runtime)
                                                 *runtime = true;
                                         else
@@ -940,6 +947,8 @@ static int remove_install_links(Unit *u, const char *dir, bool dependency_dir,
                         continue;
                 }
                 if (!unit_name_is_valid(de->d_name, UNIT_NAME_ANY) || is_symlink(path) <= 0)
+                        continue;
+                if (!install_instance_matches(u, de->d_name))
                         continue;
                 if (!(dependency_dir && streq(de->d_name, u->name)) &&
                     !(u->fragment_path && u->load_state != UNIT_MASKED &&

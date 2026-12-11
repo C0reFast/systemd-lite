@@ -191,7 +191,7 @@ struct Unit {
         char *default_instance;
         char *load_error;
         char *result;
-        char *reload_result;
+        const char *reload_result; /* static result strings */
         char *status_text;
         bool remain_after_exit;
         /* KillContext (systemd.kill(5)); no cgroup, so control-group scope is
