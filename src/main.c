@@ -12,9 +12,9 @@
 
 #include "alloc-util.h"
 #include "bus-internal.h"
-#include "format-util.h"
 #include "dirent-util.h"
 #include "fd-util.h"
+#include "format-util.h"
 #include "log.h"
 #include "manager.h"
 #include "mkdir.h"
@@ -352,7 +352,7 @@ int main(int argc, char *argv[]) {
          * (--test-mode, --unit-path, SYSTEMD_LITE_RUNTIME) keep system mode
          * so the black-box suites can run unprivileged. */
         if (!user_mode && geteuid() != 0 && !test_mode &&
-            strv_isempty(unit_paths) && !getenv("SYSTEMD_LITE_RUNTIME"))
+            strv_isempty(unit_paths) && !secure_getenv("SYSTEMD_LITE_RUNTIME"))
                 user_mode = true;
 
         /* Containers have no logind to provision $XDG_RUNTIME_DIR. Default
@@ -361,7 +361,7 @@ int main(int argc, char *argv[]) {
          * cannot be created (plain USER image: /run or /run/user is root-
          * owned), fall back to a directory under the user's home; the same
          * rule runs in every client, so they still agree. */
-        if (user_mode && !getenv("XDG_RUNTIME_DIR")) {
+        if (user_mode && !secure_getenv("XDG_RUNTIME_DIR")) {
                 _cleanup_free_ char *runtime = NULL;
                 bool usable = false;
                 if (asprintf(&runtime, "/run/user/" UID_FMT, geteuid()) < 0)
@@ -372,11 +372,12 @@ int main(int argc, char *argv[]) {
                 else if (errno == ENOENT) {
                         /* Probe with the real mkdir chain: access(W_OK) lies
                          * for root-owned dirs on some overlay setups. */
-                        if (mkdir_parents(runtime, 0755) >= 0 || errno == EEXIST)
+                        r = mkdir_parents(runtime, 0755);
+                        if (r >= 0 || r == -EEXIST)
                                 usable = mkdir(runtime, 0700) >= 0 || errno == EEXIST;
                 }
                 if (!usable) {
-                        const char *home = getenv("HOME");
+                        const char *home = secure_getenv("HOME");
                         if (!home || home[0] != '/')
                                 return log_error_errno(SYNTHETIC_ERRNO(ENOTDIR),
                                                        "Cannot derive XDG_RUNTIME_DIR: /run/user/" UID_FMT " is not usable and $HOME is not set; set XDG_RUNTIME_DIR explicitly.",
@@ -390,7 +391,7 @@ int main(int argc, char *argv[]) {
                         return log_error_errno(errno, "Failed to set XDG_RUNTIME_DIR: %m");
         }
 
-        r = manager_new(&m, user_mode, test_mode, unit_paths);
+        r = manager_new(user_mode, test_mode, unit_paths, &m);
         if (r < 0)
                 return log_error_errno(r, "Failed to allocate manager: %m");
 

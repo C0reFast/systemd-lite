@@ -4,8 +4,8 @@
  * (and, when available, on the container's system bus). Signatures follow
  * vendor/systemd/man/org.freedesktop.systemd1.xml. */
 
-#include <errno.h>
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <fnmatch.h>
 #include <grp.h>
@@ -49,8 +49,8 @@
 #include "strv.h"
 #include "time-util.h"
 #include "unit-name.h"
-#include "user-util.h"
 #include "user-util-lite.h"
+#include "user-util.h"
 
 typedef struct PrivatePeer {
         sd_bus *bus;
@@ -67,16 +67,25 @@ typedef struct BusContext {
         size_t n_connections;
         sd_bus_track *subscribed;
         uint64_t next_peer_id;       /* synthetic unique names for Hello */
+        struct UnitRef *unit_refs;   /* references held by direct connections */
         struct PeerWatch *peers;     /* per-connection disconnect callbacks */
         sd_event_source *api_reconnect;
 } BusContext;
 
+static void bus_unit_new(Unit *u);
+static int bus_unit_add_ref(Unit *u, sd_bus_message *message);
+static int bus_unit_remove_ref(Unit *u, sd_bus_message *message);
 static int bus_setup_vtables(BusContext *c, sd_bus *bus);
 static int bus_connect_api(BusContext *c);
 static int on_api_reconnect(sd_event_source *s, uint64_t usec, void *userdata);
 static int on_api_disconnected(sd_bus_message *message, void *userdata, sd_bus_error *error);
-static void bus_emit_all(Manager *m, const char *path, const char *interface,
-                         const char *member, const char *types, ...);
+static void bus_emit_all(
+                Manager *m,
+                const char *path,
+                const char *interface,
+                const char *member,
+                const char *types,
+                ...);
 
 /* --- direct-connection bus driver -------------------------------------------
  *
@@ -217,12 +226,19 @@ static int append_empty_strv(sd_bus_message *m) {
         return sd_bus_message_append_strv(m, NULL);
 }
 
-#define PROP_GETTER(name, expr)                                         \
-        static int name(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_, \
-                        const char *property _unused_, sd_bus_message *reply,    \
-                        void *userdata, sd_bus_error *error _unused_) {          \
-                Unit *u = ASSERT_PTR(userdata);                         \
-                return sd_bus_message_append(reply, "s", (expr) ?: ""); \
+#define PROP_GETTER(name, expr)                                                 \
+        static int name(                                                        \
+                        sd_bus *bus _unused_,                                   \
+                        const char *path _unused_,                              \
+                        const char *interface _unused_,                         \
+                        const char *property _unused_,                          \
+                        sd_bus_message *reply,                                  \
+                        void *userdata,                                         \
+                        sd_bus_error *error _unused_) {                         \
+                                                                                \
+                Unit *u = ASSERT_PTR(userdata);                                 \
+                                                                                \
+                return sd_bus_message_append(reply, "s", (expr) ?: "");         \
         }
 
 PROP_GETTER(unit_prop_id, u->name)
@@ -243,9 +259,15 @@ PROP_GETTER(unit_prop_user, u->user)
 PROP_GETTER(unit_prop_group, u->group)
 PROP_GETTER(unit_prop_notify_access, notify_access_to_string(u->notify_access))
 
-static int unit_prop_strv(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                          const char *property, sd_bus_message *reply,
-                          void *userdata, sd_bus_error *error _unused_) {
+static int unit_prop_strv(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *error _unused_) {
+
         Unit *u = ASSERT_PTR(userdata);
         char *const *l = NULL;
 
@@ -256,9 +278,15 @@ static int unit_prop_strv(sd_bus *bus _unused_, const char *path _unused_, const
         return append_strv(reply, l);
 }
 
-static int unit_prop_refs(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                          const char *property _unused_, sd_bus_message *reply,
-                          void *userdata, sd_bus_error *error _unused_) {
+static int unit_prop_refs(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property _unused_,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *error _unused_) {
+
         Unit *u = ASSERT_PTR(userdata);
         _cleanup_strv_free_ char **refs = NULL;
 
@@ -268,9 +296,15 @@ static int unit_prop_refs(sd_bus *bus _unused_, const char *path _unused_, const
         return append_strv(reply, refs);
 }
 
-static int unit_prop_unit_file_state(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                                     const char *property _unused_, sd_bus_message *reply,
-                                     void *userdata, sd_bus_error *error _unused_) {
+static int unit_prop_unit_file_state(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property _unused_,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *error _unused_) {
+
         Unit *u = ASSERT_PTR(userdata);
         _cleanup_free_ char *state = NULL;
 
@@ -278,16 +312,28 @@ static int unit_prop_unit_file_state(sd_bus *bus _unused_, const char *path _unu
         return sd_bus_message_append(reply, "s", state ?: "");
 }
 
-static int unit_prop_names(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                           const char *property _unused_, sd_bus_message *reply,
-                           void *userdata, sd_bus_error *error _unused_) {
+static int unit_prop_names(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property _unused_,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *error _unused_) {
+
         Unit *u = ASSERT_PTR(userdata);
         return sd_bus_message_append(reply, "as", 1, u->name);
 }
 
-static int unit_prop_load_error(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                                const char *property _unused_, sd_bus_message *reply,
-                                void *userdata, sd_bus_error *error _unused_) {
+static int unit_prop_load_error(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property _unused_,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *error _unused_) {
+
         Unit *u = ASSERT_PTR(userdata);
 
         switch (u->load_state) {
@@ -332,9 +378,15 @@ static int unit_validate_load_state(Unit *u, sd_bus_error *error) {
         }
 }
 
-static int unit_prop_job(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                         const char *property _unused_, sd_bus_message *reply,
-                         void *userdata, sd_bus_error *error _unused_) {
+static int unit_prop_job(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property _unused_,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *error _unused_) {
+
         Unit *u = ASSERT_PTR(userdata);
         Job *j = u->job;
 
@@ -343,43 +395,80 @@ static int unit_prop_job(sd_bus *bus _unused_, const char *path _unused_, const 
                                      j && !j->finished ? j->path : "/");
 }
 
-static int unit_prop_invocation_id(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                                   const char *property _unused_, sd_bus_message *reply,
-                                   void *userdata _unused_, sd_bus_error *error _unused_) {
+static int unit_prop_invocation_id(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property _unused_,
+                sd_bus_message *reply,
+                void *userdata _unused_,
+                sd_bus_error *error _unused_) {
+
         return sd_bus_message_append(reply, "ay", 0);
 }
 
-static int unit_prop_empty_conditions(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                                      const char *property _unused_, sd_bus_message *reply,
-                                      void *userdata _unused_, sd_bus_error *error _unused_) {
+static int unit_prop_empty_conditions(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property _unused_,
+                sd_bus_message *reply,
+                void *userdata _unused_,
+                sd_bus_error *error _unused_) {
+
         return sd_bus_message_open_container(reply, 'a', "(sbbsi)") ?:
                sd_bus_message_close_container(reply);
 }
 
-static int unit_prop_empty_activation_details(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                                              const char *property _unused_, sd_bus_message *reply,
-                                              void *userdata _unused_, sd_bus_error *error _unused_) {
+static int unit_prop_empty_activation_details(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property _unused_,
+                sd_bus_message *reply,
+                void *userdata _unused_,
+                sd_bus_error *error _unused_) {
+
         return sd_bus_message_open_container(reply, 'a', "(ss)") ?:
                sd_bus_message_close_container(reply);
 }
 
-static int unit_prop_empty_triples(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                                   const char *property _unused_, sd_bus_message *reply,
-                                   void *userdata _unused_, sd_bus_error *error _unused_) {
+static int unit_prop_empty_triples(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property _unused_,
+                sd_bus_message *reply,
+                void *userdata _unused_,
+                sd_bus_error *error _unused_) {
+
         return sd_bus_message_open_container(reply, 'a', "(sst)") ?:
                sd_bus_message_close_container(reply);
 }
 
-static int unit_prop_x(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                       const char *property _unused_, sd_bus_message *reply,
-                       void *userdata _unused_, sd_bus_error *error _unused_) {
+static int unit_prop_x(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property _unused_,
+                sd_bus_message *reply,
+                void *userdata _unused_,
+                sd_bus_error *error _unused_) {
+
         return sd_bus_message_append(reply, "x", INT64_C(-1));
 }
 
-static int unit_prop_exit_status_set(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                                     const char *property _unused_, sd_bus_message *reply,
-                                     void *userdata _unused_, sd_bus_error *error _unused_) {
+static int unit_prop_exit_status_set(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property _unused_,
+                sd_bus_message *reply,
+                void *userdata _unused_,
+                sd_bus_error *error _unused_) {
+
         int r;
+
         r = sd_bus_message_open_container(reply, 'r', "aiai");
         if (r < 0)
                 return r;
@@ -405,18 +494,24 @@ static DependencyKind dependency_kind_from_property(const char *property) {
         for (size_t i = 0; i < ELEMENTSOF(table); i++)
                 if (streq(property, table[i].name))
                         return table[i].kind;
-        return _DEP_MAX;
+        return _DEP_INVALID;
 }
 
-static int unit_prop_dependencies(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                                  const char *property, sd_bus_message *reply,
-                                  void *userdata, sd_bus_error *error _unused_) {
+static int unit_prop_dependencies(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *error _unused_) {
+
         Unit *u = ASSERT_PTR(userdata);
         DependencyKind k = dependency_kind_from_property(property);
         _cleanup_strv_free_ char **deps = NULL;
         int r;
 
-        if (k < _DEP_MAX)
+        if (k >= 0)
                 deps = unit_dependencies(u, k);
         else if (STR_IN_SET(property, "RequiredBy", "WantedBy", "BoundBy", "ConflictedBy",
                             "UpheldBy", "RequisiteOf", "OnFailureOf", "OnSuccessOf",
@@ -467,9 +562,15 @@ static int unit_prop_dependencies(sd_bus *bus _unused_, const char *path _unused
         return r;
 }
 
-static int unit_prop_timestamp(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                               const char *property, sd_bus_message *reply,
-                               void *userdata, sd_bus_error *error _unused_) {
+static int unit_prop_timestamp(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *error _unused_) {
+
         Unit *u = ASSERT_PTR(userdata);
         usec_t v = 0;
 
@@ -486,9 +587,15 @@ static int unit_prop_timestamp(sd_bus *bus _unused_, const char *path _unused_, 
         return sd_bus_message_append(reply, "t", v);
 }
 
-static int unit_prop_can(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                         const char *property, sd_bus_message *reply,
-                         void *userdata, sd_bus_error *error _unused_) {
+static int unit_prop_can(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *error _unused_) {
+
         Unit *u = ASSERT_PTR(userdata);
         bool b;
 
@@ -503,9 +610,15 @@ static int unit_prop_can(sd_bus *bus _unused_, const char *path _unused_, const 
         return sd_bus_message_append(reply, "b", b);
 }
 
-static int unit_prop_bool(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                          const char *property, sd_bus_message *reply,
-                          void *userdata, sd_bus_error *error _unused_) {
+static int unit_prop_bool(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *error _unused_) {
+
         Unit *u = ASSERT_PTR(userdata);
         bool b = false;
 
@@ -546,9 +659,15 @@ static int unit_prop_bool(sd_bus *bus _unused_, const char *path _unused_, const
         return sd_bus_message_append(reply, "b", b);
 }
 
-static int unit_prop_u(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                       const char *property, sd_bus_message *reply,
-                       void *userdata, sd_bus_error *error _unused_) {
+static int unit_prop_u(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *error _unused_) {
+
         Unit *u = ASSERT_PTR(userdata);
         uint32_t v = 0;
 
@@ -587,9 +706,15 @@ static int unit_prop_u(sd_bus *bus _unused_, const char *path _unused_, const ch
 
 /* property_get_uid()/property_get_gid() in the pinned src/core/dbus-service.c:
  * the configured User=/Group= resolved through passwd, UINT32_MAX if unset. */
-static int unit_prop_identity_u(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                                const char *property, sd_bus_message *reply,
-                                void *userdata, sd_bus_error *error _unused_) {
+static int unit_prop_identity_u(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *error _unused_) {
+
         Unit *u = ASSERT_PTR(userdata);
         uint32_t v = UID_INVALID;
         const char *name = streq(property, "UID") ? u->user : u->group;
@@ -613,9 +738,15 @@ static int unit_prop_identity_u(sd_bus *bus _unused_, const char *path _unused_,
         return sd_bus_message_append(reply, "u", v);
 }
 
-static int unit_prop_i(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                       const char *property, sd_bus_message *reply,
-                       void *userdata, sd_bus_error *error _unused_) {
+static int unit_prop_i(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *error _unused_) {
+
         Unit *u = ASSERT_PTR(userdata);
         int32_t v = 0;
 
@@ -641,9 +772,15 @@ static int unit_prop_i(sd_bus *bus _unused_, const char *path _unused_, const ch
         return sd_bus_message_append(reply, "i", v);
 }
 
-static int unit_prop_t(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                       const char *property, sd_bus_message *reply,
-                       void *userdata, sd_bus_error *error _unused_) {
+static int unit_prop_t(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *error _unused_) {
+
         Unit *u = ASSERT_PTR(userdata);
         uint64_t v = 0;
 
@@ -698,16 +835,28 @@ static int unit_prop_t(sd_bus *bus _unused_, const char *path _unused_, const ch
         return sd_bus_message_append(reply, "t", v);
 }
 
-static int unit_prop_environment(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                                 const char *property _unused_, sd_bus_message *reply,
-                                 void *userdata, sd_bus_error *error _unused_) {
+static int unit_prop_environment(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property _unused_,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *error _unused_) {
+
         Unit *u = ASSERT_PTR(userdata);
         return append_strv(reply, u->environment);
 }
 
-static int unit_prop_environment_files(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                                       const char *property _unused_, sd_bus_message *reply,
-                                       void *userdata, sd_bus_error *error _unused_) {
+static int unit_prop_environment_files(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property _unused_,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *error _unused_) {
+
         Unit *u = ASSERT_PTR(userdata);
         int r;
 
@@ -726,23 +875,41 @@ static int unit_prop_environment_files(sd_bus *bus _unused_, const char *path _u
         return sd_bus_message_close_container(reply);
 }
 
-static int unit_prop_documentation(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                                   const char *property _unused_, sd_bus_message *reply,
-                                   void *userdata, sd_bus_error *error _unused_) {
+static int unit_prop_documentation(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property _unused_,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *error _unused_) {
+
         Unit *u = ASSERT_PTR(userdata);
         return append_strv(reply, u->documentation);
 }
 
-static int unit_prop_dropins(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                             const char *property _unused_, sd_bus_message *reply,
-                             void *userdata, sd_bus_error *error _unused_) {
+static int unit_prop_dropins(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property _unused_,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *error _unused_) {
+
         Unit *u = ASSERT_PTR(userdata);
         return append_strv(reply, u->dropin_paths);
 }
 
-static int unit_prop_control_group(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                                   const char *property _unused_, sd_bus_message *reply,
-                                   void *userdata, sd_bus_error *error _unused_) {
+static int unit_prop_control_group(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property _unused_,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *error _unused_) {
+
         Unit *u = ASSERT_PTR(userdata);
         _cleanup_free_ char *cg = NULL;
 
@@ -771,12 +938,18 @@ static CommandPhase exec_phase_from_property(const char *property) {
                     (endswith(property, "Ex") && startswith(property, table[i].name) &&
                      streq(property + strlen(table[i].name), "Ex")))
                         return table[i].phase;
-        return _PHASE_MAX;
+        return _PHASE_INVALID;
 }
 
-static int unit_prop_exec(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                          const char *property, sd_bus_message *reply,
-                          void *userdata, sd_bus_error *error _unused_) {
+static int unit_prop_exec(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *error _unused_) {
+
         Unit *u = ASSERT_PTR(userdata);
         CommandPhase phase = exec_phase_from_property(property);
         bool ex = endswith(property, "Ex");
@@ -785,7 +958,7 @@ static int unit_prop_exec(sd_bus *bus _unused_, const char *path _unused_, const
         r = sd_bus_message_open_container(reply, 'a', ex ? "(sasasttttuii)" : "(sasbttttuii)");
         if (r < 0)
                 return r;
-        if (phase < _PHASE_MAX)
+        if (phase >= 0)
                 for (Command *c = u->commands[phase]; c; c = c->next) {
                         bool is_main = phase == PHASE_START;
                         r = sd_bus_message_open_container(reply, 'r', ex ? "sasasttttuii" : "sasbttttuii");
@@ -823,9 +996,15 @@ static int unit_prop_exec(sd_bus *bus _unused_, const char *path _unused_, const
         return sd_bus_message_close_container(reply);
 }
 
-static int unit_prop_listen(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                            const char *property _unused_, sd_bus_message *reply,
-                            void *userdata, sd_bus_error *error _unused_) {
+static int unit_prop_listen(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property _unused_,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *error _unused_) {
+
         Unit *u = ASSERT_PTR(userdata);
         int r;
 
@@ -840,18 +1019,30 @@ static int unit_prop_listen(sd_bus *bus _unused_, const char *path _unused_, con
         return sd_bus_message_close_container(reply);
 }
 
-static int unit_prop_empty_as(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                              const char *property _unused_, sd_bus_message *reply,
-                              void *userdata _unused_, sd_bus_error *error _unused_) {
+static int unit_prop_empty_as(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property _unused_,
+                sd_bus_message *reply,
+                void *userdata _unused_,
+                sd_bus_error *error _unused_) {
+
         return append_empty_strv(reply);
 }
 
 PROP_GETTER(unit_prop_timer_unit, u->timer_unit)
 PROP_GETTER(unit_prop_path_unit, u->path_unit)
 
-static int unit_prop_timers_monotonic(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                                      const char *property _unused_, sd_bus_message *reply,
-                                      void *userdata, sd_bus_error *error _unused_) {
+static int unit_prop_timers_monotonic(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property _unused_,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *error _unused_) {
+
         Unit *u = ASSERT_PTR(userdata);
         int r;
 
@@ -871,9 +1062,15 @@ static int unit_prop_timers_monotonic(sd_bus *bus _unused_, const char *path _un
         return sd_bus_message_close_container(reply);
 }
 
-static int unit_prop_timers_calendar(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                                     const char *property _unused_, sd_bus_message *reply,
-                                     void *userdata, sd_bus_error *error _unused_) {
+static int unit_prop_timers_calendar(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property _unused_,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *error _unused_) {
+
         Unit *u = ASSERT_PTR(userdata);
         int r;
 
@@ -890,9 +1087,15 @@ static int unit_prop_timers_calendar(sd_bus *bus _unused_, const char *path _unu
         return sd_bus_message_close_container(reply);
 }
 
-static int unit_prop_paths(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                           const char *property _unused_, sd_bus_message *reply,
-                           void *userdata, sd_bus_error *error _unused_) {
+static int unit_prop_paths(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property _unused_,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *error _unused_) {
+
         Unit *u = ASSERT_PTR(userdata);
         int r;
 
@@ -907,15 +1110,27 @@ static int unit_prop_paths(sd_bus *bus _unused_, const char *path _unused_, cons
         return sd_bus_message_close_container(reply);
 }
 
-static int unit_prop_empty_s(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                             const char *property _unused_, sd_bus_message *reply,
-                             void *userdata _unused_, sd_bus_error *error _unused_) {
+static int unit_prop_empty_s(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property _unused_,
+                sd_bus_message *reply,
+                void *userdata _unused_,
+                sd_bus_error *error _unused_) {
+
         return sd_bus_message_append(reply, "s", "");
 }
 
-static int unit_prop_const_s(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                             const char *property, sd_bus_message *reply,
-                             void *userdata, sd_bus_error *error _unused_) {
+static int unit_prop_const_s(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *error _unused_) {
+
         const char *v = "";
         if (streq(property, "FreezerState"))
                 v = "running";
@@ -956,17 +1171,29 @@ static int unit_prop_const_s(sd_bus *bus _unused_, const char *path _unused_, co
         return sd_bus_message_append(reply, "s", v);
 }
 
-static int unit_prop_bus_name(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                              const char *property _unused_, sd_bus_message *reply,
-                              void *userdata, sd_bus_error *error _unused_) {
+static int unit_prop_bus_name(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property _unused_,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *error _unused_) {
+
         Unit *u = ASSERT_PTR(userdata);
         return sd_bus_message_append(reply, "s", strempty(u->bus_name));
 }
 
 /* --- unit methods ----------------------------------------------------------- */
 
-static int unit_find(sd_bus *bus _unused_, const char *path, const char *interface _unused_,
-                     void *userdata, void **found, sd_bus_error *error _unused_) {
+static int unit_find(
+                sd_bus *bus _unused_,
+                const char *path,
+                const char *interface _unused_,
+                void *userdata,
+                void **found,
+                sd_bus_error *error _unused_) {
+
         Manager *m = ASSERT_PTR(userdata);
         _cleanup_free_ char *name = NULL;
         Unit *u;
@@ -987,8 +1214,14 @@ static int unit_find(sd_bus *bus _unused_, const char *path, const char *interfa
 
 /* Type-specific interfaces only answer for units of that type, mirroring
  * bus_unit_interface_find() in the vendored src/core/dbus.c. */
-static int unit_find_service(sd_bus *bus, const char *path, const char *interface,
-                             void *userdata, void **found, sd_bus_error *error) {
+static int unit_find_service(
+                sd_bus *bus,
+                const char *path,
+                const char *interface,
+                void *userdata,
+                void **found,
+                sd_bus_error *error) {
+
         int r = unit_find(bus, path, interface, userdata, found, error);
         if (r <= 0)
                 return r;
@@ -1000,8 +1233,14 @@ static int unit_find_service(sd_bus *bus, const char *path, const char *interfac
         return 1;
 }
 
-static int unit_find_target(sd_bus *bus, const char *path, const char *interface,
-                            void *userdata, void **found, sd_bus_error *error) {
+static int unit_find_target(
+                sd_bus *bus,
+                const char *path,
+                const char *interface,
+                void *userdata,
+                void **found,
+                sd_bus_error *error) {
+
         int r = unit_find(bus, path, interface, userdata, found, error);
         if (r <= 0)
                 return r;
@@ -1013,8 +1252,14 @@ static int unit_find_target(sd_bus *bus, const char *path, const char *interface
         return 1;
 }
 
-static int unit_find_socket(sd_bus *bus, const char *path, const char *interface,
-                            void *userdata, void **found, sd_bus_error *error) {
+static int unit_find_socket(
+                sd_bus *bus,
+                const char *path,
+                const char *interface,
+                void *userdata,
+                void **found,
+                sd_bus_error *error) {
+
         int r = unit_find(bus, path, interface, userdata, found, error);
         if (r <= 0)
                 return r;
@@ -1026,8 +1271,14 @@ static int unit_find_socket(sd_bus *bus, const char *path, const char *interface
         return 1;
 }
 
-static int unit_find_timer(sd_bus *bus, const char *path, const char *interface,
-                           void *userdata, void **found, sd_bus_error *error) {
+static int unit_find_timer(
+                sd_bus *bus,
+                const char *path,
+                const char *interface,
+                void *userdata,
+                void **found,
+                sd_bus_error *error) {
+
         int r = unit_find(bus, path, interface, userdata, found, error);
         if (r <= 0)
                 return r;
@@ -1039,8 +1290,14 @@ static int unit_find_timer(sd_bus *bus, const char *path, const char *interface,
         return 1;
 }
 
-static int unit_find_path(sd_bus *bus, const char *path, const char *interface,
-                          void *userdata, void **found, sd_bus_error *error) {
+static int unit_find_path(
+                sd_bus *bus,
+                const char *path,
+                const char *interface,
+                void *userdata,
+                void **found,
+                sd_bus_error *error) {
+
         int r = unit_find(bus, path, interface, userdata, found, error);
         if (r <= 0)
                 return r;
@@ -1052,8 +1309,12 @@ static int unit_find_path(sd_bus *bus, const char *path, const char *interface,
         return 1;
 }
 
-static int unit_method_start_generic(sd_bus_message *message, Unit *u, JobKind kind,
-                                     sd_bus_error *error) {
+static int unit_method_start_generic(
+                sd_bus_message *message,
+                Unit *u,
+                JobKind kind,
+                sd_bus_error *error) {
+
         const char *mode;
         Job *j;
         int r;
@@ -1250,8 +1511,12 @@ static int method_load_unit(sd_bus_message *message, void *userdata, sd_bus_erro
         return sd_bus_reply_method_return(message, "o", u->bus_path);
 }
 
-static int method_start_unit_generic(sd_bus_message *message, Manager *m, JobKind kind,
-                                     sd_bus_error *error) {
+static int method_start_unit_generic(
+                sd_bus_message *message,
+                Manager *m,
+                JobKind kind,
+                sd_bus_error *error) {
+
         const char *name;
         Unit *u;
         int r;
@@ -1287,8 +1552,13 @@ static int method_try_restart_unit(sd_bus_message *message, void *userdata, sd_b
         return method_start_unit_generic(message, userdata, JOB_TRY_RESTART, error);
 }
 
-static int method_list_units_generic(sd_bus_message *message, Manager *m,
-                                     char **states, char **patterns, sd_bus_error *error _unused_) {
+static int method_list_units_generic(
+                sd_bus_message *message,
+                Manager *m,
+                char **states,
+                char **patterns,
+                sd_bus_error *error _unused_) {
+
         _cleanup_(sd_bus_message_unrefp) sd_bus_message *reply = NULL;
         int r;
 
@@ -1362,8 +1632,13 @@ static int method_list_units_by_names(sd_bus_message *message, void *userdata, s
         return method_list_units_generic(message, userdata, NULL, names, error);
 }
 
-static int method_list_unit_files_generic(sd_bus_message *message, Manager *m,
-                                          char **states, char **patterns, sd_bus_error *error _unused_) {
+static int method_list_unit_files_generic(
+                sd_bus_message *message,
+                Manager *m,
+                char **states,
+                char **patterns,
+                sd_bus_error *error _unused_) {
+
         _cleanup_(sd_bus_message_unrefp) sd_bus_message *reply = NULL;
         _cleanup_set_free_ Set *seen = NULL;
         int r;
@@ -1585,7 +1860,11 @@ static int method_unset_and_set_environment(sd_bus_message *message, void *userd
         return sd_bus_reply_method_return(message, NULL);
 }
 
-static int method_set_activation_environment(sd_bus_message *message, void *userdata _unused_, sd_bus_error *error _unused_) {
+static int method_set_activation_environment(
+                sd_bus_message *message,
+                void *userdata _unused_,
+                sd_bus_error *error _unused_) {
+
         int r;
 
         /* No activation is performed by the manager itself; accept and
@@ -1618,53 +1897,26 @@ static bool transient_collect_mode_valid(const char *s) {
         return STR_IN_SET(s, "inactive", "inactive-or-failed");
 }
 
-static CommandPhase transient_exec_phase(const char *name, bool *ret_ex) {
-        static const struct {
-                const char *name;
-                CommandPhase phase;
-        } table[] = {
-                { "ExecCondition", PHASE_CONDITION },
-                { "ExecStartPre", PHASE_START_PRE },
-                { "ExecStart", PHASE_START },
-                { "ExecStartPost", PHASE_START_POST },
-                { "ExecReload", PHASE_RELOAD },
-                { "ExecStop", PHASE_STOP },
-                { "ExecStopPost", PHASE_STOP_POST },
-        };
-        bool ex = endswith(name, "Ex");
-        _cleanup_free_ char *base = ex ? strndup(name, strlen(name) - 2) : NULL;
-        const char *n = ex ? base : name;
-
-        *ret_ex = ex;
-        if (!n)
-                return _PHASE_MAX;
-        for (size_t i = 0; i < ELEMENTSOF(table); i++)
-                if (streq(n, table[i].name))
-                        return table[i].phase;
-        return _PHASE_MAX;
-}
-
 static void command_append(Command **list, Command *c) {
         while (*list)
                 list = &(*list)->next;
         *list = c;
 }
 
-static void command_list_free(Command **list) {
-        while (*list) {
-                Command *dead = *list;
-                *list = dead->next;
-                free(dead->path);
-                strv_free(dead->argv);
-                free(dead);
-        }
-}
+DEFINE_TRIVIAL_CLEANUP_FUNC(Command*, command_free);
 
 /* bus_set_transient_exec_command() in dbus-execute.c: a(sasb) or a(sasas);
  * an empty array resets the list. */
-static int transient_set_exec(Unit *u, const char *name, CommandPhase phase, bool ex,
-                              sd_bus_message *message, bool apply, sd_bus_error *error) {
-        _cleanup_(command_list_free) Command *pending = NULL;
+static int transient_set_exec(
+                Unit *u,
+                const char *name,
+                CommandPhase phase,
+                bool ex,
+                sd_bus_message *message,
+                bool apply,
+                sd_bus_error *error) {
+
+        _cleanup_(command_freep) Command *pending = NULL;
         size_t n = 0;
         int r;
 
@@ -1739,15 +1991,22 @@ static int transient_set_exec(Unit *u, const char *name, CommandPhase phase, boo
                 return r;
         if (apply) {
                 if (n == 0)
-                        command_list_free(&u->commands[phase]);
+                        u->commands[phase] = command_free(u->commands[phase]);
                 else
                         command_append(&u->commands[phase], TAKE_PTR(pending));
         }
         return 1;
 }
 
-static int transient_set_strv(Unit *u _unused_, const char *name, char ***list, sd_bus_message *message,
-                              bool apply, int (*valid)(char **), sd_bus_error *error) {
+static int transient_set_strv(
+                Unit *u _unused_,
+                const char *name,
+                char ***list,
+                sd_bus_message *message,
+                bool apply,
+                int (*valid)(char **),
+                sd_bus_error *error) {
+
         _cleanup_strv_free_ char **l = NULL;
         int r;
 
@@ -1798,16 +2057,21 @@ static int transient_set_environment(Unit *u, sd_bus_message *message, bool appl
 
 /* One (sv) entry. Returns 1 when handled, 0 for an unknown property,
  * negative on error. apply=false only validates/consumes the value. */
-static int transient_set_property(Unit *u, const char *name, sd_bus_message *message,
-                                  bool apply, bool *ret_add_ref, sd_bus_error *error) {
+static int transient_set_property(
+                Unit *u,
+                const char *name,
+                sd_bus_message *message,
+                bool apply,
+                bool *ret_add_ref,
+                sd_bus_error *error) {
+
         const char *s;
-        int r;
         bool b;
         uint64_t t;
         uint32_t u32;
         CommandPhase phase;
-        bool ex;
         ServiceKind kind;
+        int r;
 
         /* Unit interface (bus_unit_set_transient_property / live property) */
         if (streq(name, "Description")) {
@@ -1950,7 +2214,10 @@ static int transient_set_property(Unit *u, const char *name, sd_bus_message *mes
                 r = sd_bus_message_read(message, "s", &s);
                 if (r < 0)
                         return r;
-                static const struct { const char *name; RestartPolicy policy; } table[] = {
+                static const struct {
+                        const char *name;
+                        RestartPolicy policy;
+                } table[] = {
                         { "no", RESTART_NO }, { "on-success", RESTART_ON_SUCCESS },
                         { "on-failure", RESTART_ON_FAILURE }, { "on-abnormal", RESTART_ON_ABNORMAL },
                         { "on-watchdog", RESTART_ON_WATCHDOG }, { "on-abort", RESTART_ON_ABORT },
@@ -2062,9 +2329,9 @@ static int transient_set_property(Unit *u, const char *name, sd_bus_message *mes
                 }
                 return 1;
         }
-        phase = transient_exec_phase(name, &ex);
-        if (phase < _PHASE_MAX && u->type == UNIT_SERVICE)
-                return transient_set_exec(u, name, phase, ex, message, apply, error);
+        phase = exec_phase_from_property(name);
+        if (phase >= 0 && u->type == UNIT_SERVICE)
+                return transient_set_exec(u, name, phase, endswith(name, "Ex"), message, apply, error);
         if (STR_IN_SET(name, "RestartMode", "RestartSteps", "RestartMaxDelayUSec", "RuntimeMaxUSec",
                        "RuntimeRandomizedExtraUSec", "WatchdogUSec", "FileDescriptorStoreMax",
                        "FileDescriptorStorePreserve", "TimeoutStartFailureMode", "TimeoutStopFailureMode",
@@ -2262,7 +2529,12 @@ static int transient_set_property(Unit *u, const char *name, sd_bus_message *mes
         return 0;
 }
 
-static int transient_set_properties(Unit *u, sd_bus_message *message, bool *ret_add_ref, sd_bus_error *error) {
+static int transient_set_properties(
+                Unit *u,
+                sd_bus_message *message,
+                bool *ret_add_ref,
+                sd_bus_error *error) {
+
         bool for_real = false;
         int r;
 
@@ -2319,8 +2591,13 @@ typedef struct PendingTransient {
         bool add_ref, ref_added, was_referenced;
 } PendingTransient;
 
-static int transient_unit_from_message(Manager *m, sd_bus_message *message, const char *name,
-                                       PendingTransient *pending, sd_bus_error *error) {
+static int transient_unit_from_message(
+                Manager *m,
+                sd_bus_message *message,
+                const char *name,
+                PendingTransient *pending,
+                sd_bus_error *error) {
+
         Unit *u;
         int r;
 
@@ -2447,8 +2724,12 @@ rollback:
         return r;
 }
 
-static int method_enable_unit_files_generic(sd_bus_message *message, Manager *m,
-                                            bool disable, sd_bus_error *error) {
+static int method_enable_unit_files_generic(
+                sd_bus_message *message,
+                Manager *m,
+                bool disable,
+                sd_bus_error *error) {
+
         _cleanup_strv_free_ char **files = NULL;
         UnitFileChange *changes = NULL;
         size_t n_changes = 0;
@@ -2662,9 +2943,15 @@ static int method_cancel_job(sd_bus_message *message, void *userdata, sd_bus_err
 
 /* --- manager properties ------------------------------------------------------- */
 
-static int mgr_prop_s(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                      const char *property, sd_bus_message *reply,
-                      void *userdata, sd_bus_error *error _unused_) {
+static int mgr_prop_s(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *error _unused_) {
+
         Manager *m = ASSERT_PTR(userdata);
         const char *v = "";
 
@@ -2691,9 +2978,15 @@ static int mgr_prop_s(sd_bus *bus _unused_, const char *path _unused_, const cha
         return sd_bus_message_append(reply, "s", v);
 }
 
-static int mgr_prop_u(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                      const char *property, sd_bus_message *reply,
-                      void *userdata, sd_bus_error *error _unused_) {
+static int mgr_prop_u(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *error _unused_) {
+
         Manager *m = ASSERT_PTR(userdata);
         uint32_t v = 0;
 
@@ -2711,9 +3004,15 @@ static int mgr_prop_u(sd_bus *bus _unused_, const char *path _unused_, const cha
         return sd_bus_message_append(reply, "u", v);
 }
 
-static int mgr_prop_t(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                      const char *property, sd_bus_message *reply,
-                      void *userdata, sd_bus_error *error _unused_) {
+static int mgr_prop_t(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *error _unused_) {
+
         Manager *m = ASSERT_PTR(userdata);
         uint64_t v = 0;
 
@@ -2735,42 +3034,78 @@ static int mgr_prop_t(sd_bus *bus _unused_, const char *path _unused_, const cha
         return sd_bus_message_append(reply, "t", v);
 }
 
-static int mgr_prop_b(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                      const char *property _unused_, sd_bus_message *reply,
-                      void *userdata _unused_, sd_bus_error *error _unused_) {
+static int mgr_prop_b(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property _unused_,
+                sd_bus_message *reply,
+                void *userdata _unused_,
+                sd_bus_error *error _unused_) {
+
         return sd_bus_message_append(reply, "b", false);
 }
 
-static int mgr_prop_y(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                      const char *property _unused_, sd_bus_message *reply,
-                      void *userdata _unused_, sd_bus_error *error _unused_) {
+static int mgr_prop_y(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property _unused_,
+                sd_bus_message *reply,
+                void *userdata _unused_,
+                sd_bus_error *error _unused_) {
+
         return sd_bus_message_append(reply, "y", (uint8_t) 0);
 }
 
-static int mgr_prop_d(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                      const char *property _unused_, sd_bus_message *reply,
-                      void *userdata _unused_, sd_bus_error *error _unused_) {
+static int mgr_prop_d(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property _unused_,
+                sd_bus_message *reply,
+                void *userdata _unused_,
+                sd_bus_error *error _unused_) {
+
         return sd_bus_message_append(reply, "d", 0.0);
 }
 
-static int mgr_prop_unit_path(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                              const char *property _unused_, sd_bus_message *reply,
-                              void *userdata, sd_bus_error *error _unused_) {
+static int mgr_prop_unit_path(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property _unused_,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *error _unused_) {
+
         Manager *m = ASSERT_PTR(userdata);
         return append_strv(reply, m->unit_paths);
 }
 
-static int mgr_prop_environment(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                                const char *property _unused_, sd_bus_message *reply,
-                                void *userdata, sd_bus_error *error _unused_) {
+static int mgr_prop_environment(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property _unused_,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *error _unused_) {
+
         Manager *m = ASSERT_PTR(userdata);
         return append_strv(reply, m->environment);
 }
 
 /* --- job object ---------------------------------------------------------------- */
 
-static int job_find(sd_bus *bus _unused_, const char *path, const char *interface _unused_,
-                    void *userdata, void **found, sd_bus_error *error _unused_) {
+static int job_find(
+                sd_bus *bus _unused_,
+                const char *path,
+                const char *interface _unused_,
+                void *userdata,
+                void **found,
+                sd_bus_error *error _unused_) {
+
         Manager *m = ASSERT_PTR(userdata);
         const char *p;
         uint32_t id;
@@ -2788,30 +3123,54 @@ static int job_find(sd_bus *bus _unused_, const char *path, const char *interfac
         return 0;
 }
 
-static int job_prop_id(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                       const char *property _unused_, sd_bus_message *reply,
-                       void *userdata, sd_bus_error *error _unused_) {
+static int job_prop_id(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property _unused_,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *error _unused_) {
+
         Job *j = ASSERT_PTR(userdata);
         return sd_bus_message_append(reply, "u", j->id);
 }
 
-static int job_prop_unit(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                         const char *property _unused_, sd_bus_message *reply,
-                         void *userdata, sd_bus_error *error _unused_) {
+static int job_prop_unit(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property _unused_,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *error _unused_) {
+
         Job *j = ASSERT_PTR(userdata);
         return sd_bus_message_append(reply, "(so)", j->unit->name, j->unit->bus_path);
 }
 
-static int job_prop_type(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                         const char *property _unused_, sd_bus_message *reply,
-                         void *userdata, sd_bus_error *error _unused_) {
+static int job_prop_type(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property _unused_,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *error _unused_) {
+
         Job *j = ASSERT_PTR(userdata);
         return sd_bus_message_append(reply, "s", job_kind_to_string(j->kind));
 }
 
-static int job_prop_state(sd_bus *bus _unused_, const char *path _unused_, const char *interface _unused_,
-                          const char *property _unused_, sd_bus_message *reply,
-                          void *userdata, sd_bus_error *error _unused_) {
+static int job_prop_state(
+                sd_bus *bus _unused_,
+                const char *path _unused_,
+                const char *interface _unused_,
+                const char *property _unused_,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *error _unused_) {
+
         Job *j = ASSERT_PTR(userdata);
         return sd_bus_message_append(reply, "s", j->finished ? "done" : "running");
 }
@@ -3344,12 +3703,19 @@ typedef struct PeerWatch {
         struct PeerWatch *next;
 } PeerWatch;
 
-static void peer_watch_free(PeerWatch *w) {
+static PeerWatch* peer_watch_free(PeerWatch *w) {
+        if (!w)
+                return NULL;
+
         sd_bus_slot_unref(w->slot);
-        free(w);
+        return mfree(w);
 }
 
-static int on_peer_disconnected(sd_bus_message *message _unused_, void *userdata, sd_bus_error *error _unused_) {
+static int on_peer_disconnected(
+                sd_bus_message *message _unused_,
+                void *userdata,
+                sd_bus_error *error _unused_) {
+
         PeerWatch *w = ASSERT_PTR(userdata);
 
         if (w->handler)
@@ -3357,7 +3723,7 @@ static int on_peer_disconnected(sd_bus_message *message _unused_, void *userdata
         return 0;
 }
 
-int bus_context_watch_peer(Manager *m, sd_bus *bus, void (*handler)(void *userdata), void *userdata) {
+static int bus_context_watch_peer(Manager *m, sd_bus *bus, void (*handler)(void *userdata), void *userdata) {
         BusContext *c = m->bus;
         PeerWatch *w;
         int r;
@@ -3380,7 +3746,7 @@ int bus_context_watch_peer(Manager *m, sd_bus *bus, void (*handler)(void *userda
         return 0;
 }
 
-sd_bus *bus_context_sender_bus(Manager *m, sd_bus_message *message) {
+static sd_bus* bus_context_sender_bus(Manager *m, sd_bus_message *message) {
         BusContext *c = m->bus;
         sd_bus *bus = sd_bus_message_get_bus(message);
 
@@ -3406,10 +3772,10 @@ typedef struct UnitRef {
         struct UnitRef *next;
 } UnitRef;
 
-static UnitRef *unit_refs;           /* all direct-connection references */
-
 static void unit_ref_drop(UnitRef *r) {
-        UnitRef **p = &unit_refs;
+        BusContext *c = r->unit->manager->bus;
+        UnitRef **p = &c->unit_refs;
+
         while (*p) {
                 if (*p == r) {
                         *p = r->next;
@@ -3417,15 +3783,14 @@ static void unit_ref_drop(UnitRef *r) {
                 }
                 p = &(*p)->next;
         }
-        BusContext *c = r->unit->manager->bus;
-        if (c)
-                for (PeerWatch **w = &c->peers; *w; w = &(*w)->next)
-                        if ((*w)->userdata == r) {
-                                PeerWatch *dead = *w;
-                                *w = dead->next;
-                                peer_watch_free(dead);
-                                break;
-                        }
+
+        for (PeerWatch **w = &c->peers; *w; w = &(*w)->next)
+                if ((*w)->userdata == r) {
+                        PeerWatch *dead = *w;
+                        *w = dead->next;
+                        peer_watch_free(dead);
+                        break;
+                }
         free(r->name);
         free(r);
 }
@@ -3451,7 +3816,7 @@ static int unit_refs_ensure_track(Unit *u) {
         return sd_bus_track_set_recursive(u->refs, true);
 }
 
-int bus_unit_add_ref(Unit *u, sd_bus_message *message) {
+static int bus_unit_add_ref(Unit *u, sd_bus_message *message) {
         sd_bus *bus = bus_context_sender_bus(u->manager, message);
         const char *sender = sd_bus_message_get_sender(message);
         int r;
@@ -3469,7 +3834,7 @@ int bus_unit_add_ref(Unit *u, sd_bus_message *message) {
         }
         if (!sender)
                 return -EINVAL;
-        for (UnitRef *q = unit_refs; q; q = q->next)
+        for (UnitRef *q = u->manager->bus ? u->manager->bus->unit_refs : NULL; q; q = q->next)
                 if (q->unit == u && q->bus == bus) {
                         q->n++;
                         return 0;
@@ -3488,12 +3853,12 @@ int bus_unit_add_ref(Unit *u, sd_bus_message *message) {
                 free(r2);
                 return r;
         }
-        r2->next = unit_refs;
-        unit_refs = r2;
+        r2->next = u->manager->bus->unit_refs;
+        u->manager->bus->unit_refs = r2;
         return 0;
 }
 
-int bus_unit_remove_ref(Unit *u, sd_bus_message *message) {
+static int bus_unit_remove_ref(Unit *u, sd_bus_message *message) {
         sd_bus *bus = bus_context_sender_bus(u->manager, message);
 
         if (!bus)
@@ -3503,7 +3868,7 @@ int bus_unit_remove_ref(Unit *u, sd_bus_message *message) {
                         return -EUNATCH;
                 return sd_bus_track_remove_sender(u->refs, message);
         }
-        for (UnitRef *q = unit_refs; q; q = q->next)
+        for (UnitRef *q = u->manager->bus ? u->manager->bus->unit_refs : NULL; q; q = q->next)
                 if (q->unit == u && q->bus == bus) {
                         if (q->n > 1) {
                                 q->n--;
@@ -3515,30 +3880,17 @@ int bus_unit_remove_ref(Unit *u, sd_bus_message *message) {
         return -EUNATCH;
 }
 
-int bus_unit_ref_sender(Unit *u, sd_bus_message *message) {
-        sd_bus *bus = bus_context_sender_bus(u->manager, message);
-
-        if (!bus)
-                return 0;
-        if (sd_bus_is_bus_client(bus) > 0)
-                return u->refs ? sd_bus_track_count_sender(u->refs, message) : 0;
-        for (UnitRef *q = unit_refs; q; q = q->next)
-                if (q->unit == u && q->bus == bus)
-                        return (int) q->n;
-        return 0;
-}
-
 unsigned bus_unit_ref_count(Unit *u) {
         unsigned n = sd_bus_track_count(u->refs);
 
-        for (UnitRef *q = unit_refs; q; q = q->next)
+        for (UnitRef *q = u->manager->bus ? u->manager->bus->unit_refs : NULL; q; q = q->next)
                 if (q->unit == u)
                         n += q->n;
         return n;
 }
 
 static void bus_unit_release_refs(Unit *u) {
-        for (UnitRef *q = unit_refs, *next; q; q = next) {
+        for (UnitRef *q = u->manager->bus ? u->manager->bus->unit_refs : NULL, *next; q; q = next) {
                 next = q->next;
                 if (q->unit == u)
                         unit_ref_drop(q);
@@ -3602,7 +3954,12 @@ static int private_disconnected(sd_bus_message *message, void *userdata, sd_bus_
         return 0; /* let the unit-reference disconnect handlers run too */
 }
 
-static int bus_on_connection(sd_event_source *s _unused_, int fd, uint32_t revents _unused_, void *userdata) {
+static int bus_on_connection(
+                sd_event_source *s _unused_,
+                int fd,
+                uint32_t revents _unused_,
+                void *userdata) {
+
         BusContext *c = ASSERT_PTR(userdata);
         _cleanup_(sd_bus_close_unrefp) sd_bus *bus = NULL;
         _cleanup_close_ int nfd = -EBADF;
@@ -3677,7 +4034,7 @@ static int bus_connect_api(BusContext *c) {
 
         if (c->manager->user_mode) {
                 _cleanup_free_ char *escaped = NULL;
-                e = getenv("XDG_RUNTIME_DIR");
+                e = secure_getenv("XDG_RUNTIME_DIR");
                 if (!e)
                         return -ENOMEDIUM;
                 escaped = bus_address_escape(e);
@@ -3763,7 +4120,11 @@ static int bus_api_arm_reconnect(BusContext *c) {
         return sd_event_source_set_enabled(c->api_reconnect, SD_EVENT_ONESHOT);
 }
 
-static int on_api_disconnected(sd_bus_message *message _unused_, void *userdata, sd_bus_error *error _unused_) {
+static int on_api_disconnected(
+                sd_bus_message *message _unused_,
+                void *userdata,
+                sd_bus_error *error _unused_) {
+
         BusContext *c = ASSERT_PTR(userdata);
 
         /* The broker went away (restart, reload): drop the dead connection
@@ -3845,12 +4206,14 @@ int bus_context_new(Manager *m) {
         return 0;
 }
 
-void bus_context_free(Manager *m) {
+void manager_clear_bus(Manager *m) {
         BusContext *c = m->bus;
         _cleanup_free_ char *private_path = NULL;
 
         if (!c)
                 return;
+        while (c->unit_refs)
+                unit_ref_drop(c->unit_refs);
         while (c->peers) {
                 PeerWatch *w = c->peers;
                 c->peers = w->next;
@@ -3875,7 +4238,7 @@ void bus_context_free(Manager *m) {
 
 /* --- signals --------------------------------------------------------------------- */
 
-static sd_bus *next_signal_peer(BusContext *c, size_t *index) {
+static sd_bus* next_signal_peer(BusContext *c, size_t *index) {
         while (*index < c->n_connections) {
                 PrivatePeer *peer = &c->connections[(*index)++];
                 if (peer->received_method)
@@ -3884,8 +4247,14 @@ static sd_bus *next_signal_peer(BusContext *c, size_t *index) {
         return NULL;
 }
 
-static void bus_emit_all(Manager *m, const char *path, const char *interface,
-                         const char *member, const char *types, ...) {
+static void bus_emit_all(
+                Manager *m,
+                const char *path,
+                const char *interface,
+                const char *member,
+                const char *types,
+                ...) {
+
         BusContext *c = m->bus;
         sd_bus *bus;
         if (!c)
@@ -3959,7 +4328,7 @@ void bus_unit_send_change(Unit *u) {
         }
 }
 
-void bus_unit_new(Unit *u) {
+static void bus_unit_new(Unit *u) {
         bus_emit_all(u->manager, "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager",
                      "UnitNew", "so", u->name, u->bus_path);
 }
@@ -4004,7 +4373,7 @@ static void bus_name_acquired(Unit *u) {
         if (u->type == UNIT_SERVICE && u->service_kind == SERVICE_DBUS &&
             u->active_state == UNIT_ACTIVATING && u->main_pid > 0) {
                 u->timeout_source = sd_event_source_disable_unref(u->timeout_source);
-                unit_enter_running_public(u);
+                unit_enter_running(u);
         }
 }
 
@@ -4023,7 +4392,7 @@ static void bus_name_lost(Unit *u) {
                  * so a crash before acquiring the name is reported by
                  * unit_child_exited(), and a clean exit without the name
                  * settles dead there too. */
-                unit_stop_now_public(u);
+                unit_stop_now(u);
         }
 }
 

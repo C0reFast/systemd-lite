@@ -9,25 +9,25 @@
 #include "manager.h"
 #include "string-util.h"
 
-const char *job_kind_to_string(JobKind kind) {
-        static const char *const names[_JOB_KIND_MAX] = {
+const char* job_kind_to_string(JobKind kind) {
+        static const char *const names[] = {
                 [JOB_START] = "start",
                 [JOB_STOP] = "stop",
                 [JOB_RELOAD] = "reload",
                 [JOB_RESTART] = "restart",
                 [JOB_TRY_RESTART] = "try-restart",
         };
-        return kind < _JOB_KIND_MAX ? names[kind] : "start";
+        return kind >= 0 && (size_t) kind < ELEMENTSOF(names) ? names[kind] : "start";
 }
 
-void job_free(Job *j) {
+Job* job_free(Job *j) {
         if (!j)
-                return;
+                return NULL;
         free(j->path);
-        free(j);
+        return mfree(j);
 }
 
-Job *job_new(Manager *m, Unit *u, JobKind kind) {
+Job* job_new(Manager *m, Unit *u, JobKind kind) {
         Job *j = new0(Job, 1);
         if (!j)
                 return NULL;
@@ -35,10 +35,8 @@ Job *job_new(Manager *m, Unit *u, JobKind kind) {
         j->unit = u;
         j->kind = kind;
         j->id = m->next_job_id++;
-        if (asprintf(&j->path, "/org/freedesktop/systemd1/job/%" PRIu32, j->id) < 0) {
-                job_free(j);
-                return NULL;
-        }
+        if (asprintf(&j->path, "/org/freedesktop/systemd1/job/%" PRIu32, j->id) < 0)
+                return job_free(j);
         return j;
 }
 
@@ -53,7 +51,7 @@ void job_install(Job *j) {
         bus_job_new(m, j);
 }
 
-Job *manager_enqueue_job(Manager *m, Unit *u, JobKind kind) {
+Job* manager_enqueue_job(Manager *m, Unit *u, JobKind kind) {
         bool start_after_stop = kind == JOB_START && u->active_state == UNIT_DEACTIVATING;
         bool noop = kind == JOB_TRY_RESTART &&
                     !IN_SET(u->active_state, UNIT_ACTIVE, UNIT_ACTIVATING, UNIT_RELOADING);

@@ -18,9 +18,9 @@
 
 #include "alloc-util.h"
 #include "fd-util.h"
+#include "in-addr-util.h"
 #include "log.h"
 #include "mkdir.h"
-#include "in-addr-util.h"
 #include "parse-util.h"
 #include "socket-util-lite.h"
 #include "socket-util.h"
@@ -182,8 +182,13 @@ static bool socket_path_is_stale(const SocketAddress *a, const char *path) {
         return lstat(path, &after) >= 0 && before.st_dev == after.st_dev && before.st_ino == after.st_ino;
 }
 
-int sockaddr_listen_open(const SocketAddress *a, int flags, int backlog,
-                         mode_t directory_mode, mode_t socket_mode) {
+int sockaddr_listen_open(
+                const SocketAddress *a,
+                int flags,
+                int backlog,
+                mode_t directory_mode,
+                mode_t socket_mode) {
+
         _cleanup_close_ int fd = -EBADF;
         const char *p;
         int r;

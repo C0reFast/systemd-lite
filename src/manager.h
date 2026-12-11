@@ -1,16 +1,19 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 #pragma once
 
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 
-#include "sd-event.h"
 #include "sd-bus.h"
-#include "unit-def.h"
-#include "time-util.h"
+#include "sd-event.h"
+
 #include "calendarspec.h"
+#include "macro.h"
+#include "time-util.h"
+#include "unit-def.h"
 
 typedef struct Manager Manager;
 typedef struct Unit Unit;
@@ -24,9 +27,10 @@ typedef enum JobKind {
         JOB_RELOAD,
         JOB_RESTART,
         JOB_TRY_RESTART,
-        _JOB_KIND_MAX,
         JOB_RELOAD_OR_RESTART,
         JOB_RELOAD_OR_TRY_RESTART,
+        _JOB_KIND_MAX,
+        _JOB_KIND_INVALID = -EINVAL,
 } JobKind;
 
 struct Job {
@@ -51,6 +55,8 @@ typedef enum ServiceKind {
         SERVICE_NOTIFY,
         SERVICE_ONESHOT,
         SERVICE_DBUS,
+        _SERVICE_KIND_MAX,
+        _SERVICE_KIND_INVALID = -EINVAL,
 } ServiceKind;
 
 typedef enum RestartPolicy {
@@ -61,6 +67,8 @@ typedef enum RestartPolicy {
         RESTART_ON_WATCHDOG,
         RESTART_ON_ABORT,
         RESTART_ALWAYS,
+        _RESTART_POLICY_MAX,
+        _RESTART_POLICY_INVALID = -EINVAL,
 } RestartPolicy;
 
 /* KillMode/KillWhom/KillOperation in the pinned src/core/kill.h and unit.h. */
@@ -69,6 +77,7 @@ typedef enum KillMode {
         KILL_PROCESS,
         KILL_MIXED,
         KILL_NONE,
+        _KILL_MODE_MAX,
         _KILL_MODE_INVALID = -EINVAL,
 } KillMode;
 
@@ -79,6 +88,7 @@ typedef enum KillWhom {
         KILL_MAIN_FAIL,
         KILL_CONTROL_FAIL,
         KILL_ALL_FAIL,
+        _KILL_WHOM_MAX,
         _KILL_WHOM_INVALID = -EINVAL,
 } KillWhom;
 
@@ -86,6 +96,8 @@ typedef enum KillOperation {
         KILL_TERMINATE,   /* stop: KillSignal= */
         KILL_RESTART,     /* restart: RestartKillSignal= (falls back to KillSignal=) */
         KILL_KILL,        /* timeout: FinalKillSignal= if SendSIGKILL= */
+        _KILL_OPERATION_MAX,
+        _KILL_OPERATION_INVALID = -EINVAL,
 } KillOperation;
 
 typedef enum CommandPhase {
@@ -97,6 +109,7 @@ typedef enum CommandPhase {
         PHASE_STOP,
         PHASE_STOP_POST,
         _PHASE_MAX,
+        _PHASE_INVALID = -EINVAL,
 } CommandPhase;
 
 struct Command {
@@ -116,6 +129,7 @@ typedef enum DependencyKind {
         DEP_PART_OF,
         DEP_BINDS_TO,
         _DEP_MAX,
+        _DEP_INVALID = -EINVAL,
 } DependencyKind;
 
 struct Dependency {
@@ -130,6 +144,8 @@ typedef enum UnitPhase {
         PHASE_MAIN,
         PHASE_STOPPING,
         PHASE_AUTO_RESTART,
+        _UNIT_PHASE_MAX,
+        _UNIT_PHASE_INVALID = -EINVAL,
 } UnitPhase;
 
 typedef struct SocketListen {
@@ -350,10 +366,10 @@ struct Manager {
         struct BusContext *bus;
 };
 
-int manager_new(Manager **ret, bool user_mode, bool test_mode, char **unit_paths);
-void manager_free(Manager *m);
-Unit *manager_get_unit(Manager *m, const char *name);
-Unit *manager_load_unit(Manager *m, const char *name);
+int manager_new(bool user_mode, bool test_mode, char **unit_paths, Manager **ret);
+Manager* manager_free(Manager *m);
+Unit* manager_get_unit(Manager *m, const char *name);
+Unit* manager_load_unit(Manager *m, const char *name);
 int manager_reload(Manager *m);
 int manager_start_unit(Manager *m, Unit *u, bool wait);
 int manager_stop_unit(Manager *m, Unit *u, bool wait);
@@ -366,50 +382,51 @@ void manager_dispatch_jobs(Manager *m);
 void manager_request_shutdown(Manager *m);
 void unit_set_state(Unit *u, UnitActiveState active, const char *substate);
 void unit_set_result(Unit *u, const char *result);
-void unit_set_status(Unit *u, const char *status);
-void unit_mark_failed(Unit *u, const char *result);
-void unit_enter_running_public(Unit *u);
-int unit_stop_now_public(Unit *u);
+void unit_enter_running(Unit *u);
+int unit_stop_now(Unit *u);
 int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process);
 void unit_child_exited(Unit *u, pid_t pid, int code, int status);
-void unit_exec_ready(Unit *u, pid_t pid);
-void unit_notify(Unit *u, const char *key, const char *value);
 int unit_add_dependency(Unit *u, DependencyKind kind, const char *name);
-const char *service_kind_to_string(ServiceKind kind);
-const char *kill_mode_to_string(KillMode mode);
+const char* service_kind_to_string(ServiceKind kind);
+const char* kill_mode_to_string(KillMode mode);
 KillMode kill_mode_from_string(const char *s);
 KillWhom kill_whom_from_string(const char *s);
 int unit_kill(Unit *u, KillWhom whom, int signo, sd_bus_error *error);
-int unit_kill_context(Unit *u, KillOperation k);
-const char *restart_policy_to_string(RestartPolicy policy);
-const char *dependency_kind_to_string(DependencyKind kind);
-char **unit_dependencies(Unit *u, DependencyKind kind);
-char **unit_inverse_dependencies(Unit *u, DependencyKind kind);
+const char* restart_policy_to_string(RestartPolicy policy);
+char** unit_dependencies(Unit *u, DependencyKind kind);
 int unit_file_state(Unit *u, char **ret);
 int unit_specifier_printf(Unit *u, const char *format, size_t max_length, char **ret);
-int manager_enable_unit_files(Manager *m, char **files, bool runtime, bool force,
-                              bool *ret_install_info, UnitFileChange **ret_changes, size_t *ret_n);
-int manager_disable_unit_files(Manager *m, char **files, bool runtime,
-                               bool *ret_install_info, UnitFileChange **ret_changes, size_t *ret_n);
-void unit_file_changes_free(UnitFileChange *changes, size_t n);
-char *manager_unit_config_path(Manager *m, bool runtime);
-int manager_save_state(Manager *m);
+int manager_enable_unit_files(
+                Manager *m,
+                char **files,
+                bool runtime,
+                bool force,
+                bool *ret_install_info,
+                UnitFileChange **ret_changes,
+                size_t *ret_n);
+int manager_disable_unit_files(
+                Manager *m,
+                char **files,
+                bool runtime,
+                bool *ret_install_info,
+                UnitFileChange **ret_changes,
+                size_t *ret_n);
+UnitFileChange* unit_file_changes_free(UnitFileChange *changes, size_t n);
 int manager_restore_state(Manager *m);
 int manager_coldplug(Manager *m);
 int manager_run_daemon(Manager *m);
 int manager_setup_notify(Manager *m);
 bool manager_has_pending_work(Manager *m);
-void manager_freep(Manager **m);
+DEFINE_TRIVIAL_CLEANUP_FUNC(Manager*, manager_free);
 int unit_load(Unit *u);
-int unit_spawn_next(Unit *u, CommandPhase phase);
-Job *job_new(Manager *m, Unit *u, JobKind kind);
-void job_free(Job *j);
+Job* job_new(Manager *m, Unit *u, JobKind kind);
+Job* job_free(Job *j);
 void job_install(Job *j);
-Job *manager_enqueue_job(Manager *m, Unit *u, JobKind kind);
+Job* manager_enqueue_job(Manager *m, Unit *u, JobKind kind);
 void manager_finish_job(Manager *m, Unit *u, const char *result);
-const char *job_kind_to_string(JobKind kind);
+const char* job_kind_to_string(JobKind kind);
 int bus_context_new(Manager *m);
-void bus_context_free(Manager *m);
+void manager_clear_bus(Manager *m);
 void bus_unit_send_change(Unit *u);
 void bus_job_removed(Manager *m, Job *j);
 void bus_job_new(Manager *m, Job *j);
@@ -418,20 +435,15 @@ void bus_unit_unwatch_name(Unit *u);
 void manager_jobs_gc(Manager *m);
 void manager_gc_units(Manager *m);
 int manager_environment_modify(Manager *m, char **minus, char **plus);
-Unit *unit_new(Manager *m, const char *name);
-void unit_free(Unit *u);
-void command_free(Command *c);
-void socket_listen_free(SocketListen *s);
-void path_spec_free(PathSpec *p);
-void timer_spec_free(TimerSpec *t);
+Unit* unit_new(Manager *m, const char *name);
+Unit* unit_free(Unit *u);
+Command* command_free(Command *c);
+SocketListen* socket_listen_free(SocketListen *s);
+PathSpec* path_spec_free(PathSpec *p);
+TimerSpec* timer_spec_free(TimerSpec *t);
 void unit_reset_config(Unit *u);
 int unit_make_transient(Unit *u);
 int unit_load_transient(Unit *u);
-void bus_unit_new(Unit *u);
+int unit_set_bad_setting(Unit *u, const char *message);
 void bus_unit_removed(Unit *u);
-int bus_unit_add_ref(Unit *u, sd_bus_message *message);
-int bus_unit_remove_ref(Unit *u, sd_bus_message *message);
 unsigned bus_unit_ref_count(Unit *u);
-int bus_unit_ref_sender(Unit *u, sd_bus_message *message);
-sd_bus *bus_context_sender_bus(Manager *m, sd_bus_message *message);
-int bus_context_watch_peer(Manager *m, sd_bus *bus, void (*handler)(void *userdata), void *userdata);

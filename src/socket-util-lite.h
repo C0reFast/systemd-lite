@@ -14,5 +14,9 @@ int sockaddr_in_port_from_string_auto(
 
 int sockaddr_listen_parse(SocketAddress *a, const char *s);
 
-int sockaddr_listen_open(const SocketAddress *a, int flags, int backlog,
-                         mode_t directory_mode, mode_t socket_mode);
+int sockaddr_listen_open(
+                const SocketAddress *a,
+                int flags,
+                int backlog,
+                mode_t directory_mode,
+                mode_t socket_mode);

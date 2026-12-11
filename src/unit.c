@@ -12,23 +12,23 @@
 #include "chase.h"
 #include "dirent-util.h"
 #include "env-util.h"
-#include "fs-util.h"
-#include "manager.h"
 #include "fd-util.h"
 #include "format-util.h"
+#include "fs-util.h"
 #include "log.h"
+#include "manager.h"
 #include "mkdir.h"
 #include "path-util.h"
-#include "stat-util.h"
 #include "set.h"
+#include "stat-util.h"
 #include "string-util.h"
 #include "strv.h"
 #include "unit-def.h"
-#include "user-util.h"
-#include "user-util-lite.h"
 #include "unit-name.h"
+#include "user-util-lite.h"
+#include "user-util.h"
 
-void command_free(Command *c) {
+Command* command_free(Command *c) {
         while (c) {
                 Command *next = c->next;
                 free(c->path);
@@ -36,31 +36,33 @@ void command_free(Command *c) {
                 free(c);
                 c = next;
         }
+        return NULL;
 }
 
-static void dependency_free(Dependency *d) {
+static Dependency* dependency_free(Dependency *d) {
         while (d) {
                 Dependency *next = d->next;
                 free(d->name);
                 free(d);
                 d = next;
         }
+        return NULL;
 }
 
-void socket_listen_free(SocketListen *s) {
+SocketListen* socket_listen_free(SocketListen *s) {
         while (s) {
                 SocketListen *next = s->next;
                 free(s->kind);
                 free(s->address);
                 sd_event_source_disable_unref(s->source);
-                if (s->fd >= 0)
-                        close(s->fd);
+                safe_close(s->fd);
                 free(s);
                 s = next;
         }
+        return NULL;
 }
 
-void path_spec_free(PathSpec *p) {
+PathSpec* path_spec_free(PathSpec *p) {
         while (p) {
                 PathSpec *next = p->next;
                 free(p->kind);
@@ -68,9 +70,10 @@ void path_spec_free(PathSpec *p) {
                 free(p);
                 p = next;
         }
+        return NULL;
 }
 
-static void unit_condition_free(UnitCondition *c) {
+static UnitCondition* unit_condition_free(UnitCondition *c) {
         while (c) {
                 UnitCondition *next = c->next;
                 free(c->kind);
@@ -78,9 +81,10 @@ static void unit_condition_free(UnitCondition *c) {
                 free(c);
                 c = next;
         }
+        return NULL;
 }
 
-void timer_spec_free(TimerSpec *t) {
+TimerSpec* timer_spec_free(TimerSpec *t) {
         while (t) {
                 TimerSpec *next = t->next;
                 free(t->kind);
@@ -89,11 +93,12 @@ void timer_spec_free(TimerSpec *t) {
                 free(t);
                 t = next;
         }
+        return NULL;
 }
 
-void unit_free(Unit *u) {
+Unit* unit_free(Unit *u) {
         if (!u)
-                return;
+                return NULL;
 
         free(u->name);
         free(u->bus_path);
@@ -143,8 +148,7 @@ void unit_free(Unit *u) {
         safe_close(u->stdin_fd);
         safe_close(u->stdout_fd);
         safe_close(u->stderr_fd);
-        if (u->exec_fd >= 0)
-                close(u->exec_fd);
+        safe_close(u->exec_fd);
         socket_listen_free(u->listen);
         free(u->socket_service);
         timer_spec_free(u->timers);
@@ -152,10 +156,10 @@ void unit_free(Unit *u) {
         free(u->timer_stamp_path);
         path_spec_free(u->paths);
         free(u->path_unit);
-        free(u);
+        return mfree(u);
 }
 
-Unit *unit_new(Manager *m, const char *name) {
+Unit* unit_new(Manager *m, const char *name) {
         Unit *u;
 
         u = new0(Unit, 1);
@@ -193,10 +197,8 @@ Unit *unit_new(Manager *m, const char *name) {
                 .timer_remain_after_elapse = true,
                 .path_directory_mode = 0755,
         };
-        if (!u->name || !u->bus_path || !u->substate || !u->result) {
-                unit_free(u);
-                return NULL;
-        }
+        if (!u->name || !u->bus_path || !u->substate || !u->result)
+                return unit_free(u);
 
         u->next = m->units;
         m->units = u;
@@ -209,30 +211,21 @@ void unit_reset_config(Unit *u) {
         if (u->transient)
                 return;
         u->description = mfree(u->description);
-        strv_free(u->documentation);
-        u->documentation = NULL;
-        strv_free(u->dropin_paths);
-        u->dropin_paths = NULL;
-        dependency_free(u->dependencies);
-        u->dependencies = NULL;
+        u->documentation = strv_free(u->documentation);
+        u->dropin_paths = strv_free(u->dropin_paths);
+        u->dependencies = dependency_free(u->dependencies);
         u->pid_file = mfree(u->pid_file);
         u->working_directory = mfree(u->working_directory);
-        strv_free(u->environment);
-        u->environment = NULL;
-        strv_free(u->environment_files);
-        u->environment_files = NULL;
-        strv_free(u->pass_environment);
-        u->pass_environment = NULL;
-        strv_free(u->unset_environment);
-        u->unset_environment = NULL;
-        strv_free(u->exec_search_path);
-        u->exec_search_path = NULL;
+        u->environment = strv_free(u->environment);
+        u->environment_files = strv_free(u->environment_files);
+        u->pass_environment = strv_free(u->pass_environment);
+        u->unset_environment = strv_free(u->unset_environment);
+        u->exec_search_path = strv_free(u->exec_search_path);
         u->user = mfree(u->user);
         u->group = mfree(u->group);
         u->bus_name = mfree(u->bus_name);
         u->standard_error = mfree(u->standard_error);
-        unit_condition_free(u->conditions);
-        u->conditions = NULL;
+        u->conditions = unit_condition_free(u->conditions);
         u->aliases = strv_free(u->aliases);
         u->wanted_by = strv_free(u->wanted_by);
         u->required_by = strv_free(u->required_by);
@@ -243,8 +236,7 @@ void unit_reset_config(Unit *u) {
         if (u->running_command && !u->executing_chain)
                 u->executing_chain = TAKE_PTR(u->commands[u->running_phase]);
         for (CommandPhase p = 0; p < _PHASE_MAX; p++) {
-                command_free(u->commands[p]);
-                u->commands[p] = NULL;
+                u->commands[p] = command_free(u->commands[p]);
         }
         u->remain_after_exit = false;
         u->refuse_manual_start = false;
@@ -278,14 +270,11 @@ void unit_reset_config(Unit *u) {
         /* Keep the live endpoints and their accept queues until the next stop. */
         if (u->type == UNIT_SOCKET && u->active_state == UNIT_ACTIVE && !u->bound_before_reload)
                 u->bound_before_reload = TAKE_PTR(u->listen);
-        socket_listen_free(u->listen);
-        u->listen = NULL;
-        timer_spec_free(u->timers);
-        u->timers = NULL;
+        u->listen = socket_listen_free(u->listen);
+        u->timers = timer_spec_free(u->timers);
         u->timer_unit = mfree(u->timer_unit);
         u->timer_stamp_path = mfree(u->timer_stamp_path);
-        path_spec_free(u->paths);
-        u->paths = NULL;
+        u->paths = path_spec_free(u->paths);
         u->path_unit = mfree(u->path_unit);
 }
 
@@ -301,6 +290,14 @@ int unit_make_transient(Unit *u) {
         return 0;
 }
 
+int unit_set_bad_setting(Unit *u, const char *message) {
+        int r;
+
+        u->load_state = UNIT_BAD_SETTING;
+        r = free_and_strdup(&u->load_error, message);
+        return r < 0 ? r : -ENOEXEC;
+}
+
 int unit_load_transient(Unit *u) {
         int r;
 
@@ -309,24 +306,15 @@ int unit_load_transient(Unit *u) {
          * % specifiers are only expanded for unit-file settings. */
         /* Same post-load rules as unit_load() in config.c for the settings a
          * transient unit can carry. */
-        if (u->type == UNIT_SERVICE && !u->commands[PHASE_START]) {
-                u->load_state = UNIT_BAD_SETTING;
-                u->load_error = strdup("Service has no ExecStart= setting");
-                return -ENOEXEC;
-        }
+        if (u->type == UNIT_SERVICE && !u->commands[PHASE_START])
+                return unit_set_bad_setting(u, "Service has no ExecStart= setting");
         if (u->type == UNIT_SERVICE && u->service_kind == SERVICE_NOTIFY &&
             u->notify_access == NOTIFY_NONE)
                 u->notify_access = NOTIFY_MAIN;
-        if (u->type == UNIT_SERVICE && u->service_kind == SERVICE_DBUS && !u->bus_name) {
-                u->load_state = UNIT_BAD_SETTING;
-                u->load_error = strdup("Service has no BusName= setting");
-                return -ENOEXEC;
-        }
-        if (u->type == UNIT_SOCKET && !u->listen) {
-                u->load_state = UNIT_BAD_SETTING;
-                u->load_error = strdup("Socket has no Listen= setting");
-                return -ENOEXEC;
-        }
+        if (u->type == UNIT_SERVICE && u->service_kind == SERVICE_DBUS && !u->bus_name)
+                return unit_set_bad_setting(u, "Service has no BusName= setting");
+        if (u->type == UNIT_SOCKET && !u->listen)
+                return unit_set_bad_setting(u, "Socket has no Listen= setting");
         if (u->type == UNIT_SOCKET && !u->socket_service) {
                 _cleanup_free_ char *service = NULL;
                 r = unit_name_change_suffix(u->name, ".service", &service);
@@ -339,11 +327,8 @@ int unit_load_transient(Unit *u) {
                 if (r < 0)
                         return r;
         }
-        if (u->type == UNIT_TIMER && !u->timers) {
-                u->load_state = UNIT_BAD_SETTING;
-                u->load_error = strdup("Timer has no On*= setting");
-                return -ENOEXEC;
-        }
+        if (u->type == UNIT_TIMER && !u->timers)
+                return unit_set_bad_setting(u, "Timer has no On*= setting");
         if (u->type == UNIT_TIMER && !u->timer_unit) {
                 _cleanup_free_ char *service = NULL;
                 r = unit_name_change_suffix(u->name, ".service", &service);
@@ -351,11 +336,8 @@ int unit_load_transient(Unit *u) {
                         return r;
                 u->timer_unit = TAKE_PTR(service);
         }
-        if (u->type == UNIT_PATH && !u->paths) {
-                u->load_state = UNIT_BAD_SETTING;
-                u->load_error = strdup("Path has no Path*= setting");
-                return -ENOEXEC;
-        }
+        if (u->type == UNIT_PATH && !u->paths)
+                return unit_set_bad_setting(u, "Path has no Path*= setting");
         if (u->type == UNIT_PATH && !u->path_unit) {
                 _cleanup_free_ char *service = NULL;
                 r = unit_name_change_suffix(u->name, ".service", &service);
@@ -394,20 +376,7 @@ int unit_add_dependency(Unit *u, DependencyKind kind, const char *name) {
         return 0;
 }
 
-static DependencyKind inverse_dependency(DependencyKind kind) {
-        switch (kind) {
-        case DEP_REQUIRES: return DEP_WANTS;
-        case DEP_WANTS: return DEP_REQUIRES;
-        case DEP_CONFLICTS: return DEP_CONFLICTS;
-        case DEP_BEFORE: return DEP_AFTER;
-        case DEP_AFTER: return DEP_BEFORE;
-        case DEP_PART_OF: return DEP_PART_OF;
-        case DEP_BINDS_TO: return DEP_BINDS_TO;
-        default: return _DEP_MAX;
-        }
-}
-
-char **unit_dependencies(Unit *u, DependencyKind kind) {
+char** unit_dependencies(Unit *u, DependencyKind kind) {
         char **ret = NULL;
 
         for (Dependency *d = u->dependencies; d; d = d->next)
@@ -416,24 +385,7 @@ char **unit_dependencies(Unit *u, DependencyKind kind) {
         return ret;
 }
 
-char **unit_inverse_dependencies(Unit *u, DependencyKind kind) {
-        char **ret = NULL;
-        DependencyKind wanted = inverse_dependency(kind);
-
-        for (Unit *other = u->manager->units; other; other = other->next) {
-                if (other == u)
-                        continue;
-                for (Dependency *d = other->dependencies; d; d = d->next)
-                        if (d->kind == wanted && streq(d->name, u->name)) {
-                                if (strv_extend(&ret, other->name) < 0)
-                                        return strv_free(ret);
-                                break;
-                        }
-        }
-        return ret;
-}
-
-const char *service_kind_to_string(ServiceKind kind) {
+const char* service_kind_to_string(ServiceKind kind) {
         static const char *const names[] = {
                 [SERVICE_SIMPLE] = "simple",
                 [SERVICE_EXEC] = "exec",
@@ -442,10 +394,10 @@ const char *service_kind_to_string(ServiceKind kind) {
                 [SERVICE_ONESHOT] = "oneshot",
                 [SERVICE_DBUS] = "dbus",
         };
-        return kind < ELEMENTSOF(names) ? names[kind] : "simple";
+        return kind >= 0 && (size_t) kind < ELEMENTSOF(names) ? names[kind] : "simple";
 }
 
-const char *restart_policy_to_string(RestartPolicy policy) {
+const char* restart_policy_to_string(RestartPolicy policy) {
         static const char *const names[] = {
                 [RESTART_NO] = "no",
                 [RESTART_ON_SUCCESS] = "on-success",
@@ -455,11 +407,11 @@ const char *restart_policy_to_string(RestartPolicy policy) {
                 [RESTART_ON_ABORT] = "on-abort",
                 [RESTART_ALWAYS] = "always",
         };
-        return policy < ELEMENTSOF(names) ? names[policy] : "no";
+        return policy >= 0 && (size_t) policy < ELEMENTSOF(names) ? names[policy] : "no";
 }
 
 /* kill_mode_table/kill_whom_table in the pinned src/core/kill.c. */
-const char *kill_mode_to_string(KillMode mode) {
+const char* kill_mode_to_string(KillMode mode) {
         static const char *const names[] = {
                 [KILL_CONTROL_GROUP] = "control-group",
                 [KILL_PROCESS] = "process",
@@ -470,7 +422,10 @@ const char *kill_mode_to_string(KillMode mode) {
 }
 
 KillMode kill_mode_from_string(const char *s) {
-        static const struct { const char *name; KillMode mode; } table[] = {
+        static const struct {
+                const char *name;
+                KillMode mode;
+        } table[] = {
                 { "control-group", KILL_CONTROL_GROUP }, { "process", KILL_PROCESS },
                 { "mixed", KILL_MIXED }, { "none", KILL_NONE },
         };
@@ -481,7 +436,10 @@ KillMode kill_mode_from_string(const char *s) {
 }
 
 KillWhom kill_whom_from_string(const char *s) {
-        static const struct { const char *name; KillWhom whom; } table[] = {
+        static const struct {
+                const char *name;
+                KillWhom whom;
+        } table[] = {
                 { "main", KILL_MAIN }, { "control", KILL_CONTROL }, { "all", KILL_ALL },
                 { "main-fail", KILL_MAIN_FAIL }, { "control-fail", KILL_CONTROL_FAIL },
                 { "all-fail", KILL_ALL_FAIL },
@@ -490,19 +448,6 @@ KillWhom kill_whom_from_string(const char *s) {
                 if (streq_ptr(s, table[i].name))
                         return table[i].whom;
         return _KILL_WHOM_INVALID;
-}
-
-const char *dependency_kind_to_string(DependencyKind kind) {
-        static const char *const names[] = {
-                [DEP_REQUIRES] = "Requires",
-                [DEP_WANTS] = "Wants",
-                [DEP_CONFLICTS] = "Conflicts",
-                [DEP_BEFORE] = "Before",
-                [DEP_AFTER] = "After",
-                [DEP_PART_OF] = "PartOf",
-                [DEP_BINDS_TO] = "BindsTo",
-        };
-        return kind < ELEMENTSOF(names) ? names[kind] : "";
 }
 
 int unit_specifier_printf(Unit *u, const char *format, size_t max_length, char **ret) {
@@ -730,17 +675,25 @@ int unit_file_state(Unit *u, char **ret) {
         return free_and_strdup(ret, state);
 }
 
-void unit_file_changes_free(UnitFileChange *changes, size_t n) {
+UnitFileChange* unit_file_changes_free(UnitFileChange *changes, size_t n) {
+        if (!changes)
+                return NULL;
+
         for (size_t i = 0; i < n; i++) {
                 free(changes[i].type);
                 free(changes[i].path);
                 free(changes[i].source);
         }
-        free(changes);
+        return mfree(changes);
 }
 
-static int unit_file_change_add(UnitFileChange **changes, size_t *n,
-                                const char *type, const char *path, const char *source) {
+static int unit_file_change_add(
+                UnitFileChange **changes,
+                size_t *n,
+                const char *type,
+                const char *path,
+                const char *source) {
+
         if (!GREEDY_REALLOC(*changes, *n + 1))
                 return -ENOMEM;
         UnitFileChange *c = &(*changes)[(*n)++];
@@ -759,8 +712,13 @@ static int unit_file_change_add(UnitFileChange **changes, size_t *n,
         return 0;
 }
 
-static int install_link(const char *source, const char *path, bool force,
-                        UnitFileChange **changes, size_t *n) {
+static int install_link(
+                const char *source,
+                const char *path,
+                bool force,
+                UnitFileChange **changes,
+                size_t *n) {
+
         int r;
 
         r = mkdir_parents(path, 0755);
@@ -783,14 +741,22 @@ static int install_link(const char *source, const char *path, bool force,
         return unit_file_change_add(changes, n, "symlink", path, source);
 }
 
-char *manager_unit_config_path(Manager *m, bool runtime) {
+static char* manager_unit_config_path(Manager *m, bool runtime) {
         if (runtime)
                 return path_join(m->runtime_root, m->user_mode ? "systemd/user" : "systemd/system");
         return strdup(m->unit_paths[0]);
 }
 
-static int enable_one_unit(Manager *m, Unit *u, const char *config, bool force, Set **visited,
-                           bool *install_info, UnitFileChange **changes, size_t *n) {
+static int enable_one_unit(
+                Manager *m,
+                Unit *u,
+                const char *config,
+                bool force,
+                Set **visited,
+                bool *install_info,
+                UnitFileChange **changes,
+                size_t *n) {
+
         _cleanup_free_ char *source = NULL;
         int r;
 
@@ -874,8 +840,15 @@ static int enable_one_unit(Manager *m, Unit *u, const char *config, bool force, 
         return 0;
 }
 
-int manager_enable_unit_files(Manager *m, char **files, bool runtime, bool force,
-                              bool *ret_install_info, UnitFileChange **ret_changes, size_t *ret_n) {
+int manager_enable_unit_files(
+                Manager *m,
+                char **files,
+                bool runtime,
+                bool force,
+                bool *ret_install_info,
+                UnitFileChange **ret_changes,
+                size_t *ret_n) {
+
         _cleanup_free_ char *config = NULL;
         _cleanup_set_free_ Set *visited = NULL;
         UnitFileChange *changes = NULL;
@@ -923,8 +896,13 @@ fail:
 
 /* Only remove links in the selected installation layer. Other search paths
  * supply fragments and vendor defaults, even if they are writable. */
-static int remove_install_links(Unit *u, const char *dir, bool dependency_dir,
-                                UnitFileChange **changes, size_t *n) {
+static int remove_install_links(
+                Unit *u,
+                const char *dir,
+                bool dependency_dir,
+                UnitFileChange **changes,
+                size_t *n) {
+
         _cleanup_closedir_ DIR *d = NULL;
         int r;
 
@@ -963,8 +941,15 @@ static int remove_install_links(Unit *u, const char *dir, bool dependency_dir,
         return 0;
 }
 
-static int disable_one_unit(Manager *m, Unit *u, const char *config, Set **visited,
-                            bool *install_info, UnitFileChange **changes, size_t *n) {
+static int disable_one_unit(
+                Manager *m,
+                Unit *u,
+                const char *config,
+                Set **visited,
+                bool *install_info,
+                UnitFileChange **changes,
+                size_t *n) {
+
         int r = set_put_strdup(visited, u->name);
         if (r <= 0)
                 return r;
@@ -981,8 +966,14 @@ static int disable_one_unit(Manager *m, Unit *u, const char *config, Set **visit
         return remove_install_links(u, config, false, changes, n);
 }
 
-int manager_disable_unit_files(Manager *m, char **files, bool runtime,
-                               bool *ret_install_info, UnitFileChange **ret_changes, size_t *ret_n) {
+int manager_disable_unit_files(
+                Manager *m,
+                char **files,
+                bool runtime,
+                bool *ret_install_info,
+                UnitFileChange **ret_changes,
+                size_t *ret_n) {
+
         _cleanup_free_ char *config = manager_unit_config_path(m, runtime);
         _cleanup_set_free_ Set *visited = NULL;
         UnitFileChange *changes = NULL;

@@ -11,28 +11,24 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/wait.h>
 #include <sys/inotify.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
-#include "sd-event.h"
 #include "sd-daemon.h"
+#include "sd-event.h"
 
 #include "alloc-util.h"
 #include "bus-common-errors.h"
-#include "socket-util-lite.h"
-#include "user-util-lite.h"
 #include "dirent-util.h"
-#include "fd-util.h"
-#include "glob-util.h"
-#include "inotify-util.h"
-#include "stat-util.h"
 #include "env-file.h"
 #include "env-util.h"
 #include "extract-word.h"
 #include "fd-util.h"
 #include "fileio.h"
 #include "fs-util.h"
+#include "glob-util.h"
+#include "inotify-util.h"
 #include "io-util.h"
 #include "list.h"
 #include "log.h"
@@ -43,13 +39,19 @@
 #include "process-util.h"
 #include "set.h"
 #include "signal-util.h"
+#include "socket-util-lite.h"
+#include "stat-util.h"
 #include "string-util.h"
 #include "strv.h"
 #include "unit-name.h"
+#include "user-util-lite.h"
 #include "user-util.h"
 
 extern char **environ;
 
+static void unit_mark_failed(Unit *u, const char *result);
+static void unit_exec_ready(Unit *u, pid_t pid);
+static int manager_save_state(Manager *m);
 static int unit_exec_ready_handler(sd_event_source *s, int fd, uint32_t revents, void *userdata);
 static int socket_dispatch_io(sd_event_source *s, int fd, uint32_t revents, void *userdata);
 static int manager_dispatch_notify_fd(sd_event_source *s, int fd, uint32_t revents, void *userdata);
@@ -60,7 +62,6 @@ static int path_arm(Unit *u);
 static void path_disarm(Unit *u);
 static void trigger_service_notify(Unit *service);
 
-static void unit_enter_running(Unit *u);
 static int unit_start_post_or_running(Unit *u);
 static void unit_enter_dead(Unit *u, bool success);
 static void unit_stop_settle(Unit *u, bool success);
@@ -68,7 +69,6 @@ static int unit_arm_timeout(Unit *u, usec_t timeout);
 static int unit_schedule_restart(Unit *u);
 static int manager_pump(Manager *m, bool wait);
 static int unit_start_now(Unit *u);
-static int unit_stop_now(Unit *u);
 static uint64_t pid_starttime(pid_t pid);
 static bool pid_starttime_matches(pid_t pid, uint64_t start_ticks);
 
@@ -189,8 +189,7 @@ static void socket_close_fds(Unit *u) {
                 }
         }
         u->socket_bind_deferred = false;
-        socket_listen_free(u->bound_before_reload);
-        u->bound_before_reload = NULL;
+        u->bound_before_reload = socket_listen_free(u->bound_before_reload);
 }
 
 static int socket_rebind_deferred(Unit *socket_unit) {
@@ -205,7 +204,7 @@ static int socket_rebind_deferred(Unit *socket_unit) {
         return r;
 }
 
-static Unit *socket_service_unit(Unit *u) {
+static Unit* socket_service_unit(Unit *u) {
         /* Cleared by manager_gc_units() when the service is collected. */
         if (u->activated_service)
                 return u->activated_service;
@@ -215,7 +214,12 @@ static Unit *socket_service_unit(Unit *u) {
         return u->activated_service;
 }
 
-static int socket_dispatch_io(sd_event_source *s _unused_, int fd _unused_, uint32_t revents _unused_, void *userdata) {
+static int socket_dispatch_io(
+                sd_event_source *s _unused_,
+                int fd _unused_,
+                uint32_t revents _unused_,
+                void *userdata) {
+
         Unit *u = ASSERT_PTR(userdata);
         Unit *service;
         Job *j;
@@ -326,18 +330,17 @@ void unit_set_result(Unit *u, const char *result) {
                 log_oom();
 }
 
-void unit_set_status(Unit *u, const char *status) {
+static void unit_set_status(Unit *u, const char *status) {
         if (free_and_strdup(&u->status_text, status) < 0)
                 log_oom();
 }
 
 static void unit_clear_running_command(Unit *u) {
         u->running_command = NULL;
-        command_free(u->executing_chain);
-        u->executing_chain = NULL;
+        u->executing_chain = command_free(u->executing_chain);
 }
 
-void unit_mark_failed(Unit *u, const char *result) {
+static void unit_mark_failed(Unit *u, const char *result) {
         unit_set_result(u, result);
         u->phase = PHASE_IDLE;
         unit_clear_running_command(u);
@@ -417,14 +420,14 @@ static int unit_build_environment(Unit *u, char ***ret) {
         }
         if (u->manager->user_mode) {
                 if (!strv_env_get(env, "XDG_RUNTIME_DIR")) {
-                        const char *xrd = getenv("XDG_RUNTIME_DIR");
+                        const char *xrd = secure_getenv("XDG_RUNTIME_DIR");
                         if (xrd && strv_extendf(&env, "XDG_RUNTIME_DIR=%s", xrd) < 0)
                                 return -ENOMEM;
                 }
                 /* The user manager's session bus address, so clients inside
                  * the service (and shells it spawns) reach the right bus. */
                 if (!strv_env_get(env, "DBUS_SESSION_BUS_ADDRESS")) {
-                        const char *xrd = getenv("XDG_RUNTIME_DIR");
+                        const char *xrd = secure_getenv("XDG_RUNTIME_DIR");
                         _cleanup_free_ char *address = NULL;
                         if (xrd) {
                                 address = path_join(xrd, "bus");
@@ -534,7 +537,7 @@ static int unit_kill_group(Unit *u, int sig, Set *except) {
 
 /* unit_kill_context(): returns >0 when a process worth waiting for was
  * signalled. KILL_KILL honours SendSIGKILL=; KILL_NONE never signals. */
-int unit_kill_context(Unit *u, KillOperation k) {
+static int unit_kill_context(Unit *u, KillOperation k) {
         _cleanup_set_free_ Set *except = NULL;
         int sig, r, ret = 0;
         bool send_sighup;
@@ -971,7 +974,7 @@ static int unit_exec_ready_handler(sd_event_source *s _unused_, int fd, uint32_t
 }
 
 /* Spawn the next command of a phase's chain; returns -ENODATA when exhausted. */
-int unit_spawn_next(Unit *u, CommandPhase phase) {
+static int unit_spawn_next(Unit *u, CommandPhase phase) {
         Command *c;
         usec_t timeout;
         int r;
@@ -1062,14 +1065,22 @@ static bool restart_policy_matches(Unit *u, bool success) {
         bool abnormal = u->exit_code != CLD_EXITED;
 
         switch (u->restart_policy) {
-        case RESTART_NO: return false;
-        case RESTART_ALWAYS: return true;
-        case RESTART_ON_SUCCESS: return success;
-        case RESTART_ON_FAILURE: return !success;
-        case RESTART_ON_ABNORMAL: return abnormal;
-        case RESTART_ON_ABORT: return abnormal;
-        case RESTART_ON_WATCHDOG: return streq_ptr(u->result, "watchdog");
-        default: return false;
+        case RESTART_NO:
+                return false;
+        case RESTART_ALWAYS:
+                return true;
+        case RESTART_ON_SUCCESS:
+                return success;
+        case RESTART_ON_FAILURE:
+                return !success;
+        case RESTART_ON_ABNORMAL:
+                return abnormal;
+        case RESTART_ON_ABORT:
+                return abnormal;
+        case RESTART_ON_WATCHDOG:
+                return streq_ptr(u->result, "watchdog");
+        default:
+                return false;
         }
 }
 
@@ -1134,12 +1145,8 @@ static void unit_enter_running_with_result(Unit *u, const char *job_result) {
         manager_finish_job(u->manager, u, job_result);
 }
 
-static void unit_enter_running(Unit *u) {
+void unit_enter_running(Unit *u) {
         unit_enter_running_with_result(u, "done");
-}
-
-void unit_enter_running_public(Unit *u) {
-        unit_enter_running(u);
 }
 
 /* Finish the stop chain: untrack any surviving processes (they are left
@@ -1390,16 +1397,14 @@ void unit_child_exited(Unit *u, pid_t pid, int code, int status) {
          * exited cleanly even when nobody requested the stop. Control
          * commands use EXIT_CLEAN_COMMAND: only exit status 0 is clean. */
         if (!success && main && code == CLD_KILLED &&
-            IN_SET(status, SIGHUP, SIGINT, SIGTERM, SIGPIPE)) {
+            IN_SET(status, SIGHUP, SIGINT, SIGTERM, SIGPIPE))
                 success = true;
-        }
         /* On an explicit stop (or STOPPING=1), death by our SIGTERM/SIGKILL
          * is the expected outcome, not a failure (upstream service_sigchld_event). */
         if (!success && u->stop_requested && !streq_ptr(u->result, "timeout") && code == CLD_KILLED &&
             (IN_SET(status, SIGTERM, SIGKILL) || status == u->kill_signal || status == u->final_kill_signal ||
-             (u->restart_kill_signal > 0 && status == u->restart_kill_signal))) {
+             (u->restart_kill_signal > 0 && status == u->restart_kill_signal)))
                 success = true;
-        }
         if (!success && status == 203 && code == CLD_EXITED)
                 log_warning("%s: failed to execute command.", u->name);
         if (ignore_failure)
@@ -1514,7 +1519,7 @@ void unit_child_exited(Unit *u, pid_t pid, int code, int status) {
         (void) unit_control_done(u, phase, success);
 }
 
-void unit_exec_ready(Unit *u, pid_t pid) {
+static void unit_exec_ready(Unit *u, pid_t pid) {
         CommandPhase phase = u->running_phase;
         usec_t timeout;
 
@@ -1542,7 +1547,7 @@ void unit_exec_ready(Unit *u, pid_t pid) {
                 (void) unit_arm_timeout(u, timeout);
 }
 
-void unit_notify(Unit *u, const char *key, const char *value) {
+static void unit_notify(Unit *u, const char *key, const char *value) {
         if (streq(key, "READY") && streq_ptr(value, "1")) {
                 /* service_notify_message(): READY=1 completes the start
                  * regardless of the sender pid; NotifyAccess= already
@@ -1572,7 +1577,7 @@ void unit_notify(Unit *u, const char *key, const char *value) {
 
 /* --- notify socket ---------------------------------------------------------- */
 
-static Unit *manager_find_unit_by_pid(Manager *m, pid_t pid) {
+static Unit* manager_find_unit_by_pid(Manager *m, pid_t pid) {
         for (Unit *u = m->units; u; u = u->next) {
                 if (u->main_pid == pid || u->control_pid == pid || u->running_pid == pid)
                         return u;
@@ -1593,7 +1598,12 @@ static Unit *manager_find_unit_by_pid(Manager *m, pid_t pid) {
         return NULL;
 }
 
-static int manager_dispatch_notify_fd(sd_event_source *s _unused_, int fd, uint32_t revents _unused_, void *userdata) {
+static int manager_dispatch_notify_fd(
+                sd_event_source *s _unused_,
+                int fd,
+                uint32_t revents _unused_,
+                void *userdata) {
+
         Manager *m = ASSERT_PTR(userdata);
         char buf[4096];
         struct iovec iovec = {
@@ -1745,7 +1755,7 @@ int manager_setup_notify(Manager *m) {
  * startup in a container), OnUnitActive/InactiveSec on the trigger's
  * timestamps, OnCalendar via the vendored calendarspec parser. */
 
-static Unit *trigger_unit(Unit *u) {
+static Unit* trigger_unit(Unit *u) {
         const char *name = u->type == UNIT_TIMER ? u->timer_unit : u->path_unit;
         if (!name)
                 return NULL;
@@ -1912,15 +1922,15 @@ static int timer_setup_persistent(Unit *u) {
         if (!u->timer_persistent)
                 return 0;
 
-        const char *data_root = getenv("SYSTEMD_LITE_DATA");
+        const char *data_root = secure_getenv("SYSTEMD_LITE_DATA");
         if (data_root)
                 dir = path_join(data_root, "systemd/timers");
         else if (u->manager->user_mode) {
-                e = getenv("XDG_DATA_HOME");
+                e = secure_getenv("XDG_DATA_HOME");
                 if (e)
                         dir = path_join(e, "systemd/timers");
                 else {
-                        const char *h = getenv("HOME") ?: "/root";
+                        const char *h = secure_getenv("HOME") ?: "/root";
                         dir = path_join(h, ".local/share/systemd/timers");
                 }
         } else
@@ -1928,7 +1938,8 @@ static int timer_setup_persistent(Unit *u) {
         if (!dir)
                 return -ENOMEM;
         _cleanup_free_ char *path = NULL;
-        if (asprintf(&path, "%s/stamp-%s", dir, u->name) < 0)
+        path = strjoin(dir, "/stamp-", u->name);
+        if (!path)
                 return -ENOMEM;
         free_and_replace(u->timer_stamp_path, path);
 
@@ -2208,7 +2219,7 @@ static int unit_start_now(Unit *u) {
         return -EOPNOTSUPP;
 }
 
-static int unit_stop_now(Unit *u) {
+int unit_stop_now(Unit *u) {
         if (u->type == UNIT_TIMER && u->timer_stamp_path) {
                 /* timer_stop() in the pinned src/core/timer.c removes the
                  * stamp so a later start does not catch up again. */
@@ -2272,10 +2283,6 @@ static int unit_stop_now(Unit *u) {
         } else
                 unit_stop_settle(u, streq_ptr(u->result, "success"));
         return 0;
-}
-
-int unit_stop_now_public(Unit *u) {
-        return unit_stop_now(u);
 }
 
 static int collect_start_closure(Unit *u, Set **closure) {
@@ -2701,14 +2708,14 @@ int manager_environment_modify(Manager *m, char **minus, char **plus) {
 
 /* --- manager lifecycle ------------------------------------------------------ */
 
-Unit *manager_get_unit(Manager *m, const char *name) {
+Unit* manager_get_unit(Manager *m, const char *name) {
         for (Unit *u = m->units; u; u = u->next)
                 if (streq(u->name, name))
                         return u;
         return NULL;
 }
 
-Unit *manager_load_unit(Manager *m, const char *name) {
+Unit* manager_load_unit(Manager *m, const char *name) {
         Unit *u;
 
         if (!unit_name_is_valid(name, UNIT_NAME_ANY))
@@ -2730,15 +2737,15 @@ Unit *manager_load_unit(Manager *m, const char *name) {
         return u;
 }
 
-static char **default_unit_paths(bool user_mode) {
+static char** default_unit_paths(bool user_mode) {
         char **paths = NULL;
         const char *config_home = NULL;
         _cleanup_free_ char *buffer = NULL;
 
         if (user_mode) {
-                config_home = getenv("XDG_CONFIG_HOME");
+                config_home = secure_getenv("XDG_CONFIG_HOME");
                 if (!config_home) {
-                        buffer = path_join(getenv("HOME") ?: "/root", ".config");
+                        buffer = path_join(secure_getenv("HOME") ?: "/root", ".config");
                         config_home = buffer;
                 }
                 if (!config_home ||
@@ -2755,7 +2762,7 @@ static char **default_unit_paths(bool user_mode) {
         return paths;
 }
 
-int manager_new(Manager **ret, bool user_mode, bool test_mode, char **unit_paths) {
+int manager_new(bool user_mode, bool test_mode, char **unit_paths, Manager **ret) {
         _cleanup_(manager_freep) Manager *m = NULL;
         int r;
 
@@ -2783,12 +2790,12 @@ int manager_new(Manager **ret, bool user_mode, bool test_mode, char **unit_paths
         }
 
         if (user_mode) {
-                const char *runtime = getenv("XDG_RUNTIME_DIR");
+                const char *runtime = secure_getenv("XDG_RUNTIME_DIR");
                 if (!runtime)
                         return -ENOTDIR;
                 m->runtime_root = strdup(runtime);
         } else
-                m->runtime_root = strdup(getenv("SYSTEMD_LITE_RUNTIME") ?: "/run");
+                m->runtime_root = strdup(secure_getenv("SYSTEMD_LITE_RUNTIME") ?: "/run");
         if (!m->runtime_root)
                 return -ENOMEM;
 
@@ -2844,9 +2851,9 @@ int manager_new(Manager **ret, bool user_mode, bool test_mode, char **unit_paths
         return 0;
 }
 
-void manager_free(Manager *m) {
+Manager* manager_free(Manager *m) {
         if (!m)
-                return;
+                return NULL;
 
         while (m->job_queue) {
                 Job *j = m->job_queue;
@@ -2855,8 +2862,7 @@ void manager_free(Manager *m) {
         while (m->jobs) {
                 Job *j = m->jobs;
                 m->jobs = j->next;
-                free(j->path);
-                free(j);
+                job_free(j);
         }
         while (m->units) {
                 Unit *u = m->units;
@@ -2871,14 +2877,7 @@ void manager_free(Manager *m) {
         sd_event_source_disable_unref(m->notify_source);
         safe_close(m->notify_fd);
         sd_event_unref(m->event);
-        free(m);
-}
-
-void manager_freep(Manager **m) {
-        if (m && *m) {
-                manager_free(*m);
-                *m = NULL;
-        }
+        return mfree(m);
 }
 
 /* --- state persistence ------------------------------------------------------
@@ -2886,7 +2885,7 @@ void manager_freep(Manager **m) {
  * mirrored to small key=value files under <runtime>/systemd-lite/. The daemon
  * uses the same files to expose state after a manager restart. */
 
-int manager_save_state(Manager *m) {
+static int manager_save_state(Manager *m) {
         if (!m->state_path)
                 return 0;
 

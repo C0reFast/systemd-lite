@@ -6,12 +6,13 @@
 #include <string.h>
 
 #include "alloc-util.h"
+#include "fd-util.h"
 #include "string-util.h"
-#include "user-util.h"
 #include "user-util-lite.h"
+#include "user-util.h"
 
 /* Account files store these fields in decimal and may pad them with zeros. */
-static const char *skip_id_padding(const char *field) {
+static const char* skip_id_padding(const char *field) {
         while (field[0] == '0' && field[1] >= '0' && field[1] <= '9')
                 field++;
         return field;
@@ -30,7 +31,7 @@ static void pack_strings(char *p, char **fields, size_t n) {
 }
 
 static int scan_passwd(uid_t by_uid, const char *by_name, struct passwd **ret) {
-        FILE *f = fopen("/etc/passwd", "re");
+        _cleanup_fclose_ FILE *f = fopen("/etc/passwd", "re");
         if (!f)
                 return -errno;
 
@@ -62,7 +63,7 @@ static int scan_passwd(uid_t by_uid, const char *by_name, struct passwd **ret) {
 
                 char *fields[5] = { name, pass, gecos, home, shell };
                 size_t extra = 0;
-                for (size_t i = 0; i < 5; i++)
+                for (size_t i = 0; i < ELEMENTSOF(fields); i++)
                         extra += strlen(fields[i]) + 1;
                 struct passwd *pw = malloc(sizeof(struct passwd) + extra);
                 if (!pw) {
@@ -70,7 +71,7 @@ static int scan_passwd(uid_t by_uid, const char *by_name, struct passwd **ret) {
                         break;
                 }
                 char *p = (char*) pw + sizeof(struct passwd);
-                pack_strings(p, fields, 5);
+                pack_strings(p, fields, ELEMENTSOF(fields));
                 *pw = (struct passwd) {
                         .pw_name = fields[0],
                         .pw_passwd = fields[1],
@@ -84,7 +85,6 @@ static int scan_passwd(uid_t by_uid, const char *by_name, struct passwd **ret) {
                 r = 0;
                 break;
         }
-        fclose(f);
         return r;
 }
 
@@ -101,7 +101,7 @@ int lite_getpwuid(uid_t uid, struct passwd **ret) {
 int lite_getgrnam(const char *name, struct group **ret) {
         if (!name || !*name)
                 return -EINVAL;
-        FILE *f = fopen("/etc/group", "re");
+        _cleanup_fclose_ FILE *f = fopen("/etc/group", "re");
         if (!f)
                 return -errno;
 
@@ -131,7 +131,7 @@ int lite_getgrnam(const char *name, struct group **ret) {
                 }
                 char **mem = (char**) (gr + 1);
                 char *fields[2] = { gname, pass };
-                pack_strings((char*) (mem + 1), fields, 2);
+                pack_strings((char*) (mem + 1), fields, ELEMENTSOF(fields));
                 mem[0] = NULL; /* supplementary member list not needed here */
                 *gr = (struct group) {
                         .gr_name = fields[0],
@@ -143,6 +143,5 @@ int lite_getgrnam(const char *name, struct group **ret) {
                 r = 0;
                 break;
         }
-        fclose(f);
         return r;
 }

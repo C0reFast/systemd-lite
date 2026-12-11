@@ -57,8 +57,13 @@ static int manager_setup_machine_id(void) {
         return 0;
 }
 
-static int on_journal_drain(sd_event_source *s _unused_, int fd, uint32_t revents _unused_, void *userdata _unused_) {
-        char buf[8192];
+static int on_journal_drain(
+                sd_event_source *s _unused_,
+                int fd,
+                uint32_t revents _unused_,
+                void *userdata _unused_) {
+
+        uint8_t buf[8192];
 
         /* Discard broker log datagrams; nothing consumes them without journald. */
         while (recv(fd, buf, sizeof buf, MSG_DONTWAIT) >= 0)
@@ -111,7 +116,11 @@ static int on_sigterm(sd_event_source *s _unused_, const struct signalfd_siginfo
         return 0;
 }
 
-static int on_sigchld(sd_event_source *s _unused_, const struct signalfd_siginfo *si _unused_, void *userdata) {
+static int on_sigchld(
+                sd_event_source *s _unused_,
+                const struct signalfd_siginfo *si _unused_,
+                void *userdata) {
+
         Manager *m = ASSERT_PTR(userdata);
 
         /* Reap adopted orphans. Service children are reaped by their own
@@ -151,7 +160,7 @@ static int on_sigchld(sd_event_source *s _unused_, const struct signalfd_siginfo
         return 0;
 }
 
-static char *find_default_target(Manager *m) {
+static char* find_default_target(Manager *m) {
         _cleanup_free_ char *link = NULL;
 
         STRV_FOREACH(dir, m->unit_paths) {
@@ -172,7 +181,8 @@ static char *find_default_target(Manager *m) {
 
 int manager_run_daemon(Manager *m) {
         _cleanup_free_ char *target_name = NULL;
-        sd_event_source *sigterm_source = NULL, *sigint_source = NULL, *sigchld_source = NULL;
+        _cleanup_(sd_event_source_unrefp) sd_event_source *sigterm_source = NULL, *sigint_source = NULL;
+        _cleanup_(sd_event_source_unrefp) sd_event_source *sigchld_source = NULL;
         Unit *target;
         int r;
 
@@ -213,31 +223,39 @@ int manager_run_daemon(Manager *m) {
                 log_warning_errno(r, "Failed to set up notify socket: %m");
 
         r = sd_event_add_signal(m->event, &sigterm_source, SIGTERM, on_sigterm, m);
-        if (r < 0)
-                return log_error_errno(r, "Failed to watch SIGTERM: %m");
+        if (r < 0) {
+                log_error_errno(r, "Failed to watch SIGTERM: %m");
+                goto finish;
+        }
         r = sd_event_add_signal(m->event, &sigint_source, SIGINT, on_sigterm, m);
-        if (r < 0)
-                return log_error_errno(r, "Failed to watch SIGINT: %m");
+        if (r < 0) {
+                log_error_errno(r, "Failed to watch SIGINT: %m");
+                goto finish;
+        }
         r = sd_event_add_signal(m->event, &sigchld_source, SIGCHLD, on_sigchld, m);
-        if (r < 0)
-                return log_error_errno(r, "Failed to watch SIGCHLD: %m");
+        if (r < 0) {
+                log_error_errno(r, "Failed to watch SIGCHLD: %m");
+                goto finish;
+        }
         /* Child sources must dispatch before this catch-all SIGCHLD handler,
          * otherwise WNOWAIT peeking would starve them. */
         (void) sd_event_source_set_priority(sigchld_source, SD_EVENT_PRIORITY_NORMAL + 10);
 
         target_name = find_default_target(m);
-        if (!target_name)
-                return log_oom();
-        m->default_target = strdup(target_name);
+        if (!target_name) {
+                r = log_oom();
+                goto finish;
+        }
+        free_and_replace(m->default_target, target_name);
 
-        target = manager_load_unit(m, target_name);
+        target = manager_load_unit(m, m->default_target);
         if (target && target->load_state == UNIT_LOADED) {
-                log_info("Starting default target %s.", target_name);
+                log_info("Starting default target %s.", m->default_target);
                 r = manager_start_unit(m, target, /* wait= */ false);
                 if (r < 0)
                         log_warning_errno(r, "Failed to enqueue default target: %m");
         } else
-                log_info("No default target %s found; idling.", target_name);
+                log_info("No default target %s found; idling.", m->default_target);
 
         /* Pump queued jobs and dispatch events in short slices so that
          * dependency ordering makes progress even without new events. */
@@ -248,13 +266,15 @@ int manager_run_daemon(Manager *m) {
                 if (m->shutting_down && !manager_has_pending_work(m))
                         break;
                 r = sd_event_run(m->event, 100 * USEC_PER_MSEC);
-                if (r < 0 && r != -EINTR)
-                        return log_error_errno(r, "Event loop failed: %m");
+                if (r < 0 && r != -EINTR) {
+                        log_error_errno(r, "Event loop failed: %m");
+                        goto finish;
+                }
         }
 
-        sd_event_source_unref(sigterm_source);
-        sd_event_source_unref(sigint_source);
-        sd_event_source_unref(sigchld_source);
-        bus_context_free(m);
-        return 0;
+        r = 0;
+
+finish:
+        manager_clear_bus(m);
+        return r;
 }
