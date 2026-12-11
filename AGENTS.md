@@ -1,5 +1,11 @@
 # AGENTS.md
 
+- Follow the [systemd coding style](docs/SYSTEMD_CODING_STYLE.md) when writing
+  or reviewing project C code. Use `PascalCase` for project struct types and
+  `snake_case` for functions and variables. Preserve protocol-defined names.
+  Project-specific requirements in this file take precedence. The guide is a
+  verbatim copy of upstream `docs/CODING_STYLE.md` at the systemd revision in
+  `vendor/REVISION`. Refresh it when updating that pin.
 - Protocol details come from `vendor/systemd` and
   `vendor/systemd/man/org.freedesktop.systemd1.xml`. Do not invent signatures,
   error names, object paths, or socket paths from memory.
