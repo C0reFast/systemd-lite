@@ -99,6 +99,26 @@ sed -i '/After=/d' child.service
 sc daemon-reload
 sc stop parent
 
+# Two pending stops can acquire a cycle while the third unit is stopping.
+unit first.service '[Unit]' Before=second.service '[Service]' 'ExecStart=/bin/sleep 40'
+unit second.service '[Unit]' PartOf=first.service Before=last.service '[Service]' 'ExecStart=/bin/sleep 40'
+unit last.service '[Unit]' PartOf=first.service '[Service]' 'ExecStart=/bin/sleep 40' \
+    'ExecStop=/bin/sh -c "while test ! -e /tmp/release; do sleep .05; done"'
+sc start first second last
+sc stop --no-block first
+await_state last deactivating
+sed -i '/Before=/a After=second.service' first.service
+sc daemon-reload
+touch /tmp/release
+await_state last inactive
+test -z "$(prop first Job)"
+test "$(state first)" = active
+test "$(state second)" = active
+sed -i '/After=/d' first.service
+sc daemon-reload
+sc stop first
+await_state second inactive
+
 unit again.service '[Service]' 'ExecStart=/bin/sleep 40' 'ExecReload=/bin/sh -c "sleep .6; exit 1"' ExecStop=/bin/touch\ /tmp/stopped
 sc start again
 sc reload --no-block again

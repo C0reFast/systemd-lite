@@ -2638,7 +2638,7 @@ static int visit_order(Unit *u, Set *closure, bool stopping, Set **visiting, Set
                 return r < 0 ? r : -ELOOP;
 
         for (Unit *other = u->manager->units; other; other = other->next)
-                if (unit_has_ordering_before(other, u)) {
+                if (stopping ? unit_has_ordering_before(u, other) : unit_has_ordering_before(other, u)) {
                         r = visit_order(other, closure, stopping, visiting, done);
                         if (r < 0)
                                 return r;
@@ -3785,19 +3785,33 @@ int manager_reload(Manager *m) {
                 if (r < 0)
                         log_warning_errno(r, "%s: failed to reload unit: %m", u->name);
         }
-        _cleanup_set_free_ Set *visiting = NULL, *done = NULL;
-        for (Unit *u = m->units; u; u = u->next)
-                if (u->start_requested && visit_order(u, NULL, false, &visiting, &done) < 0) {
+        /* Reload can introduce cycles between jobs that are still waiting.
+         * Check each ordering direction separately and leave running hooks alone. */
+        bool stopping;
+        FOREACH_ARGUMENT(stopping, true, false) {
+                _cleanup_set_free_ Set *visiting = NULL, *done = NULL;
+
+                for (Unit *u = m->units; u; u = u->next) {
+                        if (!(stopping ? u->deferred_stop : u->start_requested))
+                                continue;
+                        if (visit_order(u, NULL, stopping, &visiting, &done) >= 0)
+                                continue;
+
                         Unit *pending;
-                        SET_FOREACH(pending, visiting)
-                                if (pending->start_requested) {
+                        SET_FOREACH(pending, visiting) {
+                                if (stopping)
+                                        pending->deferred_stop = false;
+                                else {
                                         pending->start_requested = false;
                                         pending->start_dependency_failed = true;
-                                        manager_finish_job(m, pending, "dependency");
-                                        unit_resume_triggers(pending);
                                 }
+                                manager_finish_job(m, pending, "dependency");
+                                if (!stopping)
+                                        unit_resume_triggers(pending);
+                        }
                         visiting = set_free(visiting);
                 }
+        }
         return 0;
 }
 
