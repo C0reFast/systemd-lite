@@ -126,7 +126,7 @@ systemd 257 及 `vendor/systemd` 固定版本源码（版本记录见
 | `SourcePath=`（generator） | 记录来源 | 警告忽略；无 generator 执行 | 非目标 |
 | 未知键/非目标键 | 未知键报错级别可配 | 一律警告一次并忽略（见 AGENTS.md），不拒绝 unit | 简化 |
 | `daemon-reload` | 重新加载并保留运行状态、重算依赖 | 逐 unit 重读并检测等待作业的排序环，保留运行进程。未完整重建所有已派发事务 | 简化 |
-| 状态序列化 | 完整 serialize/deserialize，可跨 reexec | 冷启动按 PID 和启动时间接管存活进程，恢复通知期限、停止阶段与重试等待。无法恢复完整作业和命令链，无法确认的启动阶段按失败处理。接管正在执行的停止钩子时等待该进程退出，不重放整条链 | 简化 |
+| 状态序列化 | 完整 serialize/deserialize，可跨 reexec | 冷启动按 PID 和启动时间接管存活进程，恢复通知期限、停止信号阶段的剩余期限与重试等待。同一 boot ID 下保留已完成且 RemainAfterExit=yes 的 oneshot 状态。无法恢复完整作业和命令链，无法确认的启动阶段按失败处理。接管正在执行的停止钩子时等待该进程退出，不重放整条链 | 简化 |
 
 ## 6. D-Bus API（org.freedesktop.systemd1）
 

@@ -1578,6 +1578,9 @@ static int method_list_units_generic(
         if (r < 0)
                 return r;
         for (Unit *u = m->units; u; u = u->next) {
+                /* A previous negative lookup may now be an alias. */
+                if (manager_get_unit(m, u->name) != u)
+                        continue;
                 if (!strv_isempty(states) &&
                     !strv_contains(states, unit_active_state_to_string(u->active_state)) &&
                     !strv_contains(states, unit_load_state_to_string(u->load_state)) &&

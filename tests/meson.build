@@ -105,3 +105,9 @@ test('m14-review',
      args: [container_test, systemd_lite, 'm14-review'],
      suite: 'black-box',
      timeout: 120)
+
+test('m15-boundaries',
+     bash,
+     args: [container_test, systemd_lite, 'm15-boundaries'],
+     suite: 'black-box',
+     timeout: 120)

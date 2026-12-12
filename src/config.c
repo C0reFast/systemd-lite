@@ -1187,7 +1187,7 @@ static void unit_expand_commands(Unit *u) {
                 }
 }
 
-static int find_fragment(Unit *u) {
+static int find_fragment(Unit *u, char **ret) {
         STRV_FOREACH(path, u->manager->unit_paths) {
                 _cleanup_free_ char *candidate = NULL;
                 struct stat st;
@@ -1202,7 +1202,7 @@ static int find_fragment(Unit *u) {
                 }
                 if (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode))
                         continue;
-                return free_and_strdup(&u->fragment_path, candidate);
+                return free_and_strdup(ret, candidate);
         }
 
         if (unit_name_is_valid(u->name, UNIT_NAME_INSTANCE)) {
@@ -1216,7 +1216,7 @@ static int find_fragment(Unit *u) {
                                 if (!candidate)
                                         return -ENOMEM;
                                 if (access(candidate, F_OK) >= 0)
-                                        return free_and_strdup(&u->fragment_path, candidate);
+                                        return free_and_strdup(ret, candidate);
                         }
                 }
         }
@@ -1233,7 +1233,7 @@ int unit_load_path(Unit *u, const char *path) {
 
         unit_reset_config(u);
         u->fragment_path = mfree(u->fragment_path);
-        r = path ? free_and_strdup(&u->fragment_path, path) : find_fragment(u);
+        r = path ? free_and_strdup(&u->fragment_path, path) : find_fragment(u, &u->fragment_path);
         if (r < 0) {
                 u->load_state = UNIT_ERROR;
                 u->load_error = strdup(strerror(-r));
@@ -1315,6 +1315,9 @@ bool unit_needs_reload(Unit *u) {
 
         if (!u->fragment_path || u->transient)
                 return false;
+        _cleanup_free_ char *fragment = NULL;
+        if (find_fragment(u, &fragment) < 0 || !streq_ptr(fragment, u->fragment_path))
+                return true;
         if (stat(u->fragment_path, &st) < 0 || timespec_load(&st.st_ctim) > u->config_timestamp)
                 return true;
         if (unit_file_find_dropin_paths(NULL, u->manager->unit_paths, NULL,

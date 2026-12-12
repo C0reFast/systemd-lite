@@ -273,7 +273,8 @@ void unit_reset_config(Unit *u) {
         u->socket_service = mfree(u->socket_service);
         u->activated_service = NULL;
         /* Keep the live endpoints and their accept queues until the next stop. */
-        if (u->type == UNIT_SOCKET && u->active_state == UNIT_ACTIVE && !u->bound_before_reload)
+        if (u->type == UNIT_SOCKET && !u->bound_before_reload &&
+            (u->active_state == UNIT_ACTIVE || (u->listen && u->listen->fd >= 0)))
                 u->bound_before_reload = TAKE_PTR(u->listen);
         u->listen = socket_listen_free(u->listen);
         u->timers = timer_spec_free(u->timers);
@@ -796,6 +797,20 @@ static int enable_one_unit(
                 r = unit_name_replace_instance(u->name, u->default_instance, &instance);
                 if (r < 0)
                         return r;
+                /* An absolute template need not be searchable yet. Publish
+                 * its link in the same rollback transaction as the instance. */
+                _cleanup_free_ char *dir = NULL;
+                r = path_extract_directory(u->fragment_path, &dir);
+                if (r < 0)
+                        return r;
+                if (!strv_contains(m->unit_paths, dir)) {
+                        _cleanup_free_ char *link = path_join(config, u->name);
+                        if (!link)
+                                return -ENOMEM;
+                        r = install_link(u->fragment_path, link, force, changes, n);
+                        if (r < 0)
+                                return r;
+                }
                 Unit *other = manager_load_unit(m, instance);
                 return other ? enable_one_unit(m, other, config, force, visited, install_info, changes, n) : -EINVAL;
         }

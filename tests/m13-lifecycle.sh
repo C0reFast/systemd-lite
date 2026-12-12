@@ -221,6 +221,8 @@ sc reset-failed gate.service
 sc start gate.service
 connect
 await_state request.service active
+# Type=simple becomes active at fork, before the shell executes touch.
+for _ in {1..100}; do test -f "$root/accepted" && break; sleep .05; done
 test -f "$root/accepted"
 sc stop request.socket request.service
 

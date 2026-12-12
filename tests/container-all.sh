@@ -19,7 +19,7 @@ fi
 
 blackbox=(m1-cli m1-specifiers m1-daemon m1-service m2-dbus m3-activation
           m4-user m5-timer-path m6-install m7-socket-boot m8-usability
-          m9-transient m10-kill m11-restart m12-jobs-credentials m13-lifecycle m14-review)
+          m9-transient m10-kill m11-restart m12-jobs-credentials m13-lifecycle m14-review m15-boundaries)
 
 fails=0
 fixtures=()

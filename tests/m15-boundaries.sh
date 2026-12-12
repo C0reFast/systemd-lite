@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+# Interactions between service supervision, transactions, triggers and coldplug.
+set -Eeuo pipefail
+trap 'echo "failure on line $LINENO: $BASH_COMMAND" >&2' ERR
+source "$(dirname "$0")/require-test-container.sh"
+binary=$(realpath "${1:?}")
+root=$(mktemp -d)
+mkdir -p "$root/units"
+cd "$root/units"
+unit() { local name=$1; shift; printf '%s\n' "$@" >"$name"; }
+sc() { timeout 8 systemctl --no-pager --no-ask-password "$@"; }
+bc() { busctl --address=unix:path=/run/systemd/private call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager "$@"; }
+boot() {
+    "$binary" --test-mode --unit-path="$PWD" >>"$root/log" 2>&1 &
+    mgr=$!
+    for _ in {1..100}; do bc ListJobs >/dev/null 2>&1 && return 0; sleep .05; done
+    return 1
+}
+cleanup() {
+    local rc=$?
+    if (( rc )); then cat "$root/log" >&2; fi
+    kill -KILL "$mgr" 2>/dev/null || :
+    wait "$mgr" 2>/dev/null || :
+    rm -rf "$root"
+}
+state() { sc show "$1" -p ActiveState --value; }
+await_state() {
+    for _ in {1..100}; do [[ $(state "$1") == "$2" ]] && return 0; sleep .05; done
+    return 1
+}
+prop() { sc show "$1" -p "$2" --value; }
+fails() {
+    local rc=0
+    "$@" && return 1 || rc=$?
+    (( rc != 124 ))
+}
+gone() {
+    local pid
+    pid=$(cat "$1")
+    for _ in {1..60}; do
+        [[ ! -e /proc/$pid/status ]] && return 0
+        grep -q '^State:.*Z' "/proc/$pid/status" && return 0
+        sleep .02
+    done
+    return 1
+}
+connect() { python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX).connect(sys.argv[1])' "$1"; }
+unit fork.service '[Service]' Type=forking PIDFile=/tmp/missing TimeoutStartSec=300ms \
+    'ExecStart=/bin/sh -c "sleep 40 & echo $! >/tmp/fork"'
+unit fail.service '[Service]' Type=forking 'ExecStart=/bin/sh -c "sleep 40 & echo $! >/tmp/fail; exit 1"'
+unit mid.service '[Service]' 'ExecStart=/bin/sh -c "sleep 40 & echo $! >/tmp/mid; sleep .1"' 'ExecStartPost=/bin/sleep .4'
+unit pre.service '[Service]' 'ExecStartPre=/bin/sh -c "sleep 40 & echo $! >/tmp/pre"' 'ExecStart=/bin/sleep 40'
+boot
+trap cleanup EXIT
+for name in fork fail; do
+    fails sc start "$name"
+    gone "/tmp/$name"
+done
+sc start mid
+gone /tmp/mid
+sc start pre
+sc stop pre
+gone /tmp/pre
+
+unit port.socket '[Socket]' ListenStream=/tmp/port RemoveOnStop=yes 'ExecStartPost=/bin/sleep 1' 'ExecStopPre=/bin/sleep .6'
+unit port.service '[Service]' Sockets=port.socket 'ExecStart=/bin/sleep 40'
+sc start --no-block port.socket
+await_state port.socket activating
+test -S /tmp/port
+sc daemon-reload
+await_state port.socket active
+connect /tmp/port
+await_state port active
+sc stop port.socket port
+unit late.socket '[Socket]' ListenStream=/tmp/late RemoveOnStop=yes 'ExecStopPre=/bin/sleep .6'
+unit late.service '[Service]' Sockets=late.socket 'ExecStart=/bin/sleep 40'
+sc start late.socket
+sc stop --no-block late.socket
+await_state late.socket deactivating
+connect /tmp/late
+await_state late.socket inactive
+test "$(state late)" = inactive
+
+unit parent.service '[Service]' 'ExecStart=/bin/sleep 40' 'ExecStop=/bin/sh -c "sleep .3; echo parent >>/tmp/order"'
+unit child.service '[Unit]' PartOf=parent.service Before=parent.service '[Service]' 'ExecStart=/bin/sleep 40' 'ExecStop=/bin/sh -c "echo child >>/tmp/order"'
+sc start parent child
+sc stop parent
+await_state child inactive
+test "$(cat /tmp/order)" = $'parent\nchild'
+
+# A cyclic ordering must fail before it leaves a partial stop transaction.
+sc start parent child
+sed -i '/Before=/a After=parent.service' child.service
+sc daemon-reload
+fails sc stop parent
+test "$(state parent)" = active
+test "$(state child)" = active
+sed -i '/After=/d' child.service
+sc daemon-reload
+sc stop parent
+
+unit again.service '[Service]' 'ExecStart=/bin/sleep 40' 'ExecReload=/bin/sh -c "sleep .6; exit 1"' ExecStop=/bin/touch\ /tmp/stopped
+sc start again
+sc reload --no-block again
+await_state again reloading
+sc start again
+await_state again active
+test "$(prop again ReloadResult)" = exit-code
+sc reload --no-block again
+await_state again reloading
+sc restart again
+test -f /tmp/stopped
+
+unit tick.service '[Service]' 'ExecStart=/bin/sleep 40'
+unit tick.timer '[Timer]' OnActiveSec=100ms OnActiveSec=300ms AccuracySec=1ms
+sc start tick.service
+sc start tick.timer
+sleep .5
+sc stop tick.service
+sleep .2
+test "$(state tick)" = inactive
+unit relative.timer '[Timer]' OnUnitActiveSec=200ms AccuracySec=1ms RemainAfterElapse=no
+unit relative.service '[Service]' Type=oneshot 'ExecStart=/bin/sh -c "echo x >>/tmp/runs"'
+sc start relative.timer
+sc start relative.service
+sleep .55
+test "$(wc -l </tmp/runs)" -ge 2
+sc stop relative.timer
+unit cycle.path '[Path]' PathChanged=/tmp/edge
+unit cycle.service '[Unit]' Requires=other.service After=other.service '[Service]' ExecStart=/bin/true
+unit other.service '[Unit]' After=cycle.service '[Service]' ExecStart=/bin/true
+sc start cycle.path
+touch /tmp/edge
+for _ in {1..80}; do grep -q 'cycle.service: cannot order' "$root/log" && break; sleep .02; done
+grep -q 'cycle.service: cannot order' "$root/log"
+test "$(prop cycle.path SubState)" = waiting
+
+unit real.service '[Service]' 'ExecStart=/bin/sleep 40' '[Install]' Alias=extra.service
+test "$(prop extra LoadState)" = not-found
+bc EnableUnitFiles asbb 1 real.service false false
+sc daemon-reload
+sc start extra
+sc list-units --all --plain --no-legend >"$root/list"
+if grep -q '^extra.service ' "$root/list"; then exit 1; fi
+test "$(prop extra Id)" = real.service
+mkdir nested
+unit nested/ext@.service '[Service]' 'ExecStart=/bin/sleep 40' '[Install]' DefaultInstance=blue WantedBy=test.target
+bc EnableUnitFiles asbb 1 "$PWD/nested/ext@.service" false false
+test -L test.target.wants/ext@blue.service
+sc start ext@blue
+unit job@.service '[Service]' ExecStart=/bin/true
+test "$(prop job@one FragmentPath)" = "$PWD/job@.service"
+unit job@one.service '[Service]' ExecStart=/bin/false
+test "$(prop job@one NeedDaemonReload)" = yes
+unit history.service '[Service]' 'ExecStart=/bin/sh -c "sleep .1; exit 7"'
+sc start history
+await_state history failed
+prop history ExecStart | grep -E 'code=exited.*status=7'
+
+unit once.service '[Service]' Type=oneshot RemainAfterExit=yes 'ExecStart=/bin/sh -c "echo x >>/tmp/once"'
+for name in adopted deadline; do
+    unit "$name.service" '[Service]' 'ExecStart=/bin/sh -c "trap : TERM; while true; do sleep 1; done"' \
+        'ExecReload=/bin/sleep 10' TimeoutStopSec=2s
+done
+sc start once adopted deadline
+prop adopted MainPID >/tmp/adopted
+sleep .2
+sc stop --no-block deadline
+await_state deadline deactivating
+sleep 1.35
+kill -KILL "$mgr"; wait "$mgr" || :
+boot
+sleep 1.2
+test "$(state deadline)" = failed
+sc start once
+test "$(wc -l </tmp/once)" = 1
+sc reload --no-block adopted
+await_state adopted reloading
+fails sc stop adopted
+test "$(prop adopted Result)" = timeout
+gone /tmp/adopted
+echo 'm15-boundaries OK'
