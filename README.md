@@ -201,6 +201,12 @@ scope，供测试与嵌入场景使用。
   进程接管、通知和执行历史。场景编号见 [Changelog](CHANGELOG.md)。
 - `m15-boundaries` 覆盖残留进程、重载与停止交错、停止排序环、接管期限、
   触发器和安装状态，核对实际进程、连接及命令退出结果。
+- `m16-stress` 用 8 个并发 systemctl 客户端分批启停 32 个共享前置依赖的
+  模板实例，重复 3 轮。检查依赖执行次数、重载前后 PID、停止钩子、进程回收、
+  作业清空和管理器空闲时的文件描述符数量。
+- `m17-concurrency` 每批用 16 个 busctl 客户端向同一服务提交相同请求，
+  检查启动、重载、停止作业合并及停止期间重新启动。重载钩子阻塞期间同时读取
+  主进程属性并执行 `daemon-reload`，核对作业路径、进程身份和钩子顺序。
 
 容器只读挂载测试脚本和待测二进制。测试使用各自容器里的 `/run`、
 D-Bus 和服务目录，直接运行内部测试脚本会被拒绝。
@@ -212,6 +218,7 @@ D-Bus 和服务目录，直接运行内部测试脚本会被拒绝。
 tests/container-all.sh                             # 五个发行版均跑完整套件和启动场景
 tests/container-all.sh build/src/systemd-lite debian:13      # 指定基础镜像
 bash tests/container-test.sh build/src/systemd-lite m2-dbus  # 单项测试，默认 AlmaLinux 10
+meson test -C build --repeat 20 -j2 --print-errorlogs m16-stress m17-concurrency
 image=$(bash tests/prepare-container-image.sh rockylinux:10) &&
     SL_TEST_IMAGE="$image" meson test -C build
 tests/matrix-container.sh build/src/systemd-lite   # 五个发行版的 systemctl/busctl
