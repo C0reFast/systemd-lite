@@ -55,7 +55,7 @@ static void print_show(Unit *u, char **properties) {
                         (void) unit_file_state(u, &state);
                         printf("UnitFileState=%s\n", state ?: "");
                 } else if (STR_IN_SET(p, "MainPID", "ExecMainPID"))
-                        printf("%s=" PID_FMT "\n", p, u->main_pid);
+                        printf("%s=" PID_FMT "\n", p, streq(p, "MainPID") ? u->main_pid : u->exec_main_pid);
                 else if (streq(p, "Result"))
                         printf("Result=%s\n", u->result ?: "success");
                 else if (streq(p, "Environment")) {
@@ -118,6 +118,8 @@ static int cli_list_units(Manager *m) {
 }
 
 static int cli_list_unit_files(Manager *m) {
+        _cleanup_strv_free_ char **seen = NULL;
+
         printf("%-40s %s\n", "UNIT FILE", "STATE");
         STRV_FOREACH(dir, m->unit_paths) {
                 _cleanup_closedir_ DIR *d = opendir(*dir);
@@ -128,8 +130,10 @@ static int cli_list_unit_files(Manager *m) {
                         _cleanup_free_ char *state = NULL;
                         Unit *u;
 
-                        if (!unit_name_is_valid(de->d_name, UNIT_NAME_PLAIN|UNIT_NAME_TEMPLATE))
+                        if (!unit_name_is_valid(de->d_name, UNIT_NAME_ANY) || strv_contains(seen, de->d_name))
                                 continue;
+                        if (strv_extend(&seen, de->d_name) < 0)
+                                return -ENOMEM;
                         u = manager_load_unit(m, de->d_name);
                         if (u)
                                 (void) unit_file_state(u, &state);

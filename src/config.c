@@ -385,12 +385,6 @@ static int parse_service_sockets(
                 r = strv_extend(&u->sockets, name);
                 if (r < 0)
                         return r;
-                r = unit_add_dependency(u, DEP_WANTS, name);
-                if (r < 0)
-                        return r;
-                r = unit_add_dependency(u, DEP_AFTER, name);
-                if (r < 0)
-                        return r;
         }
         u->sockets_set = true;
         return 0;
@@ -1020,8 +1014,9 @@ static const ConfigTableItem config_items[] = {
         { "Service", "UnsetEnvironment", parse_strv_setting, 0, UNIT_OFFSET(unset_environment) },
         { "Service", "WorkingDirectory", parse_working_directory, 0, 0 },
         { "Service", "PIDFile", parse_string, 0, UNIT_OFFSET(pid_file) },
-        { "Service", "User", parse_string, 0, UNIT_OFFSET(user) },
-        { "Service", "Group", parse_string, 0, UNIT_OFFSET(group) },
+        /* Already read by parse_identity(). */
+        { "Service", "User", NULL, 0, 0 },
+        { "Service", "Group", NULL, 0, 0 },
         { "Service", "ExecSearchPath", parse_strv_setting, 0, UNIT_OFFSET(exec_search_path) },
         { "Service", "Sockets", parse_service_sockets, 0, 0 },
         { "Service", "NotifyAccess", parse_notify_access, 0, 0 },
@@ -1141,6 +1136,18 @@ static const ConfigTableItem config_items[] = {
         {}
 };
 
+/* Resolve identity before expanding settings, including earlier fragments.
+ * The normal pass must not overwrite the final identity with an earlier one. */
+static int parse_identity(Unit *u, const char *path) {
+        static const ConfigTableItem items[] = {
+                { "Service", "User", parse_string, 0, UNIT_OFFSET(user) },
+                { "Service", "Group", parse_string, 0, UNIT_OFFSET(group) },
+                {}
+        };
+
+        return config_parse(u->name, path, NULL, "Service\0", unit_item_table_lookup, items, CONFIG_PARSE_RELAXED, u, NULL);
+}
+
 static int parse_one_file(Unit *u, const char *path) {
         return config_parse(u->name, path, NULL, unit_sections,
                             unit_item_table_lookup, config_items,
@@ -1237,18 +1244,28 @@ int unit_load_path(Unit *u, const char *path) {
                 return 0;
         }
         struct stat st;
+        u->config_timestamp = now(CLOCK_REALTIME);
         if (stat(u->fragment_path, &st) >= 0 &&
             null_or_empty(&st)) {
                 u->load_state = UNIT_MASKED;
                 return 0;
         }
 
-        r = parse_one_file(u, u->fragment_path);
-        if (r < 0)
-                goto bad;
-
         r = unit_file_find_dropin_paths(NULL, u->manager->unit_paths, NULL,
                                         ".d", ".conf", u->name, NULL, &dropins);
+        if (r < 0)
+                goto bad;
+        if (u->type == UNIT_SERVICE) {
+                r = parse_identity(u, u->fragment_path);
+                if (r < 0)
+                        goto bad;
+                STRV_FOREACH(path, dropins) {
+                        r = parse_identity(u, *path);
+                        if (r < 0)
+                                goto bad;
+                }
+        }
+        r = parse_one_file(u, u->fragment_path);
         if (r < 0)
                 goto bad;
         u->dropin_paths = strv_copy(dropins);
@@ -1258,6 +1275,7 @@ int unit_load_path(Unit *u, const char *path) {
                         goto bad;
         }
 
+        dropins = strv_free(dropins);
         unit_expand_commands(u);
 
         r = unit_file_find_dropin_paths(NULL, u->manager->unit_paths, NULL,
@@ -1280,55 +1298,31 @@ int unit_load_path(Unit *u, const char *path) {
                                 (void) unit_add_dependency(u, DEP_REQUIRES, base);
                 }
 
-        if (u->type == UNIT_SERVICE && !u->commands[PHASE_START])
-                return unit_set_bad_setting(u, "Service has no ExecStart= setting");
-        if (u->type == UNIT_SERVICE && u->service_kind == SERVICE_NOTIFY &&
-            u->notify_access == NOTIFY_NONE)
-                u->notify_access = NOTIFY_MAIN; /* upstream default for Type=notify */
-        if (u->type == UNIT_SERVICE && u->service_kind == SERVICE_DBUS && !u->bus_name)
-                return unit_set_bad_setting(u, "Service has no BusName= setting");
-        if (u->type == UNIT_SOCKET) {
-                if (!u->listen)
-                        return unit_set_bad_setting(u, "Socket has no Listen= setting");
-                if (!u->socket_service) {
-                        _cleanup_free_ char *service = NULL;
-                        r = unit_name_change_suffix(u->name, ".service", &service);
-                        if (r < 0)
-                                goto bad;
-                        u->socket_service = TAKE_PTR(service);
-                }
-                r = unit_add_dependency(u, DEP_BEFORE, u->socket_service);
-                if (r < 0)
-                        goto bad;
-        }
-        if (u->type == UNIT_TIMER) {
-                if (!u->timers)
-                        return unit_set_bad_setting(u, "Timer has no On*= setting");
-                if (!u->timer_unit) {
-                        _cleanup_free_ char *service = NULL;
-                        r = unit_name_change_suffix(u->name, ".service", &service);
-                        if (r < 0)
-                                goto bad;
-                        u->timer_unit = TAKE_PTR(service);
-                }
-        }
-        if (u->type == UNIT_PATH) {
-                if (!u->paths)
-                        return unit_set_bad_setting(u, "Path has no Path*= setting");
-                if (!u->path_unit) {
-                        _cleanup_free_ char *service = NULL;
-                        r = unit_name_change_suffix(u->name, ".service", &service);
-                        if (r < 0)
-                                goto bad;
-                        u->path_unit = TAKE_PTR(service);
-                }
-        }
-        u->load_state = UNIT_LOADED;
-        u->need_daemon_reload = false;
-        return 0;
+        r = unit_validate_settings(u);
+        if (r < 0 && u->load_state != UNIT_BAD_SETTING)
+                goto bad;
+        return r;
 
 bad:
         u->load_state = UNIT_BAD_SETTING;
         free_and_strdup(&u->load_error, strerror(-r));
         return r;
+}
+
+bool unit_needs_reload(Unit *u) {
+        _cleanup_strv_free_ char **paths = NULL;
+        struct stat st;
+
+        if (!u->fragment_path || u->transient)
+                return false;
+        if (stat(u->fragment_path, &st) < 0 || timespec_load(&st.st_ctim) > u->config_timestamp)
+                return true;
+        if (unit_file_find_dropin_paths(NULL, u->manager->unit_paths, NULL,
+                                        ".d", ".conf", u->name, NULL, &paths) < 0 ||
+            !strv_equal(paths, u->dropin_paths))
+                return true;
+        STRV_FOREACH(path, paths)
+                if (stat(*path, &st) < 0 || timespec_load(&st.st_ctim) > u->config_timestamp)
+                        return true;
+        return false;
 }

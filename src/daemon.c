@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -23,7 +24,7 @@
 #include "mkdir.h"
 #include "path-util.h"
 #include "signal-util.h"
-#include "socket-util.h"
+#include "socket-util-lite.h"
 #include "string-util.h"
 #include "strv.h"
 
@@ -75,7 +76,7 @@ static int manager_setup_journal_drain(Manager *m) {
         static const char path[] = "/run/systemd/journal/socket";
         _cleanup_close_ int fd = -EBADF;
         sd_event_source *source = NULL;
-        union sockaddr_union sa = { .un.sun_family = AF_UNIX };
+        SocketAddress address;
         int r;
 
         /* dbus-broker-launch hardcodes /run/systemd/journal/socket as its log
@@ -85,18 +86,15 @@ static int manager_setup_journal_drain(Manager *m) {
          * it starts; the stale inode then simply goes unused. When /run is
          * not writable (plain USER image), the broker cannot log there at
          * all; that environment needs a writable /run (tmpfs) for a bus. */
-        if (access(path, F_OK) >= 0)
-                return 0;
-        r = mkdir_parents(path, 0755);
-        if (r < 0 && r != -EEXIST)
+        r = sockaddr_listen_parse(&address, path);
+        if (r < 0)
                 return r;
-        strcpy(sa.un.sun_path, path);
-        fd = socket(AF_UNIX, SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK, 0);
+        address.type = SOCK_DGRAM;
+        fd = sockaddr_listen_open(&address, SOCK_CLOEXEC|SOCK_NONBLOCK, 0, 0755, 0666);
+        if (fd == -EADDRINUSE)
+                return 0;
         if (fd < 0)
-                return -errno;
-        if (bind(fd, &sa.sa, offsetof(struct sockaddr_un, sun_path) + strlen(path) + 1) < 0)
-                return -errno;
-        (void) chmod(path, 0666);
+                return fd;
         r = sd_event_add_io(m->event, &source, fd, EPOLLIN, on_journal_drain, NULL);
         if (r < 0) {
                 (void) unlink(path);
@@ -200,6 +198,10 @@ int manager_run_daemon(Manager *m) {
                 return log_error_errno(errno, "Failed to open manager lock %s: %m", lock_path);
         if (flock(lock_fd, LOCK_EX|LOCK_NB) < 0)
                 return log_error_errno(errno, "Another manager already runs for %s: %m", m->runtime_root);
+
+        /* Obtain real exit status for daemonized descendants in non-PID1 mode. */
+        if (getpid() != 1 && prctl(PR_SET_CHILD_SUBREAPER, 1) < 0)
+                log_warning_errno(errno, "Cannot adopt daemonized descendants: %m");
 
         /* Only the daemon adopts persisted state: a separate CLI process
          * must not re-bind sockets or rewrite state files. */

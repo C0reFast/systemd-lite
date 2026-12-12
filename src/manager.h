@@ -41,6 +41,7 @@ struct Job {
         char *path;
         bool restart_start;
         bool start_after_stop;
+        bool dispatched;
         bool finished;
         bool retained;
         const char *result;
@@ -117,6 +118,9 @@ struct Command {
         char **argv;
         bool ignore_failure;
         bool no_env_expand;
+        pid_t pid;
+        dual_timestamp started, exited;
+        int code, status;
         Command *next;
 };
 
@@ -152,6 +156,8 @@ typedef struct SocketListen {
         char *kind;
         char *address;
         int fd;
+        dev_t device;
+        ino_t inode;
         sd_event_source *source;
         struct SocketListen *next;
 } SocketListen;
@@ -179,6 +185,7 @@ typedef struct TimerSpec {
         usec_t usec;
         CalendarSpec *calendar;
         bool disabled;
+        usec_t elapse;
         struct TimerSpec *next;
 } TimerSpec;
 
@@ -225,12 +232,18 @@ struct Unit {
         bool refuse_manual_start;
         bool refuse_manual_stop;
         bool default_dependencies;
-        bool need_daemon_reload;
+        usec_t config_timestamp;
+        bool deferred_stop;
+        bool notified_stop;
+        bool natural_stop;
+        usec_t deadline;
+        uint64_t control_starttime;
         bool stop_requested;
         bool start_requested;
         bool start_dependency_failed;
         bool reload_requested;
         bool restart_after_stop;
+        sd_event_source *socket_retry_source;
         bool socket_triggered;
         bool socket_bind_deferred;
         bool post_done;
@@ -266,7 +279,7 @@ struct Unit {
         char *group;
         char *bus_name;
         bool bus_name_owned;
-        sd_bus_slot *bus_name_slot;
+        sd_bus_slot *bus_name_slot, *owner_query;
         sd_bus_track *refs;          /* Ref()/Unref()/AddRef clients (bus only) */
         char *standard_error;
         /* StandardInput/Output/ErrorFileDescriptor (systemd-run --pipe/--pty):
@@ -451,7 +464,10 @@ PathSpec* path_spec_free(PathSpec *p);
 TimerSpec* timer_spec_free(TimerSpec *t);
 void unit_reset_config(Unit *u);
 int unit_make_transient(Unit *u);
-int unit_load_transient(Unit *u);
+int unit_validate_settings(Unit *u);
+bool unit_needs_reload(Unit *u);
+int unit_save_state(Unit *u);
+bool job_is_waiting(Job *j);
 int unit_set_bad_setting(Unit *u, const char *message);
 void bus_unit_removed(Unit *u);
 unsigned bus_unit_ref_count(Unit *u);

@@ -51,6 +51,11 @@ void job_install(Job *j) {
         bus_job_new(m, j);
 }
 
+bool job_is_waiting(Job *j) {
+        return !j->dispatched || j->start_after_stop || j->unit->deferred_stop ||
+               (j->unit->start_requested && j->unit->phase == PHASE_IDLE);
+}
+
 Job* manager_enqueue_job(Manager *m, Unit *u, JobKind kind) {
         bool start_after_stop = kind == JOB_START && u->active_state == UNIT_DEACTIVATING;
         bool noop = kind == JOB_TRY_RESTART &&
@@ -63,6 +68,18 @@ Job* manager_enqueue_job(Manager *m, Unit *u, JobKind kind) {
         Job *j = job_new(m, u, kind);
         if (!j)
                 return NULL;
+        if (noop && u->job) {
+                /* Return a separate completed job without displacing a running stop. */
+                Job *running = u->job;
+                u->job = NULL;
+                job_install(j);
+                j->finished = true;
+                j->result = "done";
+                m->n_jobs--;
+                bus_job_removed(m, j);
+                u->job = running;
+                return j;
+        }
         if (u->job)
                 manager_finish_job(m, u, "canceled");
         j->start_after_stop = start_after_stop;
@@ -77,13 +94,17 @@ void manager_finish_job(Manager *m, Unit *u, const char *result) {
 
         if (!j || j->finished)
                 return;
-        if (streq(result, "canceled") && u->phase == PHASE_IDLE)
+        if (streq(result, "canceled") && u->phase == PHASE_IDLE) {
+                u->start_dependency_failed = u->start_requested;
                 u->start_requested = false;
+                u->deferred_stop = false;
+        }
         /* Run the start phase under the original job ID and JobType. */
         if (u->restart_after_stop) {
                 u->restart_after_stop = false;
                 if (streq(result, "done") && !m->shutting_down) {
                         j->restart_start = true;
+                        j->dispatched = false;
                         manager_queue_job(m, j);
                         return;
                 }
@@ -100,7 +121,7 @@ void manager_finish_job(Manager *m, Unit *u, const char *result) {
 void manager_queue_job(Manager *m, Job *j) {
         assert(m);
         assert(j);
-        if (j->queue_next || j->queue_prev || m->job_queue == j)
+        if (j->finished || j->dispatched || j->queue_next || j->queue_prev || m->job_queue == j)
                 return; /* already queued */
         LIST_APPEND(queue, m->job_queue, j);
 }
@@ -117,6 +138,7 @@ void manager_dispatch_jobs(Manager *m) {
         while (m->job_queue) {
                 Job *j = m->job_queue;
                 LIST_REMOVE(queue, m->job_queue, j);
+                j->dispatched = true;
                 JobKind operation = j->restart_start ? JOB_START : j->kind;
                 if (!j->finished && manager_apply_job(m, j->unit, operation) < 0 && j->unit->job == j)
                         manager_finish_job(m, j->unit, "failed");

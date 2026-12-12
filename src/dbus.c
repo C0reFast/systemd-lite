@@ -513,7 +513,7 @@ static int unit_prop_dependencies(
 
         if (k >= 0)
                 deps = unit_dependencies(u, k);
-        else if (STR_IN_SET(property, "RequiredBy", "WantedBy", "BoundBy", "ConflictedBy",
+        if (STR_IN_SET(property, "Before", "After", "ConsistsOf", "RequiredBy", "WantedBy", "BoundBy", "ConflictedBy",
                             "UpheldBy", "RequisiteOf", "OnFailureOf", "OnSuccessOf",
                             "ReloadPropagatedFrom", "StopPropagatedFrom")) {
                 /* inverse dependencies */
@@ -521,6 +521,9 @@ static int unit_prop_dependencies(
                         const char *name;
                         DependencyKind kind;
                 } inverse[] = {
+                        { "Before", DEP_AFTER },
+                        { "After", DEP_BEFORE },
+                        { "ConsistsOf", DEP_PART_OF },
                         { "RequiredBy", DEP_REQUIRES },
                         { "WantedBy", DEP_WANTS },
                         { "BoundBy", DEP_BINDS_TO },
@@ -533,8 +536,8 @@ static int unit_prop_dependencies(
                         if (streq(property, inverse[i].name)) {
                                 for (Unit *other = u->manager->units; other; other = other->next)
                                         for (Dependency *d = other->dependencies; d; d = d->next)
-                                                if (d->kind == inverse[i].kind && streq(d->name, u->name)) {
-                                                        if (strv_extend(&deps, other->name) < 0)
+                                                if (d->kind == inverse[i].kind && manager_get_unit(u->manager, d->name) == u) {
+                                                        if (!strv_contains(deps, other->name) && strv_extend(&deps, other->name) < 0)
                                                                 return -ENOMEM;
                                                         break;
                                                 }
@@ -631,7 +634,7 @@ static int unit_prop_bool(
         else if (streq(property, "DefaultDependencies"))
                 b = u->default_dependencies;
         else if (streq(property, "NeedDaemonReload"))
-                b = u->need_daemon_reload;
+                b = unit_needs_reload(u);
         else if (streq(property, "ConditionResult") || streq(property, "AssertResult"))
                 b = streq(property, "AssertResult") ? true : u->condition_result;
         else if (streq(property, "GuessMainPID"))
@@ -686,7 +689,7 @@ static int unit_prop_u(
         else if (streq(property, "SocketMode"))
                 v = u->socket_mode;
         else if (streq(property, "DirectoryMode"))
-                v = 0755;
+                v = u->type == UNIT_PATH ? u->path_directory_mode : 0755;
         else if (streq(property, "NAccepted"))
                 v = u->n_accepted;
         else if (streq(property, "NConnections"))
@@ -699,8 +702,6 @@ static int unit_prop_u(
                 v = 20;
         else if (streq(property, "PollLimitBurst"))
                 v = 150;
-        else if (streq(property, "DirectoryMode"))
-                v = u->path_directory_mode;
         else if (STR_IN_SET(property, "UID", "GID"))
                 v = UID_INVALID;
         return sd_bus_message_append(reply, "u", v);
@@ -962,7 +963,6 @@ static int unit_prop_exec(
                 return r;
         if (phase >= 0)
                 for (Command *c = u->commands[phase]; c; c = c->next) {
-                        bool is_main = phase == PHASE_START;
                         r = sd_bus_message_open_container(reply, 'r', ex ? "sasasttttuii" : "sasbttttuii");
                         if (r < 0)
                                 return r;
@@ -984,13 +984,9 @@ static int unit_prop_exec(
                         if (r < 0)
                                 return r;
                         r = sd_bus_message_append(reply, "ttttuii",
-                                                  is_main ? u->start_timestamp : 0,
-                                                  is_main ? u->start_timestamp_monotonic : 0,
-                                                  is_main ? u->exit_timestamp : 0,
-                                                  is_main ? u->exit_timestamp_monotonic : 0,
-                                                  is_main ? (uint32_t) u->exec_main_pid : 0,
-                                                  is_main ? u->exit_code : 0,
-                                                  is_main ? u->exit_status : 0);
+                                                  c->started.realtime, c->started.monotonic,
+                                                  c->exited.realtime, c->exited.monotonic,
+                                                  (uint32_t) c->pid, c->code, c->status);
                         if (r < 0)
                                 return r;
                         r = sd_bus_message_close_container(reply);
@@ -1056,10 +1052,11 @@ static int unit_prop_timers_monotonic(
         for (TimerSpec *t = u->timers; t; t = t->next) {
                 if (t->calendar)
                         continue;
-                r = sd_bus_message_append(reply, "(stt)", t->kind, t->usec,
-                                          streq(t->kind, "OnActiveSec") ? u->activated_monotonic :
-                                          streq(t->kind, "OnUnitActiveSec") || streq(t->kind, "OnUnitInactiveSec") ?
-                                          u->last_trigger_monotonic : u->manager->startup_monotonic);
+                const char *suffix = endswith(t->kind, "Sec");
+                _cleanup_free_ char *name = suffix ? strndup(t->kind, suffix - t->kind) : NULL;
+                if (!name || !strextend(&name, "USec"))
+                        return -ENOMEM;
+                r = sd_bus_message_append(reply, "(stt)", name, t->usec, t->elapse);
                 if (r < 0)
                         return r;
         }
@@ -1084,7 +1081,7 @@ static int unit_prop_timers_calendar(
         for (TimerSpec *t = u->timers; t; t = t->next) {
                 if (!t->calendar)
                         continue;
-                r = sd_bus_message_append(reply, "(sst)", t->kind, t->value, u->next_elapse_real);
+                r = sd_bus_message_append(reply, "(sst)", t->kind, t->value, t->elapse);
                 if (r < 0)
                         return r;
         }
@@ -1394,6 +1391,7 @@ static void unit_reset_failed(Unit *u) {
         u->n_restarts = 0;
         u->restart_window_start = 0;
         u->n_starts = 0;
+        (void) unit_save_state(u);
         if (u->active_state == UNIT_FAILED) {
                 unit_set_result(u, "success");
                 unit_set_state(u, UNIT_INACTIVE, "dead");
@@ -2435,8 +2433,27 @@ static int transient_set_property(
                 return transient_set_strv(u, name, &u->unset_environment, message, apply, transient_env_names_valid, error);
         if (streq(name, "PassEnvironment"))
                 return transient_set_strv(u, name, &u->pass_environment, message, apply, transient_env_names_valid, error);
-        if (streq(name, "EnvironmentFiles"))
-                return transient_set_strv(u, name, &u->environment_files, message, apply, NULL, error);
+        if (streq(name, "EnvironmentFiles")) {
+                const char *path;
+                int optional;
+                bool empty = true;
+
+                r = sd_bus_message_enter_container(message, 'a', "(sb)");
+                if (r < 0)
+                        return r;
+                while ((r = sd_bus_message_read(message, "(sb)", &path, &optional)) > 0) {
+                        empty = false;
+                        if (!path_is_absolute(path))
+                                return sd_bus_error_set(error, SD_BUS_ERROR_INVALID_ARGS, "Expected absolute environment file path");
+                        if (apply && strv_extendf(&u->environment_files, "%s%s", optional ? "-" : "", path) < 0)
+                                return -ENOMEM;
+                }
+                if (r < 0)
+                        return r;
+                if (empty && apply)
+                        u->environment_files = strv_free(u->environment_files);
+                return sd_bus_message_exit_container(message);
+        }
         if (streq(name, "ExecSearchPath"))
                 return transient_set_strv(u, name, &u->exec_search_path, message, apply, NULL, error);
         if (streq(name, "StandardError")) {
@@ -2547,12 +2564,6 @@ static int transient_set_property(
                                 STRV_FOREACH(n, l) {
                                         if (strv_extend(&u->sockets, *n) < 0)
                                                 return -ENOMEM;
-                                        r = unit_add_dependency(u, DEP_WANTS, *n);
-                                        if (r < 0)
-                                                return r;
-                                        r = unit_add_dependency(u, DEP_AFTER, *n);
-                                        if (r < 0)
-                                                return r;
                                 }
                                 u->sockets_set = true;
                         }
@@ -2614,7 +2625,8 @@ static int transient_set_properties(
 /* unit_is_pristine() in the pinned src/core/unit.c. */
 static bool unit_is_pristine(Unit *u) {
         return IN_SET(u->load_state, UNIT_NOT_FOUND, UNIT_LOADED) &&
-               !u->fragment_path && !u->job && !u->transient;
+               !u->fragment_path && !u->job && !u->transient && u->active_state == UNIT_INACTIVE &&
+               u->phase == PHASE_IDLE && u->main_pid <= 0 && u->control_pid <= 0 && !u->start_requested;
 }
 
 typedef struct PendingTransient {
@@ -2658,7 +2670,7 @@ static int transient_unit_from_message(
         r = transient_set_properties(u, message, &pending->add_ref, error);
         if (r < 0)
                 return r;
-        r = unit_load_transient(u);
+        r = unit_validate_settings(u);
         if (r < 0)
                 return u->load_state == UNIT_BAD_SETTING ? unit_validate_load_state(u, error) : r;
         return 0;
@@ -2827,7 +2839,7 @@ static int method_enable_unit_files_generic(
                 goto fail;
         for (size_t i = 0; i < n_changes; i++) {
                 r = sd_bus_message_append(reply, "(sss)", changes[i].type,
-                                          changes[i].path, changes[i].source ?: "");
+                                          changes[i].path, streq(changes[i].type, "unlink") ? "" : changes[i].source ?: "");
                 if (r < 0)
                         goto fail;
         }
@@ -2926,7 +2938,7 @@ static int method_list_jobs(sd_bus_message *message, void *userdata, sd_bus_erro
                 if (j->finished)
                         continue;
                 r = sd_bus_message_append(reply, "(usssoo)", j->id, j->unit->name,
-                                          job_kind_to_string(j->kind), "running",
+                                          job_kind_to_string(j->kind), job_is_waiting(j) ? "waiting" : "running",
                                           j->unit->bus_path, j->path);
                 if (r < 0)
                         return r;
@@ -2965,7 +2977,8 @@ static int method_cancel_job(sd_bus_message *message, void *userdata, sd_bus_err
                 return r;
         for (Job *j = m->jobs; j; j = j->next)
                 if (j->id == id && !j->finished) {
-                        manager_finish_job(m, j->unit, "canceled");
+                        if (job_is_waiting(j))
+                                manager_finish_job(m, j->unit, "canceled");
                         return sd_bus_reply_method_return(message, NULL);
                 }
         return sd_bus_error_setf(error, BUS_ERROR_NO_SUCH_JOB, "Job %u not found.", id);
@@ -3202,12 +3215,12 @@ static int job_prop_state(
                 sd_bus_error *error _unused_) {
 
         Job *j = ASSERT_PTR(userdata);
-        return sd_bus_message_append(reply, "s", j->finished ? "done" : "running");
+        return sd_bus_message_append(reply, "s", j->finished ? "done" : job_is_waiting(j) ? "waiting" : "running");
 }
 
 static int job_method_cancel(sd_bus_message *message, void *userdata, sd_bus_error *error _unused_) {
         Job *j = ASSERT_PTR(userdata);
-        if (!j->finished)
+        if (!j->finished && job_is_waiting(j))
                 manager_finish_job(j->manager, j->unit, "canceled");
         return sd_bus_reply_method_return(message, NULL);
 }
@@ -3253,7 +3266,7 @@ static const sd_bus_vtable bus_unit_vtable[] = {
         UNIT_PROP("WantedBy", "as", unit_prop_dependencies, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("BoundBy", "as", unit_prop_dependencies, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("UpheldBy", "as", unit_prop_empty_as, SD_BUS_VTABLE_PROPERTY_CONST),
-        UNIT_PROP("ConsistsOf", "as", unit_prop_empty_as, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("ConsistsOf", "as", unit_prop_dependencies, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("Conflicts", "as", unit_prop_dependencies, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("ConflictedBy", "as", unit_prop_dependencies, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("Before", "as", unit_prop_dependencies, SD_BUS_VTABLE_PROPERTY_CONST),
@@ -4124,6 +4137,9 @@ static int bus_connect_api(BusContext *c) {
         if (r < 0)
                 return r;
         c->api_bus = TAKE_PTR(bus);
+        for (Unit *u = c->manager->units; u; u = u->next)
+                if (u->service_kind == SERVICE_DBUS && u->main_pid > 0)
+                        (void) bus_unit_watch_name(u);
         return 0;
 }
 
@@ -4160,6 +4176,8 @@ static int on_api_disconnected(
         /* The broker went away (restart, reload): drop the dead connection
          * and keep trying; watch_bind alone only covers the initial connect. */
         log_info("Lost connection to the message bus; reconnecting.");
+        for (Unit *u = c->manager->units; u; u = u->next)
+                bus_unit_unwatch_name(u);
         c->api_bus = sd_bus_close_unref(c->api_bus);
         c->subscribed = sd_bus_track_unref(c->subscribed);
         return bus_api_arm_reconnect(c);
@@ -4447,8 +4465,11 @@ static int on_get_name_owner(sd_bus_message *message, void *userdata, sd_bus_err
         const char *owner;
         int r;
 
-        if (sd_bus_message_is_method_error(message, NULL))
-                return 0; /* NameHasNoOwner: not acquired yet */
+        if (sd_bus_message_is_method_error(message, NULL)) {
+                if (u->active_state == UNIT_ACTIVE && sd_bus_message_is_method_error(message, SD_BUS_ERROR_NAME_HAS_NO_OWNER))
+                        (void) unit_stop_now(u);
+                return 0;
+        }
         r = sd_bus_message_read(message, "s", &owner);
         if (r < 0)
                 return r;
@@ -4474,7 +4495,7 @@ int bus_unit_watch_name(Unit *u) {
                 return r;
         /* Filter by name in the callback: sd-bus matches cannot express arg0
          * for NameOwnerChanged without a full match string. */
-        r = sd_bus_call_method_async(c->api_bus, NULL, "org.freedesktop.DBus",
+        r = sd_bus_call_method_async(c->api_bus, &u->owner_query, "org.freedesktop.DBus",
                                      "/org/freedesktop/DBus", "org.freedesktop.DBus",
                                      "GetNameOwner", on_get_name_owner, u, "s", u->bus_name);
         if (r < 0)
@@ -4484,6 +4505,7 @@ int bus_unit_watch_name(Unit *u) {
 }
 
 void bus_unit_unwatch_name(Unit *u) {
+        u->owner_query = sd_bus_slot_unref(u->owner_query);
         u->bus_name_slot = sd_bus_slot_unref(u->bus_name_slot);
         u->bus_name_owned = false;
 }

@@ -99,3 +99,9 @@ test('m13-lifecycle',
      args: [container_test, systemd_lite, 'm13-lifecycle'],
      suite: 'black-box',
      timeout: 120)
+
+test('m14-review',
+     bash,
+     args: [container_test, systemd_lite, 'm14-review'],
+     suite: 'black-box',
+     timeout: 120)

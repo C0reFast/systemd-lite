@@ -103,6 +103,14 @@ exec_child 的 unset_env 语义一致。
 - 搜索路径中同类型文件的普通别名与正名共享运行实例。指向模板文件的
   实例链接保留实例名。删除运行中服务的配置并重载后仍可停止该服务。
 
+- 自动重试与原启动作业分别结算。失败会及时返回给调用方，重试重新拉起所需依赖。
+  `Type=oneshot` 不允许 `Restart=always` 或 `on-success`，其他类型仅允许一条 ExecStart。
+- `Type=forking` 不配置 PIDFile 时，只在启动器独立进程组内寻找唯一存活候选者。
+  建议显式指定 PIDFile，特别是服务会创建新会话或多个工作进程时。
+- 套接字启动按 ExecStartPre、绑定、ExecStartPost 的顺序进行。使用 RemoveOnStop 时，
+  删除前核对路径当前指向的套接字是否仍为绑定时的节点。
+- 始终按主文件和 drop-in 合并后的 User、Group 展开身份说明符。模板别名按相同实例名解析。
+
 与标准 systemd 的逐项行为差异（含代码位置与验证依据）见
 [GAPS.md](GAPS.md)。本文件只描述已实现的契约；尚未对齐的部分记录于
 GAPS.md，对齐后从该清单移除并在此增补。
@@ -236,8 +244,13 @@ Job 语义遵循固定版本的 `src/core/job.c` 与 `src/core/transaction.c`：
 和 `JobType`，并在序列完成后结束。类型不同的请求替换待处理 job，
 原 job 发出结果为 `canceled` 的 `JobRemoved`。停止过程中收到的 `StartUnit`
 会等待停止流程结束，再按该服务类型的启动完成条件结算。对非活跃 unit 调用 `TryRestartUnit`
-会安装一个立即完成的空操作 job。没有 `ExecReload` 时 `ReloadUnit` 以
+会安装一个立即完成的空操作 job，已有停止作业继续执行。没有 `ExecReload` 时 `ReloadUnit` 以
 `org.freedesktop.systemd1.JobTypeNotApplicable` 失败。
+
+等待依赖的作业返回 `waiting`，已执行的返回 `running`。通过 Manager.CancelJob
+或 Job.Cancel 取消等待作业时，有序的 Requires 依赖方不能越过已取消的启动。
+已经开始执行的作业不受这两个方法影响。检查作业行为时应同时核对作业 ID、
+JobRemoved 的结果和最终进程，避免仅凭命令返回值判断服务是否已执行。
 
 `Type=simple` 在创建主进程后继续启动流程，`Type=exec` 则等待主程序成功执行。
 两种类型都会等待已配置的 `ExecStartPost=` 完成后再报告 `done`。
@@ -343,5 +356,6 @@ Rocky Linux 9/10 和 Debian 13 客户端。静态链接同时用 `ldd` 和 ELF �
 | 启动与停止 | notify 未就绪退出、延迟 PID 文件、失败清理、停止命令链、自动重启与手动限速 | m13-lifecycle |
 | 模板、别名与安装 | 实例依赖展开、别名共享 PID、屏蔽模板、绝对路径启用、重载后停止 | m13-lifecycle |
 | 触发器 | 有序依赖失败后恢复 socket、活跃目标不重复记时、自动创建监视目录 | m13-lifecycle |
+| 复查回归 | 作业取消与合并、自动重试、安装回滚、触发器恢复、快照接管及命令历史 | m14-review |
 | 查询 | 空名称列表、默认目标、主进程历史 PID、状态转换时间与命令标志 | m13-lifecycle |
 | 身份与环境 | 数字 UID/GID 切换、显式组说明符、环境文件路径展开和最终参数 | m12-jobs-credentials、m13-lifecycle |

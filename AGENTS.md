@@ -17,7 +17,7 @@
 - Stable container test method (use this for every full verification):
   `ninja -C build && bash tests/container-all.sh`. It runs the whole
   acceptance suite inside AlmaLinux 9/10, Rocky Linux 9/10, and Debian 13
-  containers. Each image covers the 16 black-box scripts, static linking,
+  containers. Each image covers the 17 black-box scripts, static linking,
   PID 1 cold boot, distro system-bus boot, unprivileged USER boot, and real
   systemctl/busctl client compatibility. Test fixtures build from the runtime
   stages in `examples/`.

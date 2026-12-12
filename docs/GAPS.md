@@ -78,6 +78,7 @@ systemd 257 及 `vendor/systemd` 固定版本源码（版本记录见
 | `RuntimeMaxSec=/RuntimeRandomizedExtraSec=` | 运行时限 | 警告忽略 | 非目标 |
 | `WatchdogSec=` | 心跳监督 | 警告忽略 | 非目标 |
 | `KillMode=/KillSignal=/RestartKillSignal=/SendSIGKILL=/SendSIGHUP=/FinalKillSignal=/SameProcessGroup=` | 停止信号策略 | 已实现四种 KillMode 与全部信号开关（config.c `parse_kill_mode`/`parse_signal_setting`、manager.c `unit_kill_context`）。无 cgroup，control-group 语义以子进程 `setsid()` 后的进程组 + `/proc` 后代遍历近似（manager.c `unit_kill_group`）：既脱离进程组又被 reparent 到管理器之外的进程无法找到，该逃逸场景仍为缺口；`WatchdogSignal=` 无 watchdog，仅导出默认 SIGABRT | 简化 |
+| 外部主进程退出状态 | 使用子进程退出通知 | 可接管的子进程使用真实退出状态。管理器重启后非子进程消失时无法取得退出码，ExecMainCode 为 0。对非主动停止且配置 on-failure 的服务按失败重试，可能对原本正常退出的进程多重试一次 | 简化 |
 | `PIDFile=` 安全校验 | 校验属主/符号链接链 | 读取并 `kill(pid,0)` 存活校验，无属主校验 | 简化 |
 | `User=/Group=` | 完整凭据切换（initgroups、PAM 可选） | `setgroups(0)+setgid+setuid`（manager.c），无 supplementary groups 按目标用户初始化、无 PAM；passwd/group 查询仅读 `/etc/passwd`、`/etc/group`（src/user-util-lite.c），不走 NSS（静态二进制不得 dlopen NSS 模块，发行版 nsswitch 的 sss 模块在精简镜像中缺失会令 glibc SIGFPE） | 简化 |
 | `SupplementaryGroups=/DynamicUser=` 等 | 支持 | 未知键忽略/非目标 | 非目标 |
@@ -124,8 +125,8 @@ systemd 257 及 `vendor/systemd` 固定版本源码（版本记录见
 | `UpheldBy=` | upheld 安装 | 警告忽略 | 非目标 |
 | `SourcePath=`（generator） | 记录来源 | 警告忽略；无 generator 执行 | 非目标 |
 | 未知键/非目标键 | 未知键报错级别可配 | 一律警告一次并忽略（见 AGENTS.md），不拒绝 unit | 简化 |
-| `daemon-reload` | 重新加载并保留运行状态、重算依赖 | 逐 unit 重置重读（manager.c `manager_reload`）；运行中进程保留，但依赖闭包/排序不重算事务 | 简化 |
-| 状态序列化 | 完整 serialize/deserialize，可跨 reexec | 管理器冷启动会按 PID 和启动时间接管存活进程并重新监听 socket，未保存完整作业和命令链，不支持完整 reexec | 简化 |
+| `daemon-reload` | 重新加载并保留运行状态、重算依赖 | 逐 unit 重读并检测等待作业的排序环，保留运行进程。未完整重建所有已派发事务 | 简化 |
+| 状态序列化 | 完整 serialize/deserialize，可跨 reexec | 冷启动按 PID 和启动时间接管存活进程，恢复通知期限、停止阶段与重试等待。无法恢复完整作业和命令链，无法确认的启动阶段按失败处理。接管正在执行的停止钩子时等待该进程退出，不重放整条链 | 简化 |
 
 ## 6. D-Bus API（org.freedesktop.systemd1）
 

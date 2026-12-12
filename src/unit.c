@@ -131,7 +131,7 @@ Unit* unit_free(Unit *u) {
         free(u->bus_name);
         free(u->standard_error);
         unit_condition_free(u->conditions);
-        sd_bus_slot_unref(u->bus_name_slot);
+        bus_unit_unwatch_name(u);
         strv_free(u->sockets);
         for (CommandPhase p = 0; p < _PHASE_MAX; p++)
                 command_free(u->commands[p]);
@@ -141,6 +141,7 @@ Unit* unit_free(Unit *u) {
         sd_event_source_disable_unref(u->timeout_source);
         sd_event_source_disable_unref(u->exec_source);
         sd_event_source_disable_unref(u->poll_source);
+        sd_event_source_disable_unref(u->socket_retry_source);
         sd_event_source_disable_unref(u->timer_source_real);
         sd_event_source_disable_unref(u->timer_source_monotonic);
         sd_event_source_disable_unref(u->path_source);
@@ -302,14 +303,22 @@ int unit_set_bad_setting(Unit *u, const char *message) {
         return r < 0 ? r : -ENOEXEC;
 }
 
-int unit_load_transient(Unit *u) {
+int unit_validate_settings(Unit *u) {
         int r;
 
-        /* Transient Exec* values arrive verbatim over D-Bus
-         * (bus_set_transient_exec_command in the pinned src/core/dbus-execute.c);
-         * % specifiers are only expanded for unit-file settings. */
-        /* Same post-load rules as unit_load() in config.c for the settings a
-         * transient unit can carry. */
+        STRV_FOREACH(name, u->sockets) {
+                r = unit_add_dependency(u, DEP_WANTS, *name);
+                if (r < 0)
+                        return r;
+                r = unit_add_dependency(u, DEP_AFTER, *name);
+                if (r < 0)
+                        return r;
+        }
+        if (u->type == UNIT_SERVICE && u->service_kind != SERVICE_ONESHOT &&
+            u->commands[PHASE_START] && u->commands[PHASE_START]->next)
+                return unit_set_bad_setting(u, "Only oneshot services may specify multiple ExecStart commands");
+        if (u->service_kind == SERVICE_ONESHOT && IN_SET(u->restart_policy, RESTART_ALWAYS, RESTART_ON_SUCCESS))
+                return unit_set_bad_setting(u, "Invalid restart policy for oneshot");
         if (u->type == UNIT_SERVICE && !u->commands[PHASE_START])
                 return unit_set_bad_setting(u, "Service has no ExecStart= setting");
         if (u->type == UNIT_SERVICE && u->service_kind == SERVICE_NOTIFY &&
@@ -350,7 +359,6 @@ int unit_load_transient(Unit *u) {
                 u->path_unit = TAKE_PTR(service);
         }
         u->load_state = UNIT_LOADED;
-        u->need_daemon_reload = false;
         return 0;
 }
 
@@ -634,7 +642,8 @@ static int unit_enabled_state(Unit *u, bool *persistent, bool *runtime) {
                         const char *suffix;
                         if (!path)
                                 return -ENOMEM;
-                        if (streq(de->d_name, u->name) && is_symlink(path) > 0 &&
+                        if (unit_name_is_valid(de->d_name, UNIT_NAME_ANY) && install_instance_matches(u, de->d_name) &&
+                            is_symlink(path) > 0 &&
                             link_points_to_unit(path, fragment)) {
                                 if (is_runtime)
                                         *runtime = true;
@@ -748,12 +757,17 @@ static int install_link(
                 return 0;
         if (!force || is_symlink(path) <= 0)
                 return -EEXIST;
+        _cleanup_free_ char *old = NULL;
+        r = readlink_malloc(path, &old);
+        if (r < 0)
+                return r;
         r = symlink_atomic(source, path);
         if (r < 0)
                 return r;
         r = unit_file_change_add(changes, n, "unlink", path, NULL);
         if (r < 0)
                 return r;
+        (*changes)[*n - 1].source = TAKE_PTR(old);
         return unit_file_change_add(changes, n, "symlink", path, source);
 }
 
@@ -776,6 +790,15 @@ static int enable_one_unit(
         _cleanup_free_ char *source = NULL;
         int r;
 
+        if (unit_name_is_valid(u->name, UNIT_NAME_TEMPLATE) && u->default_instance) {
+                _cleanup_free_ char *instance = NULL;
+
+                r = unit_name_replace_instance(u->name, u->default_instance, &instance);
+                if (r < 0)
+                        return r;
+                Unit *other = manager_load_unit(m, instance);
+                return other ? enable_one_unit(m, other, config, force, visited, install_info, changes, n) : -EINVAL;
+        }
         r = set_put_strdup(visited, u->name);
         if (r <= 0)
                 return r;
@@ -792,7 +815,7 @@ static int enable_one_unit(
 
         bool in_search_path = false;
         STRV_FOREACH(dir, m->unit_paths)
-                if (path_startswith(source, *dir)) {
+                if (path_startswith(source, *dir) && filename_is_valid(path_startswith(source, *dir))) {
                         in_search_path = true;
                         break;
                 }
@@ -839,14 +862,19 @@ static int enable_one_unit(
                         path = path_join(dir, u->name);
                         if (!dir || !path)
                                 return -ENOMEM;
-                        r = install_link(source, path, true, changes, n);
+                        r = install_link(source, path, force, changes, n);
                         if (r < 0)
                                 return r;
                 }
         }
 
         STRV_FOREACH(also, u->also) {
-                Unit *other = manager_load_unit(m, *also);
+                _cleanup_free_ char *expanded = NULL;
+
+                r = unit_specifier_printf(u, *also, UNIT_NAME_MAX, &expanded);
+                if (r < 0)
+                        return r;
+                Unit *other = manager_load_unit(m, expanded);
                 if (!other)
                         return -EINVAL;
                 r = enable_one_unit(m, other, config, force, visited, install_info, changes, n);
@@ -882,11 +910,15 @@ int manager_enable_unit_files(
                         r = path_extract_filename(*file, &base);
                         if (r < 0)
                                 goto fail;
-                        if (!unit_name_is_valid(base, UNIT_NAME_ANY))
-                                return -EINVAL;
+                        if (!unit_name_is_valid(base, UNIT_NAME_ANY)) {
+                                r = -EINVAL;
+                                goto fail;
+                        }
                         u = unit_new(m, base);
-                        if (!u)
-                                return -ENOMEM;
+                        if (!u) {
+                                r = -ENOMEM;
+                                goto fail;
+                        }
                         /* Install metadata must not shadow a live unit of the same name. */
                         m->units = u->next;
                         r = unit_load_path(u, *file);
@@ -898,8 +930,10 @@ int manager_enable_unit_files(
                         continue;
                 } else {
                         u = manager_load_unit(m, *file);
-                        if (!u)
-                                return -EINVAL;
+                        if (!u) {
+                                r = -EINVAL;
+                                goto fail;
+                        }
                 }
                 r = enable_one_unit(m, u, config, force, &visited, &install_info, &changes, &n);
                 if (r < 0)
@@ -910,6 +944,13 @@ int manager_enable_unit_files(
         *ret_n = n;
         return 0;
 fail:
+        for (size_t i = n; i > 0; i--) {
+                UnitFileChange *c = changes + i - 1;
+                if (streq(c->type, "symlink") && link_points_to_unit(c->path, c->source))
+                        (void) unlink(c->path);
+                else if (streq(c->type, "unlink") && c->source)
+                        (void) symlink(c->source, c->path);
+        }
         unit_file_changes_free(changes, n);
         return r;
 }
@@ -976,7 +1017,12 @@ static int disable_one_unit(
 
         *install_info |= unit_has_install_info(u);
         STRV_FOREACH(name, u->also) {
-                Unit *other = manager_load_unit(m, *name);
+                _cleanup_free_ char *expanded = NULL;
+
+                r = unit_specifier_printf(u, *name, UNIT_NAME_MAX, &expanded);
+                if (r < 0)
+                        return r;
+                Unit *other = manager_load_unit(m, expanded);
                 if (!other)
                         return -EINVAL;
                 r = disable_one_unit(m, other, config, visited, install_info, changes, n);
