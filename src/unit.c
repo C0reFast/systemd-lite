@@ -961,10 +961,11 @@ int manager_enable_unit_files(
 fail:
         for (size_t i = n; i > 0; i--) {
                 UnitFileChange *c = changes + i - 1;
-                if (streq(c->type, "symlink") && link_points_to_unit(c->path, c->source))
-                        (void) unlink(c->path);
-                else if (streq(c->type, "unlink") && c->source)
-                        (void) symlink(c->source, c->path);
+                if (streq(c->type, "symlink") && link_points_to_unit(c->path, c->source)) {
+                        if (unlink(c->path) < 0 && errno != ENOENT)
+                                log_warning_errno(errno, "Failed to remove %s during rollback: %m", c->path);
+                } else if (streq(c->type, "unlink") && c->source && symlink(c->source, c->path) < 0)
+                        log_warning_errno(errno, "Failed to restore %s during rollback: %m", c->path);
         }
         unit_file_changes_free(changes, n);
         return r;

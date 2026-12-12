@@ -196,6 +196,9 @@ unit clash.service '[Service]' ExecStart=/bin/true '[Install]' WantedBy=clash.ta
 ln -s ../one.service clash.target.wants/clash.service
 fails bc EnableUnitFiles asbb 1 clash.service false false
 test "$(readlink clash.target.wants/clash.service)" = ../one.service
+# A later failure must restore the exact relative target replaced by force.
+fails bc EnableUnitFiles asbb 2 clash.service missing-install.service false true
+test "$(readlink clash.target.wants/clash.service)" = ../one.service
 unit nested/local.service '[Service]' ExecStart=/bin/true '[Install]' WantedBy=test.target
 bc EnableUnitFiles asbb 1 "$PWD/nested/local.service" false false
 test "$(prop local LoadState)" = loaded
