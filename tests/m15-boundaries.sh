@@ -119,6 +119,16 @@ sleep .5
 sc stop tick.service
 sleep .2
 test "$(state tick)" = inactive
+test "$(prop tick.timer SubState)" = elapsed
+# Reload must preserve deadlines consumed while the target was busy.
+sc daemon-reload
+sleep .2
+test "$(state tick)" = inactive
+test "$(prop tick.timer SubState)" = elapsed
+# An explicit restart creates a new activation with fresh deadlines.
+sc restart tick.timer
+await_state tick active
+sc stop tick.timer tick.service
 unit relative.timer '[Timer]' OnUnitActiveSec=200ms AccuracySec=1ms RemainAfterElapse=no
 unit relative.service '[Service]' Type=oneshot 'ExecStart=/bin/sh -c "echo x >>/tmp/runs"'
 sc start relative.timer

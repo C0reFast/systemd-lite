@@ -3742,8 +3742,23 @@ int manager_reload(Manager *m) {
                         continue;
                 if (u->load_state == UNIT_STUB)
                         continue;
+                /* Busy targets consume one-shot rules without advancing LastTriggerUSec.
+                 * Preserve those rules across reload, but allow edited deadlines to fire. */
+                TimerSpec *previous = NULL;
+                if (u->type == UNIT_TIMER && u->active_state == UNIT_ACTIVE) {
+                        if (streq_ptr(u->substate, "running"))
+                                timer_consume_elapsed(u);
+                        previous = TAKE_PTR(u->timers);
+                }
                 u->load_state = UNIT_STUB;
                 r = unit_load(u);
+                for (TimerSpec *old = previous; old; old = old->next)
+                        if (old->disabled)
+                                for (TimerSpec *t = u->timers; t; t = t->next)
+                                        if (old->usec == t->usec && streq(old->kind, t->kind))
+                                                t->disabled = true;
+                timer_spec_free(previous);
+
                 if (u->start_requested && u->load_state != UNIT_LOADED && u->phase == PHASE_IDLE) {
                         u->start_requested = false;
                         manager_finish_job(m, u, "failed");
