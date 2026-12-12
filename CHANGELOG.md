@@ -4,6 +4,11 @@
 
 ## 未发布 · 2026-12-12
 
+### 第五轮 · 全量复验（代码 `a3db1ec`）
+
+- 复查前四轮变更，未发现新的可复现问题。执行 `ninja -C build && bash tests/container-all.sh`，AlmaLinux 9/10、Rocky Linux 9/10 和 Debian 13 各通过 18 组黑盒测试，共 90 组。五个镜像均通过静态链接、PID 1 冷启动、发行版系统总线、非特权用户启动及真实 systemctl/busctl 客户端验证（systemd 252、257）。
+- 独立 Release 干净构建无编译或链接警告。该二进制在 Debian 13 容器内通过静态链接检查及 m1-service、m14-review、m15-boundaries 回归。已知兼容性限制仍见 [GAPS.md](docs/GAPS.md)。
+
 ### 第四轮 · 安装回滚与 Release 构建（基线 `1146fe5`）
 
 - Release 干净构建暴露了忽略 `symlink()` 返回值的编译错误。回滚删除新链接或恢复旧链接失败时记录路径及系统错误，调用方仍收到最初的启用错误。保留编译器和链接器的严格检查。
