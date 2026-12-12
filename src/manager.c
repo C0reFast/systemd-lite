@@ -1331,12 +1331,25 @@ static void unit_enter_dead(Unit *u, bool success) {
                 unit_resume_triggers(u);
 }
 
+/* A successfully started service still runs ExecStop when its main process
+ * has already exited. Failed activation goes straight to ExecStopPost. */
+static void unit_stop_after_exit(Unit *u) {
+        u->natural_stop = true;
+        if (u->commands[PHASE_STOP]) {
+                if (unit_begin_phase(u, PHASE_STOP) >= 0)
+                        return;
+                if (streq_ptr(u->result, "success"))
+                        unit_set_result(u, "resources");
+        }
+        unit_stop_settle(u, streq_ptr(u->result, "success"));
+}
+
 static void unit_finish_reload(Unit *u, const char *result) {
         u->reload_requested = false;
         u->reload_result = result;
         if (u->main_pid <= 0 && (!u->remain_after_exit || !streq_ptr(u->result, "success"))) {
                 manager_finish_job(u->manager, u, "failed");
-                unit_stop_settle(u, streq_ptr(u->result, "success"));
+                unit_stop_after_exit(u);
         } else
                 unit_enter_running_with_result(u, streq(result, "success") || (u->job && u->job->kind == JOB_START) ?
                                                 "done" : "failed");
@@ -1409,7 +1422,10 @@ static int unit_control_done(Unit *u, CommandPhase phase, bool success, int code
                 if (u->type == UNIT_SERVICE && u->main_pid <= 0) {
                         bool main_success = streq_ptr(u->result, "success");
                         if (!main_success || !u->remain_after_exit) {
-                                unit_stop_settle(u, main_success);
+                                if (main_success)
+                                        unit_stop_after_exit(u);
+                                else
+                                        unit_stop_settle(u, false);
                                 return 0;
                         }
                 }
@@ -1694,12 +1710,11 @@ void unit_child_exited(Unit *u, pid_t pid, int code, int status) {
                         unit_enter_running(u);
                         return;
                 }
-                if (u->phase == PHASE_IDLE && !u->stop_requested) {
-                        u->natural_stop = true;
-                        if (u->commands[PHASE_STOP] && unit_begin_phase(u, PHASE_STOP) >= 0)
-                                return;
-                }
-                unit_stop_settle(u, success);
+                if (!u->stop_requested &&
+                    (u->phase == PHASE_IDLE || (u->service_kind == SERVICE_ONESHOT && success)))
+                        unit_stop_after_exit(u);
+                else
+                        unit_stop_settle(u, success);
                 return;
         }
 
@@ -3443,11 +3458,9 @@ static int unit_poll_handler(sd_event_source *s, uint64_t usec _unused_, void *u
         u->timeout_source = sd_event_source_disable_unref(u->timeout_source);
         if (u->phase == PHASE_STOPPING)
                 unit_stop_settle(u, streq_ptr(u->result, "success"));
-        else if (u->phase == PHASE_IDLE && u->commands[PHASE_STOP] && !u->remain_after_exit) {
-                u->natural_stop = true;
-                if (unit_begin_phase(u, PHASE_STOP) < 0)
-                        unit_stop_settle(u, false);
-        } else if (u->remain_after_exit && streq_ptr(u->result, "success"))
+        else if (u->phase == PHASE_IDLE && (!u->remain_after_exit || !streq_ptr(u->result, "success")))
+                unit_stop_after_exit(u);
+        else if (u->remain_after_exit && streq_ptr(u->result, "success"))
                 unit_enter_running(u);
         else
                 unit_stop_settle(u, streq_ptr(u->result, "success"));

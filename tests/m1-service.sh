@@ -260,6 +260,7 @@ wait_state ignore-reload.service active
 printf '%s\n' '[Service]' 'RemainAfterExit=yes' \
     "ExecStart=/bin/sh -c 'while test ! -e $root/main-exit; do sleep .05; done; exit 7'" \
     "ExecReload=/bin/sh -c 'touch $root/main-exit; while test ! -e $root/reload-done; do sleep .05; done'" \
+    "ExecStop=/bin/touch $root/reload-stopped" \
     >"$units/main-failed.service"
 sc start main-failed.service
 sc --no-block reload main-failed.service
@@ -272,5 +273,28 @@ touch "$root/reload-done"
 wait_state main-failed.service failed
 test "$(sc show main-failed.service -p Result --value)" = exit-code
 test "$(sc show main-failed.service -p ExecMainStatus --value)" = 7
+
+test -f "$root/reload-stopped"
+
+# Successful activation with no remaining main process still runs ExecStop.
+for hook in /bin/true /bin/false; do
+    printf '%s\n' '[Service]' Type=oneshot ExecStart=/bin/true "ExecStartPost=$hook" \
+        "ExecStop=/bin/sh -c 'echo stop >>$root/sequence'" \
+        "ExecStopPost=/bin/sh -c 'echo post >>$root/sequence'" >"$units/finish.service"
+    sc daemon-reload
+    : >"$root/sequence"
+    if [[ $hook = /bin/true ]]; then
+        sc start finish.service
+        test "$(cat "$root/sequence")" = $'stop\npost'
+    else
+        if sc start finish.service; then exit 1; fi
+        test "$(cat "$root/sequence")" = post
+    fi
+done
+printf '%s\n' '[Service]' Type=oneshot ExecStart=/bin/true ExecStop=/missing \
+    "ExecStopPost=/bin/touch $root/cleaned" >"$units/short.service"
+if sc start short.service; then exit 1; fi
+test "$(sc show short.service -p Result --value)" = resources
+test -f "$root/cleaned"
 
 echo "m1-service OK"
