@@ -18,7 +18,7 @@ units="$root/units"
 mkdir -p "$units"
 
 printf '%s\n' \
-    '[Unit]' 'Description=M2 demo service' \
+    '[Unit]' 'Description=M2 demo service' 'StartLimitIntervalSec=0' \
     '[Service]' 'Type=oneshot' 'RemainAfterExit=yes' \
     "ExecStart=/bin/sh -c 'printf started >$root/started'" \
     "ExecStop=/bin/sh -c 'printf stopped >$root/stopped'" \

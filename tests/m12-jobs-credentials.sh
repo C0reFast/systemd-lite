@@ -209,6 +209,12 @@ if ! sc start zero-group.service || [[ $(cat "$root/home/named-gid") != 1001 ]];
     echo "Expected leading-zero group GID to resolve to decimal 1001" >&2
     fails=1
 fi
+printf '%s\n' '[Service]' Type=oneshot User=1000 Group=1001 'WorkingDirectory=~' \
+    "ExecStart=/bin/sh -c 'id -u >$root/home/actual-uid; id -g >$root/home/actual-gid'" \
+    'ExecStart=/bin/test %U = 1000' 'ExecStart=/bin/test %G = 1001' >"$units/numeric.service"
+sc start numeric.service
+test "$(cat "$root/home/actual-uid")" = 1000
+test "$(cat "$root/home/actual-gid")" = 1001
 jobs=$(bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager ListJobs)
 if [[ "$jobs" != 'a(usssoo) 0' ]]; then
     echo "Expected an empty job list, got $jobs" >&2

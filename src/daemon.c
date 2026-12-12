@@ -160,7 +160,7 @@ static int on_sigchld(
         return 0;
 }
 
-static char* find_default_target(Manager *m) {
+char* find_default_target(Manager *m) {
         _cleanup_free_ char *link = NULL;
 
         STRV_FOREACH(dir, m->unit_paths) {

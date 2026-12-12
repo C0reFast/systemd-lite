@@ -19,6 +19,7 @@
 #include "set.h"
 #include "signal-util.h"
 #include "specifier.h"
+#include "stat-util.h"
 #include "string-util.h"
 #include "strv.h"
 #include "unit-name.h"
@@ -52,16 +53,16 @@ static int unit_item_table_lookup(
 }
 
 static int parse_string(
-                const char *unit _unused_,
-                const char *filename _unused_,
-                unsigned line _unused_,
+                const char *unit,
+                const char *filename,
+                unsigned line,
                 const char *section _unused_,
                 unsigned section_line _unused_,
-                const char *lvalue _unused_,
+                const char *lvalue,
                 int ltype _unused_,
                 const char *rvalue,
                 void *data,
-                void *userdata _unused_) {
+                void *userdata) {
 
         char **s = ASSERT_PTR(data);
         _cleanup_free_ char *copy = NULL;
@@ -70,7 +71,14 @@ static int parse_string(
                 *s = mfree(*s);
                 return 0;
         }
-        copy = strdup(rvalue);
+        if (STR_IN_SET(lvalue, "Description", "Service", "Unit", "PIDFile", "BusName")) {
+                int r = unit_specifier_printf(userdata, rvalue, PATH_MAX, &copy);
+                if (r < 0) {
+                        log_syntax(unit, LOG_WARNING, filename, line, r, "Invalid %s= specifier, ignoring: %s", lvalue, rvalue);
+                        return 0;
+                }
+        } else
+                copy = strdup(rvalue);
         if (!copy)
                 return -ENOMEM;
         free_and_replace(*s, copy);
@@ -112,16 +120,19 @@ static int parse_usec_setting(
                 int ltype _unused_,
                 const char *rvalue,
                 void *data,
-                void *userdata _unused_) {
+                void *userdata) {
 
-        usec_t *t = data;
+        Unit *u = ASSERT_PTR(userdata);
+        usec_t value;
         int r;
 
-        if (!t) /* TimeoutSec= is accepted but not modelled separately */
-                return 0;
-        r = parse_sec(rvalue, t);
+        r = parse_sec(rvalue, &value);
         if (r < 0)
                 log_syntax(unit, LOG_WARNING, filename, line, r, "Invalid time for %s, ignoring: %s", lvalue, rvalue);
+        else if (streq(lvalue, "TimeoutSec"))
+                u->timeout_start_usec = u->timeout_stop_usec = value;
+        else
+                *(usec_t*) ASSERT_PTR(data) = value;
         return 0;
 }
 
@@ -209,7 +220,11 @@ static int parse_dependencies(
                         log_syntax(unit, LOG_WARNING, filename, line, r, "Invalid dependency list, ignoring: %s", rvalue);
                         break;
                 }
-                r = unit_add_dependency(u, ltype, word);
+                _cleanup_free_ char *expanded = NULL;
+
+                r = unit_specifier_printf(u, word, UNIT_NAME_MAX, &expanded);
+                if (r >= 0)
+                        r = unit_add_dependency(u, ltype, expanded);
                 if (r < 0)
                         log_syntax(unit, LOG_WARNING, filename, line, r, "Invalid dependency %s, ignoring.", word);
         }
@@ -266,16 +281,16 @@ static int parse_environment_setting(
 }
 
 static int parse_strv_setting(
-                const char *unit _unused_,
-                const char *filename _unused_,
-                unsigned line _unused_,
+                const char *unit,
+                const char *filename,
+                unsigned line,
                 const char *section _unused_,
                 unsigned section_line _unused_,
-                const char *lvalue _unused_,
+                const char *lvalue,
                 int ltype _unused_,
                 const char *rvalue,
                 void *data,
-                void *userdata _unused_) {
+                void *userdata) {
 
         char ***list = ASSERT_PTR(data);
         _cleanup_strv_free_ char **items = NULL;
@@ -285,9 +300,27 @@ static int parse_strv_setting(
                 *list = strv_free(*list);
                 return 0;
         }
+        if (streq(lvalue, "ExecSearchPath"))
+                return strv_split_and_extend(list, rvalue, ":", true);
+
         r = strv_split_full(&items, rvalue, NULL, EXTRACT_UNQUOTE|EXTRACT_CUNESCAPE);
         if (r < 0)
                 return 0;
+        if (streq(lvalue, "EnvironmentFile")) {
+                STRV_FOREACH(item, items) {
+                        _cleanup_free_ char *expanded = NULL;
+
+                        r = unit_specifier_printf(userdata, *item, PATH_MAX, &expanded);
+                        if (r < 0) {
+                                log_syntax(unit, LOG_WARNING, filename, line, r, "Invalid EnvironmentFile= specifier, ignoring: %s", *item);
+                                continue;
+                        }
+                        r = strv_consume(list, TAKE_PTR(expanded));
+                        if (r < 0)
+                                return r;
+                }
+                return 0;
+        }
         return strv_extend_strv(list, items, false);
 }
 
@@ -943,7 +976,7 @@ static const ConfigTableItem config_items[] = {
         { "Unit", "BindsTo", parse_dependencies, DEP_BINDS_TO, 0 },
         { "Unit", "RequiresOverridable", parse_dependencies, DEP_REQUIRES, 0 },
         { "Unit", "Requisite", parse_dependencies, DEP_REQUIRES, 0 },
-        { "Unit", "StopWhenUnneeded", parse_boolean_setting, 0, 0 },
+        { "Unit", "StopWhenUnneeded", ignore_setting, 0, 0 },
         { "Unit", "RefuseManualStart", parse_boolean_setting, 0, UNIT_OFFSET(refuse_manual_start) },
         { "Unit", "RefuseManualStop", parse_boolean_setting, 0, UNIT_OFFSET(refuse_manual_stop) },
         { "Unit", "DefaultDependencies", parse_boolean_setting, 0, UNIT_OFFSET(default_dependencies) },
@@ -1120,27 +1153,30 @@ static int parse_one_file(Unit *u, const char *path) {
  * deferred to spawn. */
 static void unit_expand_commands(Unit *u) {
         for (CommandPhase p = 0; p < _PHASE_MAX; p++)
-                for (Command *c = u->commands[p]; c; c = c->next) {
+                for (Command **link = &u->commands[p]; *link;) {
+                        Command *c = *link;
                         _cleanup_free_ char *path = NULL;
                         int r;
 
                         r = unit_specifier_printf(u, c->path, PATH_MAX, &path);
+                        if (r >= 0)
+                                STRV_FOREACH(a, c->argv) {
+                                        _cleanup_free_ char *arg = NULL;
+
+                                        r = unit_specifier_printf(u, *a, SIZE_MAX, &arg);
+                                        if (r < 0)
+                                                break;
+                                        free_and_replace(*a, arg);
+                                }
                         if (r < 0) {
-                                log_warning_errno(r, "%s: failed to resolve specifiers in executable path, ignoring: %s",
-                                                  u->name, c->path);
+                                log_warning_errno(r, "%s: cannot expand specifiers, ignoring command %s: %m", u->name, c->path);
+                                *link = c->next;
+                                c->next = NULL;
+                                command_free(c);
                                 continue;
                         }
                         free_and_replace(c->path, path);
-                        STRV_FOREACH(a, c->argv) {
-                                _cleanup_free_ char *arg = NULL;
-                                r = unit_specifier_printf(u, *a, SIZE_MAX, &arg);
-                                if (r < 0) {
-                                        log_warning_errno(r, "%s: failed to resolve specifiers in argument, ignoring: %s",
-                                                          u->name, *a);
-                                        continue;
-                                }
-                                free_and_replace(*a, arg);
-                        }
+                        link = &c->next;
                 }
 }
 
@@ -1156,15 +1192,6 @@ static int find_fragment(Unit *u) {
                         if (errno == ENOENT || errno == ENOTDIR)
                                 continue;
                         return -errno;
-                }
-                if (S_ISLNK(st.st_mode)) {
-                        _cleanup_free_ char *target = NULL;
-                        if (readlink_malloc(candidate, &target) < 0)
-                                return -errno;
-                        if (streq(target, "/dev/null")) {
-                                u->load_state = UNIT_MASKED;
-                                return free_and_strdup(&u->fragment_path, candidate);
-                        }
                 }
                 if (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode))
                         continue;
@@ -1190,12 +1217,16 @@ static int find_fragment(Unit *u) {
 }
 
 int unit_load(Unit *u) {
+        return unit_load_path(u, NULL);
+}
+
+int unit_load_path(Unit *u, const char *path) {
         _cleanup_strv_free_ char **dropins = NULL;
         int r;
 
         unit_reset_config(u);
         u->fragment_path = mfree(u->fragment_path);
-        r = find_fragment(u);
+        r = path ? free_and_strdup(&u->fragment_path, path) : find_fragment(u);
         if (r < 0) {
                 u->load_state = UNIT_ERROR;
                 u->load_error = strdup(strerror(-r));
@@ -1205,8 +1236,12 @@ int unit_load(Unit *u) {
                 u->load_state = UNIT_NOT_FOUND;
                 return 0;
         }
-        if (u->load_state == UNIT_MASKED)
+        struct stat st;
+        if (stat(u->fragment_path, &st) >= 0 &&
+            null_or_empty(&st)) {
+                u->load_state = UNIT_MASKED;
                 return 0;
+        }
 
         r = parse_one_file(u, u->fragment_path);
         if (r < 0)

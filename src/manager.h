@@ -250,6 +250,7 @@ struct Unit {
         usec_t timeout_stop_usec;
         usec_t restart_usec;
         unsigned restart_burst;
+        unsigned n_starts;
         usec_t restart_interval_usec;
         unsigned n_restarts;
         usec_t restart_window_start;
@@ -284,6 +285,7 @@ struct Unit {
         CommandPhase pending_phase;
         UnitPhase phase;
         pid_t main_pid;
+        pid_t exec_main_pid;
         pid_t control_pid;
         pid_t running_pid;
         bool main_pid_external;
@@ -297,9 +299,12 @@ struct Unit {
         usec_t start_timestamp_monotonic;
         usec_t exit_timestamp;
         usec_t exit_timestamp_monotonic;
-        usec_t active_enter_timestamp;
-        usec_t inactive_enter_timestamp;
-        usec_t inactive_enter_monotonic;
+        dual_timestamp state_change;
+        dual_timestamp active_enter;
+        dual_timestamp active_exit;
+        dual_timestamp inactive_enter;
+        dual_timestamp inactive_exit;
+
         sd_event_source *child_source;
         sd_event_source *main_child_source;
         sd_event_source *timeout_source;
@@ -420,6 +425,8 @@ int manager_setup_notify(Manager *m);
 bool manager_has_pending_work(Manager *m);
 DEFINE_TRIVIAL_CLEANUP_FUNC(Manager*, manager_free);
 int unit_load(Unit *u);
+int unit_load_path(Unit *u, const char *path);
+char* find_default_target(Manager *m);
 Job* job_new(Manager *m, Unit *u, JobKind kind);
 Job* job_free(Job *j);
 void job_install(Job *j);

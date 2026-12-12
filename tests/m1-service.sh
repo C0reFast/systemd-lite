@@ -100,7 +100,7 @@ test "$(sc show fork.service -p MainPID --value)" = "$(cat "$root/fork.pid")"
 wait_for 100 "$root/restarts"
 for _ in $(seq 1 100); do [[ "$(wc -l <"$root/restarts")" -ge 3 ]] && break; sleep 0.1; done
 test "$(wc -l <"$root/restarts")" -ge 3
-wait_state restart.service active
+wait_state restart.service inactive
 sc show restart.service -p NRestarts --value | grep -qv '^0$'
 
 for failure in bad-user missing-exec bad-interpreter; do

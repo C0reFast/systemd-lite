@@ -572,19 +572,19 @@ static int unit_prop_timestamp(
                 sd_bus_error *error _unused_) {
 
         Unit *u = ASSERT_PTR(userdata);
-        usec_t v = 0;
+        const dual_timestamp *ts;
 
-        if (STR_IN_SET(property, "ActiveEnterTimestamp", "ActiveEnterTimestampMonotonic"))
-                v = u->active_enter_timestamp;
-        else if (STR_IN_SET(property, "InactiveEnterTimestamp", "InactiveEnterTimestampMonotonic"))
-                v = u->inactive_enter_timestamp;
-        else if (STR_IN_SET(property, "InactiveExitTimestamp", "InactiveExitTimestampMonotonic"))
-                v = u->start_timestamp;
-        else if (STR_IN_SET(property, "StateChangeTimestamp", "StateChangeTimestampMonotonic"))
-                v = MAX(u->active_enter_timestamp, u->inactive_enter_timestamp);
-        else if (STR_IN_SET(property, "ActiveExitTimestamp", "ActiveExitTimestampMonotonic"))
-                v = u->exit_timestamp;
-        return sd_bus_message_append(reply, "t", v);
+        if (startswith(property, "ActiveEnterTimestamp"))
+                ts = &u->active_enter;
+        else if (startswith(property, "InactiveEnterTimestamp"))
+                ts = &u->inactive_enter;
+        else if (startswith(property, "InactiveExitTimestamp"))
+                ts = &u->inactive_exit;
+        else if (startswith(property, "ActiveExitTimestamp"))
+                ts = &u->active_exit;
+        else
+                ts = &u->state_change;
+        return sd_bus_message_append(reply, "t", endswith(property, "Monotonic") ? ts->monotonic : ts->realtime);
 }
 
 static int unit_prop_can(
@@ -602,7 +602,7 @@ static int unit_prop_can(
         if (streq(property, "CanStart"))
                 b = u->load_state == UNIT_LOADED && !u->refuse_manual_start;
         else if (streq(property, "CanStop"))
-                b = u->load_state == UNIT_LOADED && !u->refuse_manual_stop;
+                b = (u->load_state == UNIT_LOADED || u->active_state != UNIT_INACTIVE) && !u->refuse_manual_stop;
         else if (streq(property, "CanReload"))
                 b = u->load_state == UNIT_LOADED && !!u->commands[PHASE_RELOAD];
         else
@@ -671,7 +671,9 @@ static int unit_prop_u(
         Unit *u = ASSERT_PTR(userdata);
         uint32_t v = 0;
 
-        if (STR_IN_SET(property, "MainPID", "ExecMainPID"))
+        if (streq(property, "ExecMainPID"))
+                v = u->exec_main_pid;
+        else if (streq(property, "MainPID"))
                 v = u->main_pid > 0 ? (uint32_t) u->main_pid : 0;
         else if (streq(property, "ControlPID"))
                 v = u->control_pid > 0 ? (uint32_t) u->control_pid : 0;
@@ -972,8 +974,10 @@ static int unit_prop_exec(
                                 return r;
                         if (ex) {
                                 _cleanup_strv_free_ char **flags = NULL;
-                                if (c->ignore_failure)
-                                        (void) strv_extend(&flags, "ignore-failure");
+                                if (c->ignore_failure && strv_extend(&flags, "ignore-failure") < 0)
+                                        return -ENOMEM;
+                                if (c->no_env_expand && strv_extend(&flags, "no-env-expand") < 0)
+                                        return -ENOMEM;
                                 r = append_strv(reply, flags);
                         } else
                                 r = sd_bus_message_append(reply, "b", c->ignore_failure);
@@ -984,7 +988,7 @@ static int unit_prop_exec(
                                                   is_main ? u->start_timestamp_monotonic : 0,
                                                   is_main ? u->exit_timestamp : 0,
                                                   is_main ? u->exit_timestamp_monotonic : 0,
-                                                  is_main && u->main_pid > 0 ? (uint32_t) u->main_pid : 0,
+                                                  is_main ? (uint32_t) u->exec_main_pid : 0,
                                                   is_main ? u->exit_code : 0,
                                                   is_main ? u->exit_status : 0);
                         if (r < 0)
@@ -1337,9 +1341,11 @@ static int unit_method_start_generic(
          * every other job validates the load state (UnitMasked etc.). */
         if (kind == JOB_STOP && u->load_state != UNIT_LOADED && u->active_state == UNIT_INACTIVE)
                 return sd_bus_error_setf(error, BUS_ERROR_NO_SUCH_UNIT, "Unit %s not loaded.", u->name);
-        r = unit_validate_load_state(u, error);
-        if (r < 0)
-                return r;
+        if (kind != JOB_STOP) {
+                r = unit_validate_load_state(u, error);
+                if (r < 0)
+                        return r;
+        }
         /* unit_job_is_applicable() in the pinned src/core/unit.c: reload
          * requires ExecReload=; the client must get an immediate error
          * instead of a job that can never complete. */
@@ -1387,6 +1393,7 @@ static int unit_method_try_restart(sd_bus_message *message, void *userdata, sd_b
 static void unit_reset_failed(Unit *u) {
         u->n_restarts = 0;
         u->restart_window_start = 0;
+        u->n_starts = 0;
         if (u->active_state == UNIT_FAILED) {
                 unit_set_result(u, "success");
                 unit_set_state(u, UNIT_INACTIVE, "dead");
@@ -1633,9 +1640,26 @@ static int method_list_units_by_names(sd_bus_message *message, void *userdata, s
         r = sd_bus_message_read_strv(message, &names);
         if (r < 0)
                 return r;
-        STRV_FOREACH(n, names)
-                (void) manager_load_unit(m, *n);
-        return method_list_units_generic(message, userdata, NULL, names, error);
+        _cleanup_(sd_bus_message_unrefp) sd_bus_message *reply = NULL;
+
+        r = sd_bus_message_new_method_return(message, &reply);
+        if (r < 0)
+                return r;
+        r = sd_bus_message_open_container(reply, 'a', "(ssssssouso)");
+        if (r < 0)
+                return r;
+        STRV_FOREACH(n, names) {
+                Unit *u = manager_load_unit(m, *n);
+                if (!u)
+                        return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "Invalid unit name %s", *n);
+                r = reply_unit_info(reply, u);
+                if (r < 0)
+                        return r;
+        }
+        r = sd_bus_message_close_container(reply);
+        if (r < 0)
+                return r;
+        return sd_bus_send(NULL, reply, NULL);
 }
 
 static int method_list_unit_files_generic(
@@ -1802,7 +1826,10 @@ static int method_reload(sd_bus_message *message, void *userdata, sd_bus_error *
 
 static int method_get_default_target(sd_bus_message *message, void *userdata, sd_bus_error *error _unused_) {
         Manager *m = ASSERT_PTR(userdata);
-        return sd_bus_reply_method_return(message, "s", m->default_target ?: "multi-user.target");
+        _cleanup_free_ char *target = find_default_target(m);
+        if (!target)
+                return -ENOMEM;
+        return sd_bus_reply_method_return(message, "s", target);
 }
 
 /* --- manager environment block ----------------------------------------------

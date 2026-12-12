@@ -44,8 +44,9 @@ passwd 生成值；即启动管理器时传入的 `USER=`/`HOME=` 等会原样�
 白名单继承（使 `PassEnvironment=` 真正生效）亦为已知差距。
 
 身份变量（`USER`/`LOGNAME`/`HOME`/`SHELL`）与 `%h`/`%U`/`%G` 说明符按
-进程实际运行用户解析：配置 `User=` 时取该用户的 passwd 条目，否则取
-管理器 euid 的条目；两种 scope 一致。用户 scope 另注入
+进程实际运行用户解析。配置 `User=` 时取该用户的 passwd 条目，否则取
+管理器 euid 的条目。显式 `Group=` 优先决定 `%G`。两种 scope 一致。
+数字 UID 和 GID 需在对应的本地账户文件中存在。用户 scope 另注入
 `DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus`（unit 显式
 赋值优先）。
 
@@ -78,6 +79,29 @@ unit 可声明式等待文件出现。`StandardError=null` 将子进程 stderr �
 `UnsetEnvironment=` 作用于子进程最终合并环境（execve 前），因此也能
 移除管理器自身继承的变量（如 `docker run -e` 传入的敏感值），与上游
 exec_child 的 unset_env 语义一致。
+
+`EnvironmentFile=` 的路径展开说明符，文件内容保持字面值。
+参数展开与 `execve` 使用同一份最终环境。可执行文件查找支持以冒号分隔的
+`ExecSearchPath=`。无法展开说明符的 Exec 命令按整条忽略。
+
+### 启动、停止和触发
+
+- `Type=notify` 在就绪前正常退出会产生 `Result=protocol`。指定了
+  `PIDFile=` 的 forking 服务在启动器退出后继续等待有效 PID，沿用启动期限。
+  `TimeoutSec=` 同时设置两个期限，后续 `TimeoutStartSec=` 或
+  `TimeoutStopSec=` 可单独覆盖。
+- `Restart=on-failure` 不改变 oneshot 成功退出后的状态。需要保持 active
+  时设置 `RemainAfterExit=yes`。启动超时可触发 on-failure 和 on-abnormal。
+  手动启动和自动重启都消耗启动额度，`StartLimitIntervalSec=0` 关闭限速。
+  达到上限会报告 `start-limit-hit`，`reset-failed` 清除限速和重启统计。
+- 启动前置命令失败、条件命令跳过启动、主进程自然退出时都会执行
+  `ExecStopPost=`。停止命令未忽略的失败会中断当前阶段的命令链，
+  `ExecStop=` 失败后仍进入停止后清理。钩子的退出状态与主进程分开记录。
+- 重启父 unit 时递归重启活跃的 `PartOf=` 成员。socket 激活遇到有序依赖
+  失败后恢复监听。定时器不会为仍在运行的目标重复更新触发时间。
+  `DirectoryNotEmpty=` 配合 `MakeDirectory=yes` 会创建监视目录。
+- 搜索路径中同类型文件的普通别名与正名共享运行实例。指向模板文件的
+  实例链接保留实例名。删除运行中服务的配置并重载后仍可停止该服务。
 
 与标准 systemd 的逐项行为差异（含代码位置与验证依据）见
 [GAPS.md](GAPS.md)。本文件只描述已实现的契约；尚未对齐的部分记录于
@@ -238,6 +262,19 @@ Properties.Get/GetAll/PropertiesChanged。`GetAll("")` 返回所有已实现接�
 ControlGroup 只是合成标识符。GetUnitProcesses 从管理器内部进程表返回
 `a(sus)`。
 
+### 状态查询与自带 CLI
+
+`ListUnitsByNames` 按传入顺序返回，空数组返回零项。`GetDefaultTarget` 读取
+当前配置。按绝对路径启用外部文件时，安装过程会在配置目录建立链接。
+
+D-Bus 服务属性 `MainPID` 表示当前主进程，`ExecMainPID` 保留本轮主进程退出前的 PID。
+unit 进入和离开 active、inactive 的时间按状态转换记录。带 Monotonic
+后缀的属性使用单调时钟，单位为微秒。重载期间保持原有活动时间。
+
+自带 CLI 的系统和用户控制请求走对应管理器的私有连接。系统模式显式
+`--test-mode` 仍允许在隔离测试环境中执行本地事务。查询命令读取持久化快照。
+快照只保存当前 PID，查询上一轮进程的 PID 和退出状态请使用 `systemctl show`。
+
 ## 端点
 
 系统 scope：
@@ -263,12 +300,12 @@ socket。
 unit 文件中的 `%t` 展开为该值。系统 scope 下管理器在启动时初始化空的
 `/etc/machine-id`，因为没有 machine ID 时 dbus-broker 拒绝启动。
 
-非 root 进程（例如镜像 `USER` 指令）默认进入用户 scope，与 systemctl
-对非特权客户端的默认一致；显式 `--test-mode`、`--unit-path` 或
+非 root 启动的管理器与自带 CLI（例如镜像使用 `USER` 指令）默认进入用户 scope。
+显式 `--test-mode`、`--unit-path` 或
 `SYSTEMD_LITE_RUNTIME` 保持系统 scope。`XDG_RUNTIME_DIR` 未设置时，
 管理器与自带 CLI 按同一确定性规则推导（`/run/user/<uid>` 可用则用之，
-否则 `$HOME/.local/state/systemd-lite/runtime`）；原生 systemctl/busctl
-客户端不做该推导，仍要求显式导出 `XDG_RUNTIME_DIR`。
+否则 `$HOME/.local/state/systemd-lite/runtime`）；原生 `systemctl --user` 和
+`busctl --user` 不做该推导，仍要求显式导出 `XDG_RUNTIME_DIR`。
 
 没有 journald 时（非 root 容器，或 journald 尚未启动），管理器在
 `/run/systemd/journal/socket` 绑定一个丢弃日志的排水 socket，因为
@@ -280,8 +317,8 @@ dbus-broker-launch 在该路径缺失时直接以 ENOENT 退出；journald 启�
 黑盒测试调用真实的 systemctl 和 busctl，覆盖 status、show、show -p、
 start、stop、restart、list-units、list-unit-files、daemon-reload 及其
 用户 scope 等价命令。容器测试在无特权、无 cgroup 管理的环境下运行，
-验证 PID 1 孤儿回收和优雅的 SIGTERM 关机。发布矩阵覆盖 AlmaLinux 9 与
-AlmaLinux 10 客户端。静态链接同时用 `ldd` 和 ELF 动态段检查验证。
+验证 PID 1 孤儿回收和优雅的 SIGTERM 关机。发布矩阵覆盖 AlmaLinux 9/10、
+Rocky Linux 9/10 和 Debian 13 客户端。静态链接同时用 `ldd` 和 ELF 动态段检查验证。
 `m10-kill` 覆盖上述 KillMode=/KillUnit 契约：四种模式对主进程、子进程
 与已 reparent 孙进程的作用域、`KillSignal=`、`SendSIGKILL=no` 超时后
 `Result=timeout` 且进程存活、`KillUnit` 全部 whom 变体与错误语义、
@@ -303,3 +340,8 @@ AlmaLinux 10 客户端。静态链接同时用 `ldd` 和 ELF 动态段检查验�
 | DisableUnitFiles | 仅清理选定配置层里的启用链接，包括别名和 Also 指定的伴随 unit，保留发行版链接 | m6-install |
 | PathChanged | 写入并关闭已有普通文件可触发服务 | m5-timer-path |
 | EnvironmentFile | 缺少必需文件会阻止命令执行，带 `-` 前缀的文件可以缺失 | m1-service |
+| 启动与停止 | notify 未就绪退出、延迟 PID 文件、失败清理、停止命令链、自动重启与手动限速 | m13-lifecycle |
+| 模板、别名与安装 | 实例依赖展开、别名共享 PID、屏蔽模板、绝对路径启用、重载后停止 | m13-lifecycle |
+| 触发器 | 有序依赖失败后恢复 socket、活跃目标不重复记时、自动创建监视目录 | m13-lifecycle |
+| 查询 | 空名称列表、默认目标、主进程历史 PID、状态转换时间与命令标志 | m13-lifecycle |
+| 身份与环境 | 数字 UID/GID 切换、显式组说明符、环境文件路径展开和最终参数 | m12-jobs-credentials、m13-lifecycle |

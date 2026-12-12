@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # M5 black-box: timer and path activation through real systemctl.
 set -euo pipefail
+trap 'echo "failure on line $LINENO: $BASH_COMMAND" >&2' ERR
 source "$(dirname "$0")/require-test-container.sh"
 
 binary=$(realpath "${1:?}")
@@ -31,7 +32,7 @@ wait_state() {
 }
 
 # Monotonic timer: fires ~0.3s after activation, repeats every 0.5s.
-printf '%s\n' '[Unit]' 'Description=repeat tick' \
+printf '%s\n' '[Unit]' 'Description=repeat tick' 'StartLimitIntervalSec=0' \
     '[Service]' 'Type=oneshot' "ExecStart=/bin/sh -c 'echo x >>$root/ticks'" >"$units/tick.service"
 printf '%s\n' '[Unit]' 'Description=repeat timer' \
     '[Timer]' 'OnActiveSec=300ms' 'OnUnitActiveSec=500ms' 'AccuracySec=1ms' \

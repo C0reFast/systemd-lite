@@ -525,7 +525,10 @@ int unit_specifier_printf(Unit *u, const char *format, size_t max_length, char *
                                 (void) lite_getpwuid(geteuid(), &pw);
                         if (u->user && !pw)
                                 return -ENOENT;
-                        replacement = (pw && pw->pw_dir) ? pw->pw_dir : "/root";
+                        value = strdup(pw && pw->pw_dir ? pw->pw_dir : "/root");
+                        if (!value)
+                                return -ENOMEM;
+                        replacement = value;
                         break;
                 }
                 case 'U': {
@@ -544,7 +547,13 @@ int unit_specifier_printf(Unit *u, const char *format, size_t max_length, char *
                 }
                 case 'G': {
                         gid_t gid = getegid();
-                        if (u->user) {
+                        if (u->group) {
+                                _cleanup_free_ struct group *gr = NULL;
+
+                                if (lite_getgrnam(u->group, &gr) < 0)
+                                        return -ENOENT;
+                                gid = gr->gr_gid;
+                        } else if (u->user) {
                                 _cleanup_free_ struct passwd *pw = NULL;
                                 (void) lite_getpwnam(u->user, &pw);
                                 if (!pw)
@@ -559,13 +568,16 @@ int unit_specifier_printf(Unit *u, const char *format, size_t max_length, char *
                 default:
                         return -EBADSLT;
                 }
-                if (!GREEDY_REALLOC(result, n + strlen(replacement) + 2))
+                /* Reserve the remaining literal suffix too. */
+                if (!GREEDY_REALLOC(result, n + strlen(replacement) + strlen(p + 1) + 1))
                         return -ENOMEM;
                 stpcpy(result + n, replacement);
                 n += strlen(replacement);
                 if (n > max_length)
                         return -ENAMETOOLONG;
         }
+        if (n > max_length)
+                return -ENAMETOOLONG;
         result[n] = 0;
         *ret = TAKE_PTR(result);
         return 0;
@@ -870,16 +882,20 @@ int manager_enable_unit_files(
                         r = path_extract_filename(*file, &base);
                         if (r < 0)
                                 goto fail;
+                        if (!unit_name_is_valid(base, UNIT_NAME_ANY))
+                                return -EINVAL;
                         u = unit_new(m, base);
                         if (!u)
                                 return -ENOMEM;
-                        u->fragment_path = strdup(*file);
-                        if (!u->fragment_path)
-                                return -ENOMEM;
-                        u->load_state = UNIT_STUB;
-                        r = unit_load(u);
+                        /* Install metadata must not shadow a live unit of the same name. */
+                        m->units = u->next;
+                        r = unit_load_path(u, *file);
+                        if (r >= 0)
+                                r = enable_one_unit(m, u, config, force, &visited, &install_info, &changes, &n);
+                        unit_free(u);
                         if (r < 0)
                                 goto fail;
+                        continue;
                 } else {
                         u = manager_load_unit(m, *file);
                         if (!u)

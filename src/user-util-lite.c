@@ -91,6 +91,9 @@ static int scan_passwd(uid_t by_uid, const char *by_name, struct passwd **ret) {
 int lite_getpwnam(const char *name, struct passwd **ret) {
         if (!name || !*name)
                 return -EINVAL;
+        uid_t uid;
+        if (parse_uid(name, &uid) >= 0)
+                return scan_passwd(uid, NULL, ret);
         return scan_passwd(0, name, ret);
 }
 
@@ -101,6 +104,8 @@ int lite_getpwuid(uid_t uid, struct passwd **ret) {
 int lite_getgrnam(const char *name, struct group **ret) {
         if (!name || !*name)
                 return -EINVAL;
+        gid_t id;
+        bool numeric = parse_gid(name, &id) >= 0;
         _cleanup_fclose_ FILE *f = fopen("/etc/group", "re");
         if (!f)
                 return -errno;
@@ -117,10 +122,11 @@ int lite_getgrnam(const char *name, struct group **ret) {
                 char *gname = strsep(&rest, ":");
                 char *pass = strsep(&rest, ":");
                 char *gid_s = strsep(&rest, ":");
-                if (!gname || !pass || !gid_s || !streq(gname, name))
+                if (!gname || !pass || !gid_s)
                         continue;
                 gid_t gid;
-                if (parse_gid(skip_id_padding(gid_s), &gid) < 0)
+                if (parse_gid(skip_id_padding(gid_s), &gid) < 0 ||
+                    (numeric ? gid != id : !streq(gname, name)))
                         continue;
 
                 size_t extra = strlen(gname) + 1 + strlen(pass) + 1 + sizeof(char*);

@@ -6,6 +6,7 @@ systemd 进程管理子集；它不是完整的 systemd 替代品。
 
 仓库规则见 `AGENTS.md`，协议与验收契约见 `docs/COMPATIBILITY.md`，
 与标准 systemd 的逐项行为差异见 `docs/GAPS.md`。
+历史提交与本轮修复见 [变更记录](CHANGELOG.md)。
 各发行版（Alma、Rocky、Debian）的 Dockerfile 示例见 `examples/`。
 
 ## 构建
@@ -110,8 +111,8 @@ os.execvpe("/usr/bin/systemd-lite", ["systemd-lite","--user"], \
 
 ### 镜像指定 USER（非 root 启动）
 
-非 root 启动时管理器自动进入用户 scope（与 `systemctl` 对非特权用户的
-默认行为一致），无需 `--user` 参数：
+非 root 启动时，管理器和自带 CLI 默认进入用户 scope。使用原生客户端时，
+请显式运行 `systemctl --user` 或 `busctl --user`。
 
 ```dockerfile
 FROM almalinux:9
@@ -192,6 +193,10 @@ scope，供测试与嵌入场景使用。
   `KillUnit` main/control/all 与 `*-fail`/非法参数的 `NoSuchProcess`/
   `InvalidArgs`；`systemctl kill --kill-whom= -s`；瞬态
   `KillMode=process`（StartTransientUnit）与 kill 属性导出。
+- `m11-restart` 覆盖单实例锁、重启后恢复监听、存活进程接管和 PID 复用检查。
+- `m12-jobs-credentials` 覆盖作业替换、依赖失败、延迟启动、本地账户及数字 UID/GID。
+- `m13-lifecycle` 覆盖服务就绪和清理、启动限速、触发器恢复、模板和别名、
+  配置重载、状态查询与时间戳。详细行为见 [兼容性契约](docs/COMPATIBILITY.md)。
 
 容器只读挂载测试脚本和待测二进制。测试使用各自容器里的 `/run`、
 D-Bus 和服务目录，直接运行内部测试脚本会被拒绝。

@@ -164,7 +164,7 @@ static int cli_wait_job(sd_bus *bus, const char *job) {
         }
 }
 
-static int cli_user_control(Manager *m, const char *verb, char **units) {
+static int cli_control(Manager *m, const char *verb, char **units) {
         static const char *const methods[][2] = {
                 { "start", "StartUnit" }, { "stop", "StopUnit" }, { "restart", "RestartUnit" },
                 { "try-restart", "TryRestartUnit" }, { "reload", "ReloadUnit" }, { "daemon-reload", "Reload" },
@@ -216,15 +216,14 @@ static int cli_user_control(Manager *m, const char *verb, char **units) {
 static int run_cli(Manager *m, const char *verb, char **units, char **properties, bool daemon) {
         int r;
 
-        if (m->user_mode && !STR_IN_SET(verb, "show", "status", "list-units", "list-unit-files")) {
-                r = cli_user_control(m, verb, units);
-                return r < 0 ? log_error_errno(r, "User manager %s failed: %m", verb) : 0;
+        if ((m->user_mode || !daemon) && !STR_IN_SET(verb, "show", "status", "list-units", "list-unit-files")) {
+                r = cli_control(m, verb, units);
+                return r < 0 ? log_error_errno(r, "Manager %s failed: %m", verb) : 0;
         }
 
         /* A separate CLI process only reads persisted state; it must not
          * waitpid() the live daemon's children. Only the daemon drives jobs. */
-        if (daemon)
-                (void) manager_restore_state(m);
+        (void) manager_restore_state(m);
 
         if (streq(verb, "show"))
                 return cli_show(m, units, properties);
@@ -251,10 +250,6 @@ static int run_cli(Manager *m, const char *verb, char **units, char **properties
                 return manager_reload(m);
 
         if (STR_IN_SET(verb, "start", "stop", "restart", "reload", "try-restart")) {
-                if (!daemon) {
-                        log_error("No running manager; run systemd-lite as PID 1 or with --test-mode.");
-                        return -EHOSTDOWN;
-                }
                 if (strv_isempty(units)) {
                         log_error("No unit specified.");
                         return -EINVAL;
