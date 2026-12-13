@@ -5,7 +5,6 @@
 #include <signal.h>
 #include <unistd.h>
 
-
 #include "bus-common-errors.h"
 #include "dirent-util.h"
 #include "fd-util.h"
@@ -15,8 +14,6 @@
 #include "set.h"
 #include "signal-util.h"
 #include "string-util.h"
-
-extern char **environ;
 #include "manager-internal.h"
 
 /* --- killing -----------------------------------------------------------------

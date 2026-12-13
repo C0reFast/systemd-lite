@@ -112,7 +112,7 @@ test('m15-boundaries',
      suite: 'black-box',
      timeout: 120)
 
-foreach name : ['m16-stress', 'm17-concurrency']
+foreach name : ['m16-stress', 'm17-concurrency', 'm18-semantics', 'm19-features']
     test(name,
          bash,
          args: [container_test, systemd_lite, name],

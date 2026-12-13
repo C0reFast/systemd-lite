@@ -347,6 +347,9 @@ test "$(cat "$root/env.out")" = runenv
 test "$(cat "$root/pwd.out")" = "$root/wd"
 sc stop m9-env.service
 
+# Expose only this test bus address to activated services.
+sc set-environment "DBUS_SYSTEM_BUS_ADDRESS=$DBUS_SYSTEM_BUS_ADDRESS"
+
 # The broker forwards UpdateActivationEnvironment as Manager.SetEnvironment
 # (launch/launcher.c: SetActivationEnvironment signal -> SetEnvironment).
 busctl --no-pager call org.freedesktop.DBus /org/freedesktop/DBus \

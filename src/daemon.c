@@ -253,6 +253,7 @@ int manager_run_daemon(Manager *m) {
         target = manager_load_unit(m, m->default_target);
         if (target && target->load_state == UNIT_LOADED) {
                 log_info("Starting default target %s.", m->default_target);
+                m->starting = true;
                 r = manager_start_unit(m, target, /* wait= */ false);
                 if (r < 0)
                         log_warning_errno(r, "Failed to enqueue default target: %m");
@@ -265,6 +266,8 @@ int manager_run_daemon(Manager *m) {
                 r = manager_run_pending(m);
                 if (r < 0 && r != -ETIMEDOUT)
                         log_warning_errno(r, "Event processing failed: %m");
+                if (m->n_jobs == 0)
+                        m->starting = false;
                 if (m->shutting_down && !manager_has_pending_work(m))
                         break;
                 r = sd_event_run(m->event, 100 * USEC_PER_MSEC);

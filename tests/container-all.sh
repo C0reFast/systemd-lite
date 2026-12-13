@@ -20,17 +20,10 @@ fi
 blackbox=(m1-cli m1-specifiers m1-daemon m1-service m2-dbus m3-activation
           m4-user m5-timer-path m6-install m7-socket-boot m8-usability
           m9-transient m10-kill m11-restart m12-jobs-credentials m13-lifecycle m14-review m15-boundaries
-          m16-stress m17-concurrency)
+          m16-stress m17-concurrency m18-semantics m19-features)
 
-fails=0
-fixtures=()
-for image in "${images[@]}"; do
-    echo "=== prepare test image: $image ==="
-    if ! fixture=$(bash tests/prepare-container-image.sh "$image"); then
-        fails=1
-        continue
-    fi
-    fixtures+=("$fixture")
+run_suite() {
+    local image=$1 fixture=$2 test_name output fails=0
     echo "=== black-box suite: $image ==="
     for test_name in "${blackbox[@]}" static-check; do
         printf "%-20s " "$test_name"
@@ -48,6 +41,34 @@ for image in "${images[@]}"; do
     tests/container-bus.sh "$binary" "$fixture" || fails=1
     echo "=== unprivileged user image: $image ==="
     tests/container-user.sh "$binary" "$fixture" || fails=1
+    return "$fails"
+}
+
+fails=0
+fixtures=()
+workers=()
+if [[ ${SL_TEST_PARALLEL:-0} == 1 ]]; then
+    logs=$(mktemp -d)
+    trap 'rm -rf "$logs"' EXIT
+fi
+for image in "${images[@]}"; do
+    echo "=== prepare test image: $image ==="
+    if ! fixture=$(bash tests/prepare-container-image.sh "$image"); then
+        fails=1
+        continue
+    fi
+    fixtures+=("$fixture")
+    if [[ ${SL_TEST_PARALLEL:-0} == 1 ]]; then
+        run_suite "$image" "$fixture" >"$logs/${#fixtures[@]}" 2>&1 &
+        workers+=("$!")
+    else
+        run_suite "$image" "$fixture" || fails=1
+    fi
+done
+
+for i in "${!workers[@]}"; do
+    wait "${workers[i]}" || fails=1
+    cat "$logs/$((i+1))"
 done
 
 if (( ${#fixtures[@]} > 0 )); then

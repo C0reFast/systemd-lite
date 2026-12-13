@@ -2,6 +2,7 @@
 #pragma once
 
 #include <errno.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <sys/socket.h>
@@ -39,6 +40,7 @@ struct Job {
         uint32_t id;
         JobKind kind;
         char *path;
+        bool ignore_requirements, ignore_order, irreversible, isolate, triggering, fail_on_conflict;
         bool restart_start;
         bool start_after_stop;
         bool dispatched;
@@ -126,6 +128,8 @@ struct Command {
 
 typedef enum DependencyKind {
         DEP_REQUIRES,
+        DEP_REQUISITE,
+        DEP_ON_FAILURE,
         DEP_WANTS,
         DEP_CONFLICTS,
         DEP_BEFORE,
@@ -195,7 +199,17 @@ typedef struct UnitFileChange {
         char *source;
 } UnitFileChange;
 
+typedef struct ExitFilter {
+        bool status[256];
+        bool signal[NSIG];
+} ExitFilter;
+
 struct Unit {
+        sd_id128_t invocation_id;
+        ExitFilter success_exit, prevent_exit, force_exit;
+        bool notify_reload, reload_acknowledged;
+        usec_t reload_begin;
+        bool allow_isolate, ignore_on_isolate;
         Manager *manager;
         char *name;
         char *bus_path;
@@ -281,7 +295,12 @@ struct Unit {
         bool bus_name_owned;
         sd_bus_slot *bus_name_slot, *owner_query;
         sd_bus_track *refs;          /* Ref()/Unref()/AddRef clients (bus only) */
-        char *standard_error;
+        char *standard_input, *standard_output, *standard_error;
+        char **runtime_directories, **created_directories;
+        mode_t runtime_directory_mode;
+        char *socket_user, *socket_group;
+        int connection_fd;
+        bool connection_instance;
         /* StandardInput/Output/ErrorFileDescriptor (systemd-run --pipe/--pty):
          * client descriptors duplicated at StartTransientUnit time. */
         int stdin_fd;
@@ -372,10 +391,12 @@ struct Manager {
         char *default_target;
         bool user_mode;
         bool test_mode;
+        bool starting;
         bool shutting_down;
         bool dispatching;
         unsigned n_jobs;
         uint32_t next_job_id;
+        uint64_t next_connection_id;
         Job *job_queue;
         char **environment;          /* manager environment block (SetEnvironment) */
         usec_t startup_timestamp;
@@ -416,8 +437,9 @@ const char* restart_policy_to_string(RestartPolicy policy);
 char** unit_dependencies(Unit *u, DependencyKind kind);
 int unit_file_state(Unit *u, char **ret);
 int unit_specifier_printf(Unit *u, const char *format, size_t max_length, char **ret);
-int manager_enable_unit_files(
+int manager_install_unit_files(
                 Manager *m,
+                const char *method,
                 char **files,
                 bool runtime,
                 bool force,
@@ -444,6 +466,7 @@ char* find_default_target(Manager *m);
 Job* job_new(Manager *m, Unit *u, JobKind kind);
 Job* job_free(Job *j);
 void job_install(Job *j);
+void job_set_mode(Job *j, const char *mode);
 Job* manager_enqueue_job(Manager *m, Unit *u, JobKind kind);
 void manager_finish_job(Manager *m, Unit *u, const char *result);
 const char* job_kind_to_string(JobKind kind);

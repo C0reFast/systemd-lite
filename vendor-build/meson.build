@@ -166,10 +166,12 @@ libprotocol = static_library('systemd-lite-protocol',
         build_by_default: false)
 
 shared_sources = files(
+        '../vendor/systemd/src/shared/bitmap.c',
         '../vendor/systemd/src/shared/calendarspec.c',
         '../vendor/systemd/src/shared/conf-parser.c',
         '../vendor/systemd/src/shared/dns-domain.c',
         '../vendor/systemd/src/shared/dropin.c',
+        '../vendor/systemd/src/shared/exit-status.c',
         '../vendor/systemd/src/shared/in-addr-prefix-util.c',
         '../vendor/systemd/src/shared/ip-protocol-list.c',
         '../vendor/systemd/src/shared/parse-helpers.c')

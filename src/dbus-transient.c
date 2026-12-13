@@ -9,7 +9,6 @@
 #include <signal.h>
 #include <unistd.h>
 
-
 #include "alloc-util.h"
 #include "bus-common-errors.h"
 #include "bus-internal.h"
@@ -208,6 +207,55 @@ static int transient_set_environment(Unit *u, sd_bus_message *message, bool appl
         return 1;
 }
 
+/* bus_append_timer_property() in vendor/systemd/src/shared/bus-unit-util.c. */
+static int transient_set_timer(Unit *u, sd_bus_message *message, bool calendar, bool apply) {
+        const char *signature = calendar ? "(ss)" : "(st)";
+        int r = sd_bus_message_enter_container(message, 'a', signature);
+        if (r < 0)
+                return r;
+
+        bool empty = true;
+        for (;;) {
+                const char *kind, *value = NULL;
+                uint64_t usec = 0;
+                _cleanup_(calendar_spec_freep) CalendarSpec *spec = NULL;
+
+                r = calendar ? sd_bus_message_read(message, "(ss)", &kind, &value) :
+                               sd_bus_message_read(message, "(st)", &kind, &usec);
+                if (r < 0)
+                        return r;
+                if (r == 0)
+                        break;
+                empty = false;
+                if (calendar) {
+                        if (!streq(kind, "OnCalendar") || calendar_spec_from_string(value, &spec) < 0)
+                                return -EINVAL;
+                } else if (!STR_IN_SET(kind, "OnActiveSec", "OnBootSec", "OnStartupSec",
+                                       "OnUnitActiveSec", "OnUnitInactiveSec"))
+                        return -EINVAL;
+                if (!apply)
+                        continue;
+
+                TimerSpec *t = new0(TimerSpec, 1);
+                if (!t)
+                        return -ENOMEM;
+                *t = (TimerSpec) {
+                        .kind = strdup(kind),
+                        .value = strdup(value ?: ""),
+                        .usec = usec,
+                        .calendar = TAKE_PTR(spec),
+                        .next = u->timers,
+                };
+                u->timers = t;
+                if (!t->kind || !t->value)
+                        return -ENOMEM;
+        }
+        if (empty && apply)
+                u->timers = timer_spec_free(u->timers);
+        r = sd_bus_message_exit_container(message);
+        return r < 0 ? r : 1;
+}
+
 /* One (sv) entry. Returns 1 when handled, 0 for an unknown property,
  * negative on error. apply=false only validates/consumes the value. */
 static int transient_set_property(
@@ -219,12 +267,42 @@ static int transient_set_property(
                 sd_bus_error *error) {
 
         const char *s;
-        bool b;
+        int b;
         uint64_t t;
         uint32_t u32;
         CommandPhase phase;
         ServiceKind kind;
         int r;
+
+        if (u->type == UNIT_TIMER) {
+                if (STR_IN_SET(name, "TimersMonotonic", "TimersCalendar"))
+                        return transient_set_timer(u, message, streq(name, "TimersCalendar"), apply);
+                if (STR_IN_SET(name, "AccuracyUSec", "RandomizedDelayUSec")) {
+                        r = sd_bus_message_read(message, "t", &t);
+                        if (r < 0)
+                                return r;
+                        if (apply) {
+                                if (streq(name, "AccuracyUSec"))
+                                        u->timer_accuracy_usec = t;
+                                else
+                                        u->timer_random_usec = t;
+                        }
+                        return 1;
+                }
+                if (STR_IN_SET(name, "Persistent", "RemainAfterElapse")) {
+                        int enabled;
+                        r = sd_bus_message_read(message, "b", &enabled);
+                        if (r < 0)
+                                return r;
+                        if (apply) {
+                                if (streq(name, "Persistent"))
+                                        u->timer_persistent = enabled;
+                                else
+                                        u->timer_remain_after_elapse = enabled;
+                        }
+                        return 1;
+                }
+        }
 
         /* Unit interface (bus_unit_set_transient_property / live property) */
         if (streq(name, "Description")) {
@@ -236,10 +314,11 @@ static int transient_set_property(
                 return 1;
         }
         if (STR_IN_SET(name, "Requires", "Wants", "BindsTo", "PartOf", "Conflicts", "Before", "After",
-                       "Requisite", "RequiresOverridable")) {
+                       "Requisite", "RequiresOverridable", "OnFailure")) {
                 _cleanup_strv_free_ char **l = NULL;
-                DependencyKind k = streq(name, "Requires") || streq(name, "Requisite") ||
-                                   streq(name, "RequiresOverridable") ? DEP_REQUIRES :
+                DependencyKind k = streq(name, "Requisite") ? DEP_REQUISITE :
+                                   streq(name, "OnFailure") ? DEP_ON_FAILURE :
+                                   STR_IN_SET(name, "Requires", "RequiresOverridable") ? DEP_REQUIRES :
                                    streq(name, "Wants") ? DEP_WANTS :
                                    streq(name, "BindsTo") ? DEP_BINDS_TO :
                                    streq(name, "PartOf") ? DEP_PART_OF :
@@ -272,7 +351,8 @@ static int transient_set_property(
                 }
                 return 1;
         }
-        if (STR_IN_SET(name, "RefuseManualStart", "RefuseManualStop", "DefaultDependencies", "StopWhenUnneeded")) {
+        if (STR_IN_SET(name, "RefuseManualStart", "RefuseManualStop", "DefaultDependencies",
+                       "IgnoreOnIsolate", "AllowIsolate", "StopWhenUnneeded")) {
                 r = sd_bus_message_read(message, "b", &b);
                 if (r < 0)
                         return r;
@@ -281,6 +361,10 @@ static int transient_set_property(
                                 u->refuse_manual_start = b;
                         else if (streq(name, "RefuseManualStop"))
                                 u->refuse_manual_stop = b;
+                        else if (streq(name, "AllowIsolate"))
+                                u->allow_isolate = b;
+                        else if (streq(name, "IgnoreOnIsolate"))
+                                u->ignore_on_isolate = b;
                         else if (streq(name, "DefaultDependencies"))
                                 u->default_dependencies = b;
                         /* StopWhenUnneeded: parsed, no automatic stop logic */
@@ -323,7 +407,7 @@ static int transient_set_property(
         }
         if (streq(name, "Documentation"))
                 return transient_set_strv(u, name, &u->documentation, message, apply, NULL, error);
-        if (STR_IN_SET(name, "Slice", "SourcePath", "AllowIsolate", "IgnoreOnIsolate", "JobTimeoutUSec",
+        if (STR_IN_SET(name, "Slice", "SourcePath", "JobTimeoutUSec",
                        "JobRunningTimeoutUSec", "JobTimeoutAction", "JobTimeoutRebootArgument", "StartLimitAction",
                        "FailureAction", "SuccessAction", "FailureActionExitStatus", "SuccessActionExitStatus",
                        "RebootArgument", "OnSuccessJobMode", "OnFailureJobMode", "SurviveFinalKillSignal",
@@ -359,8 +443,10 @@ static int transient_set_property(
                         kind = SERVICE_SIMPLE;
                 } else
                         return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "Invalid Type setting: %s", s);
-                if (apply)
+                if (apply) {
                         u->service_kind = kind;
+                        u->notify_reload = streq(s, "notify-reload");
+                }
                 return 1;
         }
         if (streq(name, "Restart")) {
@@ -482,14 +568,45 @@ static int transient_set_property(
                 }
                 return 1;
         }
+        if (u->type == UNIT_SERVICE &&
+            STR_IN_SET(name, "RestartPreventExitStatus", "RestartForceExitStatus", "SuccessExitStatus")) {
+                ExitFilter *filter = streq(name, "SuccessExitStatus") ? &u->success_exit :
+                                     streq(name, "RestartPreventExitStatus") ? &u->prevent_exit : &u->force_exit;
+                const int32_t *status, *signals;
+                size_t n_status, n_signals;
+
+                r = sd_bus_message_enter_container(message, 'r', "aiai");
+                if (r < 0)
+                        return r;
+                r = sd_bus_message_read_array(message, 'i', (const void**) &status, &n_status);
+                if (r < 0)
+                        return r;
+                r = sd_bus_message_read_array(message, 'i', (const void**) &signals, &n_signals);
+                if (r < 0)
+                        return r;
+                for (size_t i = 0; i < n_status / sizeof(int32_t); i++) {
+                        if (status[i] < 0 || status[i] > UINT8_MAX)
+                                return -EINVAL;
+                        if (apply)
+                                filter->status[status[i]] = true;
+                }
+                for (size_t i = 0; i < n_signals / sizeof(int32_t); i++) {
+                        if (signals[i] <= 0 || signals[i] >= NSIG)
+                                return -EINVAL;
+                        if (apply)
+                                filter->signal[signals[i]] = true;
+                }
+                if (apply && n_status == 0 && n_signals == 0)
+                        *filter = (ExitFilter) {};
+                return sd_bus_message_exit_container(message);
+        }
         phase = exec_phase_from_property(name);
         if (phase >= 0 && u->type == UNIT_SERVICE)
                 return transient_set_exec(u, name, phase, endswith(name, "Ex"), message, apply, error);
         if (STR_IN_SET(name, "RestartMode", "RestartSteps", "RestartMaxDelayUSec", "RuntimeMaxUSec",
                        "RuntimeRandomizedExtraUSec", "WatchdogUSec", "FileDescriptorStoreMax",
                        "FileDescriptorStorePreserve", "TimeoutStartFailureMode", "TimeoutStopFailureMode",
-                       "OOMPolicy", "ExitType", "ReloadSignal", "RestartPreventExitStatus",
-                       "RestartForceExitStatus", "SuccessExitStatus", "USBFunctionDescriptors",
+                       "OOMPolicy", "ExitType", "ReloadSignal", "USBFunctionDescriptors",
                        "USBFunctionStrings", "PermissionsStartOnly", "OpenFile", "ExtraFileDescriptors")) {
                 r = sd_bus_message_skip(message, NULL);
                 if (r < 0)
@@ -855,19 +972,30 @@ int method_start_transient_unit(sd_bus_message *message, void *userdata, sd_bus_
                 }
         }
         for (size_t i = 0; i < n; i++) {
+                /* The timer activates its auxiliary service only when due. */
+                if (i > 0 && streq_ptr(pending[0].unit->timer_unit, pending[i].unit->name))
+                        continue;
                 pending[i].job = job_new(m, pending[i].unit, JOB_START);
                 if (!pending[i].job) {
                         r = -ENOMEM;
                         goto rollback;
                 }
         }
+        if (STR_IN_SET(mode, "triggering", "isolate")) {
+                r = sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "Invalid transient start mode %s.", mode);
+                goto rollback;
+        }
+        job_set_mode(pending[0].job, mode);
+
         /* Publish only after every unit and job has been prepared. */
         for (size_t i = 0; i < n; i++)
                 bus_unit_new(pending[i].unit);
         for (size_t i = 0; i < n; i++)
-                job_install(pending[i].job);
+                if (pending[i].job)
+                        job_install(pending[i].job);
         for (size_t i = 1; i < n; i++)
-                manager_queue_job(m, pending[i].unit->job);
+                if (pending[i].job)
+                        manager_queue_job(m, pending[i].job);
         manager_queue_job(m, pending[0].unit->job);
         return sd_bus_reply_method_return(message, "o", pending[0].unit->job->path);
 

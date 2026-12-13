@@ -4,12 +4,40 @@
 `vendor/systemd/src/libsystemd/sd-bus` 中的实现和固定版本的 systemd
 客户端代码为依据。
 
+## 作业与服务行为
+
+- 启动默认目标期间 `SystemState=starting`，首批作业结束后为 `running`。
+  存在失败单元时为 `degraded`，关机期间为 `stopping`。
+- `Requisite=` 检查活动状态，不主动启动依赖。`Requires=`、`Requisite=`
+  和 `BindsTo=` 将显式停止和重启传播给活动成员。`BindsTo=` 还跟随
+  意外失活。服务进入 failed 后，`OnFailure=` 指定的单元会收到启动请求。
+- `fail` 拒绝覆盖不同的排队作业，`replace-irreversibly` 保护已有作业。
+  `ignore-requirements` 跳过需求依赖，`ignore-dependencies` 还会忽略排序。
+  `isolate` 要求 `AllowIsolate=yes`，保留目标依赖与 `IgnoreOnIsolate=yes`
+  单元。`triggering` 停止目标及其 socket、timer 和 path 触发器。
+- 派发前检查必需单元能否加载、排序环和冲突，并提前分配隐式作业。
+  一个 `Wants=` 分支缺少必需依赖时，跳过该分支，保留父目标和其他可用分支。
+  事务提交后的命令执行失败不会回滚已执行的进程。
+- `SuccessExitStatus=` 允许附加的成功退出码或信号。
+  `RestartPreventExitStatus=` 优先于 `RestartForceExitStatus=` 和一般重启策略。
+  unit 文件接受数字、退出状态名和信号名，瞬态服务接受 `(aiai)`。
+- `Type=notify-reload` 未配置 `ExecReload=` 时发送 SIGHUP，要求服务以
+  `RELOADING=1` 和本次请求之后的 `MONOTONIC_USEC=` 确认，再以 `READY=1`
+  完成重载。超时使重载失败，主服务继续运行。
+- `StandardOutput=` 与 `StandardError=` 支持 `file:`、`append:`、`truncate:`
+  绝对路径及 `null`。`RuntimeDirectory=` 支持多个单层目录，按服务身份与
+  `RuntimeDirectoryMode=` 建立，注入 `RUNTIME_DIRECTORY`，停止时移除本次新建的空目录。
+- `ListenFIFO=` 可激活服务。`SocketUser=` 和 `SocketGroup=` 设置文件系统端点属主。
+  流式 socket 的 `Accept=yes` 为每条连接分配递增编号并启动对应模板实例。
+  实例可通过 fd 3 或 `StandardInput=socket`、`StandardOutput=socket` 访问连接。
+- `RandomizedDelaySec=` 对每次调度的下次到期时间增加范围内的随机延迟。
+
 ## 范围
 
 支持的 unit 类型为 service、target、socket、timer、path。服务覆盖
-simple、exec、forking、notify、oneshot 执行方式；有序的 start/stop 钩子；
+simple、exec、forking、notify、notify-reload、dbus、oneshot 执行方式；有序的 start/stop 钩子；
 重启策略；start/stop 超时；环境变量；工作目录。依赖覆盖 After、Before、
-Requires、Wants、Conflicts。
+Requires、Requisite、BindsTo、PartOf、Wants、Conflicts、OnFailure。
 
 `Requires=` 会将依赖拉入启动事务。依赖无法加载，或依赖按排序关系
 先启动且启动失败时，本 unit 的启动 job 以 `dependency` 结束。
@@ -31,17 +59,18 @@ Exec* 命令行参数上；可执行路径的 `:` 前缀禁用整条命令行的
 赋空值，会清空该单元此前配置的同类列表，包含其他指令名添加的条目。
 后续赋值会建立新列表，drop-in 也可据此替换主文件的配置。
 
-用户 scope 下管理器按 systemd.exec(5) "Environment Variables Set or
-Propagated by the Service Manager" 传播 `XDG_RUNTIME_DIR`，并按自身
-passwd 条目生成 `USER`/`LOGNAME`/`HOME`/`SHELL`。优先级遵循该节的来源
-顺序：unit 的 `Environment=`/`EnvironmentFile=` > 管理器自身环境块 >
-passwd 生成值；即启动管理器时传入的 `USER=`/`HOME=` 等会原样传给未配置
-`User=` 的服务（`docker run -e USER=...` 可用），配置 `User=` 时按目标
-用户生成并覆盖继承值。`UnsetEnvironment=` 仍可将其移除。`NOTIFY_SOCKET` 与
-`LISTEN_FDS`/`LISTEN_PID`/`LISTEN_FDNAMES` 照常注入。其余管理器生成变量
-（`INVOCATION_ID`、`MANAGERPID`、`JOURNAL_STREAM`、watchdog、目录类等）
-尚未实现；两种 scope 目前都整体继承管理器自身环境，系统 scope 的
-白名单继承（使 `PassEnvironment=` 真正生效）亦为已知差距。
+系统 scope 仅传递 `PassEnvironment=` 选中的管理器进程环境变量。
+用户 scope 继承进程环境。两者都合入管理器环境块、unit 的 `Environment=`
+和 `EnvironmentFile=`，同名时后者优先。系统服务默认 PATH 为
+`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin`。
+`UnsetEnvironment=` 在参数展开前最后生效。
+
+每次启动分配 `INVOCATION_ID`，同一轮调用的各阶段共用该值，D-Bus
+`InvocationID` 返回对应的 16 字节。每个执行进程获得 `SYSTEMD_EXEC_PID`，
+用户服务另有 `MANAGERPID`。主进程存活时的钩子可读 `MAINPID`。
+`ExecStopPost=` 获得 `SERVICE_RESULT`，有主进程退出记录时还会收到
+`EXIT_CODE` 和 `EXIT_STATUS`。通知和 socket 激活仍注入 `NOTIFY_SOCKET`
+及 `LISTEN_FDS`、`LISTEN_PID`、`LISTEN_FDNAMES`。
 
 身份变量（`USER`/`LOGNAME`/`HOME`/`SHELL`）与 `%h`/`%U`/`%G` 说明符按
 进程实际运行用户解析。配置 `User=` 时取该用户的 passwd 条目，否则取
@@ -63,7 +92,7 @@ Exec* 命令行的 `%` 说明符在整个 unit（fragment 与全部 drop-in）�
 `Type=dbus` 与 `BusName=` 已实现：服务就绪以总线名出现为准（监听
 `NameOwnerChanged` 并查询当前属主），`After=` 该服务即保证名就绪；
 名丢失触发停止，`TimeoutStartSec=` 内名未出现则启动超时失败。
-`ExecCondition=` 按 systemd.service(5) 语义执行：退出码 1..254 跳过
+`ExecCondition=` 按 systemd.service(5) 语义执行：退出码为 1..254 且未被 `SuccessExitStatus=` 接受时跳过
 启动（unit 保持 inactive，`ConditionResult=no`，job 仍为 done），
 255 或异常退出（含 exec 失败）使 unit 失败。`ConditionPathExists=`
 （含 `!` 取反与 `|` 触发条件）在启动时求值，未满足则跳过；配合 path
@@ -143,6 +172,7 @@ GAPS.md，对齐后从该清单移除并在此增补。
 - SetEnvironment、UnsetEnvironment、UnsetAndSetEnvironment
 - ListUnits、ListUnitsByPatterns、ListUnitFiles、GetUnitFileState
 - GetUnitProcesses、Subscribe、Unsubscribe、Reload
+- MaskUnitFiles、UnmaskUnitFiles、ReenableUnitFiles、SetDefaultTarget
 - EnableUnitFiles、DisableUnitFiles、EnableUnitFilesWithFlags、
   DisableUnitFilesWithFlags（以及 `...AndInstallInfo` 变体），
   发出 `UnitFilesChanged` 信号并 reload unit 缓存
@@ -163,11 +193,11 @@ load 状态经 `LoadState`/`LoadError` 读取。`StartUnit` 等 job 方法按
 `NoSuchUnit`；对从未加载的 unit 调用 `StopUnit` 亦为 `NoSuchUnit`。
 dbus-broker 据此把激活失败记为 "is masked" / "could not be found"。
 
-管理器全局环境块（dbus.c `method_set_environment` 等、manager.c
+管理器全局环境块（dbus-manager.c `method_set_environment` 等、manager.c
 `manager_environment_modify`）由 `Environment` 属性与
 `systemctl show-environment` 报告，`systemctl set-environment`/
 `unset-environment` 走同一方法；此后 spawn 的服务在 unit 赋值之下、
-继承环境之上合入该块（manager.c `unit_build_environment`）。
+继承环境之上合入该块（service-exec.c `unit_build_environment`）。
 dbus-broker 收到 `org.freedesktop.DBus.UpdateActivationEnvironment`
 后转发的 `SetEnvironment(as)` 因此生效；非上游键
 `SetActivationEnvironment(a{ss})` 被接受并丢弃。
@@ -186,11 +216,11 @@ SIGTERM 阶段无进程可等时立即升级到最终 SIGKILL；`SendSIGKILL=no`
 无 cgroup，control-group 的作用域以近似实现：spawn 时子进程
 `setsid()`（`SameProcessGroup=yes` 除外），组内子孙（含已被 reparent
 的孤儿）经 `kill(-pgid)` 覆盖；自行 `setsid()` 脱离组的后代经
-`/proc` 父链遍历尽力查找（manager.c `unit_kill_group`）。既脱离组
+`/proc` 父链遍历尽力查找（service-kill.c `unit_kill_group`）。既脱离组
 又脱离父链的进程无法找到，此为已记录的缺口。主进程退出后进程组
 id 仍被记住，`KillUnit all` 依旧能命中组内残余。
 
-`KillUnit`/Unit `Kill`（dbus.c `unit_method_kill`）：whom 为
+`KillUnit`/Unit `Kill`（dbus-unit.c `unit_method_kill`）：whom 为
 main/control/all 及 `*-fail` 变体；空 whom 等价 all；无对应进程或
 `*-fail` 无命中时为 `org.freedesktop.systemd1.NoSuchProcess`；非法
 whom/信号为 `InvalidArgs`。KillUnit 不受 `KillMode=` 约束（上游
@@ -202,14 +232,14 @@ WatchdogSignal/SameProcessGroup` 已导出；瞬态 unit 接受除
 
 ### 瞬态 unit（StartTransientUnit）
 
-签名 `ssa(sv)a(sa(sv)) → o`（dbus.c `method_start_transient_unit`，
+签名 `ssa(sv)a(sa(sv)) → o`（dbus-transient.c `method_start_transient_unit`，
 对应 src/core/dbus-manager.c）。名称须为无 fragment、无 job 的
 service/socket/timer/path 名（`unit_is_pristine`），否则 `UnitExists`；
 masked 名为 `UnitMasked`。属性两遍处理：先校验（`sd_bus_message_rewind`）
 再应用，未知属性为 `PropertyReadOnly`（"Cannot set property X, or
 unknown property."），非法值（如 `Type=bogus`）为 `InvalidArgs`；
 service 缺 `ExecStart` 为 `BadUnitSetting`。aux 列表中的 unit 一并创建
-并入队 start job。
+并入队 start job。定时器对应的辅助 service 仅在到期时启动。
 
 已实现的 service 属性：`Description`、依赖（`Requires/Wants/...`）、
 `CollectMode`（`inactive`/`inactive-or-failed`）、`AddRef`、`Type`、
@@ -219,7 +249,7 @@ service 缺 `ExecStart` 为 `BadUnitSetting`。aux 列表中的 unit 一并创�
 `WorkingDirectory`、`Environment/UnsetEnvironment/PassEnvironment/
 EnvironmentFiles/ExecSearchPath`、`StandardError`（inherit/null）、
 `StandardInput/Output/ErrorFileDescriptor`（`h`，dup 后接到子进程
-stdio，manager.c `unit_spawn`）、`Sockets`。非目标设置警告一次并忽略。
+stdio，service-exec.c `unit_spawn`）、`Sockets`。非目标设置警告一次并忽略。
 瞬态属性值按上游 D-Bus 语义原样保存，不做 `%` 说明符展开。
 
 瞬态 unit 无 fragment（`FragmentPath` 为空、`Transient=yes`、
@@ -235,8 +265,8 @@ stdio，manager.c `unit_spawn`）、`Sockets`。非目标设置警告一次并�
 
 `systemd-run` 服务形态可用：`--unit`、`-p`、`--setenv`、
 `--working-directory`、`--wait`（经总线监听 PropertiesChanged 并传播
-退出码）、`--pipe`（stdio fd 转发）、`--collect`。定时器/scope 形态
-（`--on-active=` 等）与 `--pty` 不可用，见 GAPS.md。
+退出码）、`--pipe`（stdio fd 转发）、`--collect`。定时器形态支持 `--on-active=` 和
+`--on-calendar=`，使用 `TimersMonotonic` 与 `TimersCalendar`。scope 和 `--pty` 不可用。
 
 Unit 对象的 `Ref`/`Unref` 与 `AddRef` 属性按发送者计数引用（总线客户端
 用 `sd_bus_track`，直连客户端按连接生命周期，dbus.c `bus_unit_add_ref`）；
@@ -256,10 +286,10 @@ dbus-broker 的激活监视与 `systemd-run --wait` 依赖此路径。
 
 Job 语义遵循固定版本的 `src/core/job.c` 与 `src/core/transaction.c`：
 相同的待处理请求合并。restart 在 stop-start 序列中保持相同的 job ID
-和 `JobType`，并在序列完成后结束。类型不同的请求替换待处理 job，
+和 `JobType`，并在序列完成后结束。默认 replace 模式下，类型不同的请求替换可被覆盖的待处理 job，
 原 job 发出结果为 `canceled` 的 `JobRemoved`。停止过程中收到的 `StartUnit`
 会等待停止流程结束，再按该服务类型的启动完成条件结算。对非活跃 unit 调用 `TryRestartUnit`
-会安装一个立即完成的空操作 job，已有停止作业继续执行。没有 `ExecReload` 时 `ReloadUnit` 以
+会安装一个立即完成的空操作 job，已有停止作业继续执行。非 notify-reload 服务没有 `ExecReload` 时 `ReloadUnit` 以
 `org.freedesktop.systemd1.JobTypeNotApplicable` 失败。
 
 Manager 的 `Architecture` 属性使用 vendored systemd 的本机架构名称，例如

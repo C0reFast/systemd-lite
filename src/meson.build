@@ -15,6 +15,7 @@ manager_sources = files(
         'dbus-transient.c',
         'dbus-manager.c',
         'dbus-unit.c',
+        'dbus-service.c',
         'daemon.c',
         'config.c',
         'libc-lookup.c',

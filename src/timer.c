@@ -4,18 +4,16 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-
 #include "alloc-util.h"
 #include "fileio.h"
 #include "fs-util.h"
 #include "log.h"
 #include "mkdir.h"
 #include "path-util.h"
+#include "random-util.h"
 #include "stat-util.h"
 #include "string-util.h"
 #include "unit-name.h"
-
-extern char **environ;
 #include "manager-internal.h"
 
 /* --- timer units ------------------------------------------------------------
@@ -193,6 +191,11 @@ int timer_arm(Unit *u) {
                 } else
                         unit_set_state(u, UNIT_ACTIVE, "elapsed");
                 return 0;
+        }
+        if (u->timer_random_usec > 0) {
+                usec_t delay = random_u64_range(u->timer_random_usec);
+                next_mono = usec_add(next_mono, delay);
+                next_rt = usec_add(next_rt, delay);
         }
         if (next_mono != USEC_INFINITY) {
                 u->next_elapse_monotonic = next_mono;

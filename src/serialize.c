@@ -9,7 +9,6 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-
 #include "alloc-util.h"
 #include "dirent-util.h"
 #include "env-file.h"
@@ -27,8 +26,6 @@
 #include "string-util.h"
 #include "strv.h"
 #include "unit-name.h"
-
-extern char **environ;
 #include "manager-internal.h"
 
 static bool pid_starttime_matches(pid_t pid, uint64_t start_ticks);
@@ -50,7 +47,7 @@ int unit_save_state(Unit *u) {
         /* Transient units live in memory only: a stale state file
          * would resurrect them as not-found stubs with old state
          * after a manager restart. */
-        if (u->transient)
+        if (u->transient || u->connection_instance)
                 return 0;
         fn = path_join(m->state_path, u->name);
         if (!fn)
@@ -67,13 +64,14 @@ int unit_save_state(Unit *u) {
         }
         sd_id128_t boot;
         if (asprintf(&content,
-                     "boot=%s\nactive=%s\nsub=%s\nresult=%s\nmain_pid=" PID_FMT "\n"
+                     "boot=%s\ninvocation=%s\nactive=%s\nsub=%s\nresult=%s\nmain_pid=" PID_FMT "\n"
                      "exec_pid=" PID_FMT "\nmain_starttime=%" PRIu64 "\ndeadline=%" PRIu64 "\n"
                      "control_pid=" PID_FMT "\ncontrol_starttime=%" PRIu64 "\n"
                      "start_ts=%" PRIu64 "\nexit_ts=%" PRIu64 "\n"
                      "active_ts=%" PRIu64 "\ninactive_ts=%" PRIu64 "\n"
                      "n_restarts=%u\nstatus=%s\n",
                      sd_id128_get_boot(&boot) >= 0 ? SD_ID128_TO_STRING(boot) : "",
+                     SD_ID128_TO_STRING(u->invocation_id),
                      unit_active_state_to_string(u->active_state),
                      u->substate ?: "dead",
                      u->result ?: "success",
@@ -192,6 +190,8 @@ static void unit_deserialize_state(Unit *u, const char *content) {
                         (void) safe_atou64(eq, &u->main_pid_starttime);
                 else if (streq(line, "control_pid"))
                         (void) parse_pid(eq, &u->control_pid);
+                else if (streq(line, "invocation"))
+                        (void) sd_id128_from_string(eq, &u->invocation_id);
                 else if (streq(line, "control_starttime"))
                         (void) safe_atou64(eq, &u->control_starttime);
                 else if (streq(line, "deadline"))

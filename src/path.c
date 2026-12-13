@@ -5,7 +5,6 @@
 #include <sys/inotify.h>
 #include <unistd.h>
 
-
 #include "alloc-util.h"
 #include "dirent-util.h"
 #include "fd-util.h"
@@ -19,8 +18,6 @@
 #include "string-util.h"
 #include "strv.h"
 #include "unit-name.h"
-
-extern char **environ;
 #include "manager-internal.h"
 
 /* --- path units -------------------------------------------------------------

@@ -113,6 +113,7 @@ printf '%s\n' '[Service]' 'Type=oneshot' 'RemainAfterExit=yes' 'StandardError=nu
 # (see daemon launch below); services without User= must see those values,
 # matching upstream's manager-environment precedence.
 printf '%s\n' '[Service]' 'Type=oneshot' 'RemainAfterExit=yes' \
+    'PassEnvironment=USER HOME LOGNAME SHELL' \
     "ExecStart=/bin/sh -c 'printf \"USER=[%%s] HOME=[%%s] LOGNAME=[%%s] SHELL=[%%s]\\n\" \"\$USER\" \"\$HOME\" \"\$LOGNAME\" \"\$SHELL\" >$root/inherit.out'" \
     >"$units/inherit.service"
 
@@ -130,6 +131,7 @@ printf '%s\n' '[Service]' "User=$pw_name" \
 # The manager is started with SL_SECRET=leaked (see launch below); the unit
 # must be able to strip it from the child's final environment.
 printf '%s\n' '[Service]' 'Type=oneshot' 'RemainAfterExit=yes' \
+    'PassEnvironment=SL_SECRET SL_KEPT' \
     'UnsetEnvironment=SL_SECRET' \
     "ExecStart=/bin/sh -c 'printf \"SECRET=[%%s] KEPT=[%%s]\\n\" \"\${SL_SECRET:-unset}\" \"\${SL_KEPT:-unset}\" >$root/unset.out'" \
     >"$units/unset-env.service"
@@ -213,6 +215,7 @@ bus.request_name(sys.argv[1], dbus.bus.NAME_FLAG_DO_NOT_QUEUE)
 time.sleep(300)
 EOF
 printf '%s\n' '[Service]' 'Type=dbus' 'BusName=org.example.SlOsd' 'TimeoutStartSec=10' \
+    'PassEnvironment=DBUS_SYSTEM_BUS_ADDRESS' \
     "ExecStart=/usr/bin/python3 $root/name-owner.py org.example.SlOsd 0.5" \
     "ExecStartPost=/usr/bin/touch $root/osd-post" \
     >"$units/osd.service"

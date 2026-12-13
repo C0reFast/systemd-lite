@@ -11,6 +11,7 @@
 #include "dirent-util.h"
 #include "fd-util.h"
 #include "fileio.h"
+#include "format-util.h"
 #include "fs-util.h"
 #include "log.h"
 #include "mkdir.h"
@@ -22,8 +23,7 @@
 #include "string-util.h"
 #include "strv.h"
 #include "unit-name.h"
-
-extern char **environ;
+#include "user-util-lite.h"
 #include "manager-internal.h"
 
 static int socket_dispatch_io(
@@ -41,7 +41,7 @@ static int socket_listen_type(const char *kind) {
                 return SOCK_DGRAM;
         if (streq(kind, "SequentialPacket"))
                 return SOCK_SEQPACKET;
-        return -EOPNOTSUPP; /* ListenFIFO and friends are not supported */
+        return -EOPNOTSUPP;
 }
 
 /* After a manager crash an adopted service may still own the listening
@@ -76,7 +76,36 @@ static bool service_holds_unix_socket(Unit *service, const char *path, int type)
         return false;
 }
 
+static int socket_open_fifo(SocketListen *s, mode_t mode) {
+        _cleanup_close_ int fd = -EBADF;
+        struct stat st;
+        int r;
+
+        if (!path_is_absolute(s->address))
+                return -EINVAL;
+        r = mkdir_parents(s->address, 0755);
+        if (r < 0)
+                return r;
+        if (mkfifo(s->address, mode) < 0 && errno != EEXIST)
+                return -errno;
+        fd = open(s->address, O_RDWR|O_NONBLOCK|O_CLOEXEC|O_NOFOLLOW);
+        if (fd < 0)
+                return -errno;
+        if (fstat(fd, &st) < 0)
+                return -errno;
+        if (!S_ISFIFO(st.st_mode))
+                return -EINVAL;
+        if (fchmod(fd, mode) < 0)
+                return -errno;
+        return TAKE_FD(fd);
+}
+
 int socket_open_fds(Unit *u, Unit *adopted) {
+        _cleanup_free_ struct passwd *pw = NULL;
+        _cleanup_free_ struct group *gr = NULL;
+        if ((u->socket_user && lite_getpwnam(u->socket_user, &pw) < 0) ||
+            (u->socket_group && lite_getgrnam(u->socket_group, &gr) < 0))
+                return -ESRCH;
         int r;
 
         for (SocketListen *s = u->bound_before_reload ?: u->listen; s; s = s->next) {
@@ -85,28 +114,38 @@ int socket_open_fds(Unit *u, Unit *adopted) {
 
                 if (s->fd >= 0)
                         continue;
-                type = socket_listen_type(s->kind);
-                if (type < 0) {
-                        log_warning("%s: unsupported Listen%s=, ignoring.", u->name, s->kind);
-                        continue;
-                }
-                r = sockaddr_listen_parse(&a, s->address);
-                if (r < 0)
-                        return log_error_errno(r, "%s: failed to parse listen address %s: %m", u->name, s->address);
-                a.type = type;
-                s->fd = sockaddr_listen_open(&a, SOCK_CLOEXEC|SOCK_NONBLOCK,
-                                             u->backlog ?: SOMAXCONN, 0755, u->socket_mode);
-                if (s->fd == -EADDRINUSE && service_holds_unix_socket(adopted, s->address, type)) {
-                        u->socket_bind_deferred = true;
-                        continue;
+                if (u->accept && !STR_IN_SET(s->kind, "Stream", "SequentialPacket"))
+                        return -EINVAL;
+                if (streq(s->kind, "FIFO"))
+                        s->fd = socket_open_fifo(s, u->socket_mode);
+                else {
+                        type = socket_listen_type(s->kind);
+                        if (type < 0) {
+                                log_warning("%s: unsupported Listen%s=, ignoring.", u->name, s->kind);
+                                continue;
+                        }
+                        r = sockaddr_listen_parse(&a, s->address);
+                        if (r < 0)
+                                return log_error_errno(r, "%s: failed to parse listen address %s: %m", u->name, s->address);
+                        a.type = type;
+                        s->fd = sockaddr_listen_open(&a, SOCK_CLOEXEC|SOCK_NONBLOCK,
+                                                     u->backlog ?: SOMAXCONN, 0755, u->socket_mode);
+                        if (s->fd == -EADDRINUSE && service_holds_unix_socket(adopted, s->address, type)) {
+                                u->socket_bind_deferred = true;
+                                continue;
+                        }
                 }
                 if (s->fd < 0)
                         return log_error_errno(s->fd, "%s: failed to listen on %s: %m", u->name, s->address);
 
                 struct stat st;
-                if (s->address[0] == '/' && lstat(s->address, &st) >= 0 && S_ISSOCK(st.st_mode)) {
+                if (s->address[0] == '/' && lstat(s->address, &st) >= 0 &&
+                    (S_ISSOCK(st.st_mode) || S_ISFIFO(st.st_mode))) {
                         s->device = st.st_dev;
                         s->inode = st.st_ino;
+                        if ((pw || gr) && lchown(s->address, pw ? pw->pw_uid : (uid_t) -1,
+                                                 gr ? gr->gr_gid : (gid_t) -1) < 0)
+                                return -errno;
                 }
                 r = sd_event_add_io(u->manager->event, &s->source, s->fd, EPOLLIN,
                                     socket_dispatch_io, u);
@@ -160,7 +199,7 @@ void socket_close_fds(Unit *u) {
                 if (s->fd >= 0) {
                         struct stat st;
                         if (u->remove_on_stop && s->address[0] == '/' && lstat(s->address, &st) >= 0 &&
-                            S_ISSOCK(st.st_mode) && st.st_dev == s->device && st.st_ino == s->inode)
+                            (S_ISSOCK(st.st_mode) || S_ISFIFO(st.st_mode)) && st.st_dev == s->device && st.st_ino == s->inode)
                                 (void) unlink(s->address);
                         s->fd = safe_close(s->fd);
                 }
@@ -206,6 +245,28 @@ static int socket_dispatch_io(
          * receives duplicates via LISTEN_FDS. Accept=no semantics. */
         if (u->active_state != UNIT_ACTIVE || u->stop_requested || u->deferred_stop)
                 return 0;
+        if (u->accept) {
+                _cleanup_close_ int connection = accept4(fd, NULL, NULL, SOCK_CLOEXEC);
+                _cleanup_free_ char *name = NULL;
+                char id[DECIMAL_STR_MAX(uint64_t)];
+
+                if (connection < 0)
+                        return 0;
+                xsprintf(id, "%" PRIu64, ++u->manager->next_connection_id);
+                if (unit_name_replace_instance(u->socket_service, id, &name) < 0)
+                        return 0;
+                service = manager_load_unit(u->manager, name);
+                if (!service || service->load_state != UNIT_LOADED || service->job ||
+                    service->active_state != UNIT_INACTIVE)
+                        return 0;
+                service->connection_instance = true;
+                service->connection_fd = TAKE_FD(connection);
+                j = manager_enqueue_job(u->manager, service, JOB_START);
+                if (!j)
+                        return -ENOMEM;
+                manager_queue_job(u->manager, j);
+                return 0;
+        }
         service = socket_service_unit(u);
         if (!service || service->load_state != UNIT_LOADED)
                 return 0;
@@ -264,8 +325,14 @@ int unit_collect_socket_fds(Unit *u, int **ret_fds, char ***ret_names, size_t *r
         _cleanup_strv_free_ char **names = NULL;
         size_t n = 0;
 
+        if (u->connection_fd >= 0) {
+                fds = new(int, 1);
+                if (!fds || strv_extend(&names, "connection") < 0)
+                        return -ENOMEM;
+                fds[n++] = u->connection_fd;
+        }
         for (Unit *other = u->manager->units; other; other = other->next) {
-                if (other->type != UNIT_SOCKET || other->active_state != UNIT_ACTIVE)
+                if (other->type != UNIT_SOCKET || other->accept || other->active_state != UNIT_ACTIVE)
                         continue;
                 if ((!other->socket_service || manager_get_unit(u->manager, other->socket_service) != u) &&
                     !(u->sockets_set && strv_contains(u->sockets, other->name)))

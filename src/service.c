@@ -5,7 +5,6 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-
 #include "dirent-util.h"
 #include "fd-util.h"
 #include "fileio.h"
@@ -15,8 +14,6 @@
 #include "signal-util.h"
 #include "string-util.h"
 #include "strv.h"
-
-extern char **environ;
 #include "manager-internal.h"
 
 static int unit_schedule_restart(Unit *u);
@@ -32,6 +29,10 @@ static int unit_timeout_handler(sd_event_source *s _unused_, uint64_t usec _unus
         bool stopping = u->phase == PHASE_STOPPING || IN_SET(u->running_phase, PHASE_STOP, PHASE_STOP_POST);
 
         u->timeout_source = sd_event_source_disable_unref(u->timeout_source);
+        if (u->reload_requested && u->reload_begin > 0) {
+                unit_finish_reload(u, "timeout");
+                return 0;
+        }
         if (pid <= 0) {
                 if (u->phase == PHASE_MAIN && u->poll_source) {
                         unit_set_result(u, "timeout");
@@ -190,8 +191,19 @@ void unit_start_post_or_running(Unit *u) {
         unit_enter_running(u);
 }
 
+static bool exit_matches(const ExitFilter *filter, int code, int status) {
+        if (code == CLD_EXITED)
+                return status >= 0 && status <= UINT8_MAX && filter->status[status];
+        return IN_SET(code, CLD_KILLED, CLD_DUMPED) && status > 0 && status < NSIG && filter->signal[status];
+}
+
 static bool restart_policy_matches(Unit *u, bool success) {
         bool abnormal = streq_ptr(u->result, "signal");
+
+        if (exit_matches(&u->prevent_exit, u->exit_code, u->exit_status))
+                return false;
+        if (exit_matches(&u->force_exit, u->exit_code, u->exit_status))
+                return !success || u->service_kind != SERVICE_ONESHOT;
 
         switch (u->restart_policy) {
         case RESTART_NO:
@@ -324,6 +336,8 @@ void unit_enter_stop_signal(Unit *u, KillOperation k, bool success) {
 }
 
 void unit_enter_dead(Unit *u, bool success) {
+        u->reload_begin = 0;
+        u->reload_requested = false;
         u->poll_source = sd_event_source_disable_unref(u->poll_source);
         u->main_child_source = sd_event_source_disable_unref(u->main_child_source);
         u->main_exec_fd = safe_close(u->main_exec_fd);
@@ -398,6 +412,8 @@ void unit_stop_after_exit(Unit *u) {
 }
 
 void unit_finish_reload(Unit *u, const char *result) {
+        u->timeout_source = sd_event_source_disable_unref(u->timeout_source);
+        u->reload_begin = 0;
         u->reload_requested = false;
         u->reload_result = result;
         if (u->main_pid <= 0 && (!u->remain_after_exit || !streq_ptr(u->result, "success"))) {
@@ -619,7 +635,8 @@ void unit_child_exited(Unit *u, pid_t pid, int code, int status) {
                 u->exit_code = code;
                 u->exit_status = status;
         }
-        success = code == CLD_EXITED && status == 0;
+        success = (code == CLD_EXITED && status == 0) ||
+                  ((main || phase == PHASE_CONDITION) && exit_matches(&u->success_exit, code, status));
         /* is_clean_exit() with EXIT_CLEAN_DAEMON (vendor src/shared/
          * exit-status.c): a daemon killed by SIGHUP/SIGINT/SIGTERM/SIGPIPE
          * exited cleanly even when nobody requested the stop. Control
@@ -802,7 +819,10 @@ void unit_notify(Unit *u, const char *key, const char *value) {
                 if (u->type == UNIT_SERVICE) {
                         if (u->phase == PHASE_MAIN && u->service_kind == SERVICE_NOTIFY)
                                 unit_start_post_or_running(u);
-                        else if (u->active_state == UNIT_RELOADING && u->phase == PHASE_IDLE)
+                        else if (u->reload_requested && u->reload_begin > 0) {
+                                if (u->reload_acknowledged)
+                                        unit_finish_reload(u, "success");
+                        } else if (u->active_state == UNIT_RELOADING && u->phase == PHASE_IDLE)
                                 unit_enter_running(u);
                 }
         } else if (streq(key, "STATUS"))

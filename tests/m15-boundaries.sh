@@ -86,7 +86,8 @@ sc stop pending.socket pending barrier
 # A restart has begun once the old instance stops, even if a prerequisite
 # blocks the second half. CancelJob must preserve the original job.
 sc start queued
-sc stop barrier
+sc --job-mode=ignore-dependencies stop barrier
+[[ $(state queued) == active ]]
 rm /tmp/permit
 sc restart --no-block queued
 await_state barrier activating

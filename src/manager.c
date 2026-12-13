@@ -48,8 +48,6 @@
 #include "unit-name.h"
 #include "user-util-lite.h"
 #include "user-util.h"
-
-extern char **environ;
 #include "manager-internal.h"
 
 static int manager_dispatch_notify_fd(
@@ -79,6 +77,8 @@ void unit_set_state(Unit *u, UnitActiveState active, const char *substate) {
                 else
                         u->inactive_exit = u->state_change;
         }
+        if (is_inactive)
+                unit_release_directories(u);
         u->active_state = active;
         if (free_and_strdup(&u->substate, substate) < 0)
                 log_oom();
@@ -87,6 +87,8 @@ void unit_set_state(Unit *u, UnitActiveState active, const char *substate) {
         if (changed)
                 bus_unit_send_change(u);
         if (changed && !u->manager->shutting_down) {
+                if (is_inactive && (!was_inactive || active == UNIT_FAILED))
+                        unit_propagate_state(u);
                 socket_service_notify(u);
                 trigger_service_notify(u);
         }
@@ -250,6 +252,15 @@ static int manager_dispatch_notify_fd(
                 if (u->notify_access == NOTIFY_EXEC &&
                     ucred->pid != u->main_pid && ucred->pid != u->control_pid)
                         continue;
+                if (u->reload_requested && u->reload_begin > 0 && streq(line, "RELOADING") && streq(eq, "1")) {
+                        const char *t = find_line_startswith(buf, "MONOTONIC_USEC=");
+                        if (t) {
+                                _cleanup_free_ char *stamp = strndup(t, strcspn(t, "\n"));
+                                uint64_t timestamp;
+                                if (stamp && safe_atou64(stamp, &timestamp) >= 0 && timestamp >= u->reload_begin)
+                                        u->reload_acknowledged = true;
+                        }
+                }
                 unit_notify(u, line, eq);
         }
         return 0;
@@ -350,6 +361,8 @@ int unit_start_now(Unit *u) {
                 return 0;
 
         u->stop_requested = false;
+        if (sd_id128_randomize(&u->invocation_id) < 0)
+                return -EIO;
         u->reload_result = NULL;
         u->restart_after_stop = false;
         u->start_requested = false;
@@ -419,6 +432,11 @@ int unit_start_now(Unit *u) {
                         c->started = c->exited = (dual_timestamp) {};
                 }
         if (u->type == UNIT_SERVICE) {
+                r = unit_prepare_directories(u);
+                if (r < 0)
+                        return r;
+                u->reload_begin = 0;
+                u->reload_requested = false;
                 u->status_text = mfree(u->status_text);
                 u->notified_stop = false;
                 u->natural_stop = false;
@@ -457,6 +475,10 @@ int unit_stop_now(Unit *u) {
 
         u->stop_requested = true;
         u->start_requested = false;
+        if (u->reload_begin > 0) {
+                u->reload_begin = 0;
+                u->reload_requested = false;
+        }
         if (u->phase == PHASE_STOPPING)
                 return 0;
         if (u->type == UNIT_SOCKET)
@@ -529,7 +551,7 @@ int unit_stop_now(Unit *u) {
  * reference, and no active unit depends on it. */
 
 static bool unit_may_gc(Unit *u) {
-        if (!u->transient || u->job || u->start_requested || u->stop_requested ||
+        if ((!u->transient && !u->connection_instance) || u->job || u->start_requested || u->stop_requested ||
             u->phase != PHASE_IDLE || u->main_pid > 0 || u->control_pid > 0 ||
             u->restart_after_stop)
                 return false;
@@ -537,11 +559,11 @@ static bool unit_may_gc(Unit *u) {
          * (CollectMode=inactive-or-failed, or the last client reference
          * going away after one was held): systemctl stop/start/restart of a
          * transient service must keep working after it settled. */
-        if (!u->collect_inactive_or_failed && !u->was_referenced)
+        if (!u->connection_instance && !u->collect_inactive_or_failed && !u->was_referenced)
                 return false;
         if (bus_unit_ref_count(u) > 0)
                 return false;
-        if (u->collect_inactive_or_failed) {
+        if (u->connection_instance || u->collect_inactive_or_failed) {
                 if (!IN_SET(u->active_state, UNIT_INACTIVE, UNIT_FAILED))
                         return false;
         } else if (u->active_state != UNIT_INACTIVE)
@@ -551,8 +573,10 @@ static bool unit_may_gc(Unit *u) {
                 if (other == u || (!other->job && !unit_is_busy(other) &&
                                    IN_SET(other->active_state, UNIT_INACTIVE, UNIT_FAILED)))
                         continue;
+                if (streq_ptr(other->timer_unit, u->name))
+                        return false;
                 for (Dependency *d = other->dependencies; d; d = d->next)
-                        if (IN_SET(d->kind, DEP_REQUIRES, DEP_WANTS, DEP_BINDS_TO, DEP_PART_OF) &&
+                        if (IN_SET(d->kind, DEP_REQUIRES, DEP_REQUISITE, DEP_WANTS, DEP_BINDS_TO, DEP_PART_OF) &&
                             streq(d->name, u->name))
                                 return false;
         }

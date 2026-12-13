@@ -11,6 +11,7 @@
 #include "dropin.h"
 #include "env-util.h"
 #include "escape.h"
+#include "exit-status.h"
 #include "extract-word.h"
 #include "log.h"
 #include "manager.h"
@@ -521,6 +522,7 @@ static int parse_service_kind(
 
         Unit *u = ASSERT_PTR(userdata);
 
+        u->notify_reload = streq(rvalue, "notify-reload");
         if (streq(rvalue, "simple"))
                 u->service_kind = SERVICE_SIMPLE;
         else if (streq(rvalue, "exec"))
@@ -563,6 +565,42 @@ static int parse_kill_mode(
         }
         u->kill_mode = mode;
         return 0;
+}
+
+static int parse_exit_filter(
+                const char *unit,
+                const char *filename,
+                unsigned line,
+                const char *section _unused_,
+                unsigned section_line _unused_,
+                const char *lvalue,
+                int ltype _unused_,
+                const char *rvalue,
+                void *data,
+                void *userdata _unused_) {
+
+        ExitFilter *filter = ASSERT_PTR(data);
+
+        if (isempty(rvalue))
+                *filter = (ExitFilter) {};
+        for (;;) {
+                _cleanup_free_ char *word = NULL;
+                int r = extract_first_word(&rvalue, &word, NULL, EXTRACT_UNQUOTE);
+                if (r <= 0)
+                        return r == -ENOMEM ? r : 0;
+
+                int status = exit_status_from_string(word);
+                if (status >= 0)
+                        filter->status[status] = true;
+                else {
+                        int sig = signal_from_string(word);
+                        if (sig > 0 && sig < NSIG)
+                                filter->signal[sig] = true;
+                        else
+                                log_syntax(unit, LOG_WARNING, filename, line, 0,
+                                           "Ignoring invalid %s= value '%s'.", lvalue, word);
+                }
+        }
 }
 
 static int parse_signal_setting(
@@ -903,30 +941,37 @@ static int parse_condition(
         return 0;
 }
 
-static int parse_standard_error(
+static int parse_stdio(
                 const char *unit,
                 const char *filename,
                 unsigned line,
                 const char *section _unused_,
                 unsigned section_line _unused_,
-                const char *lvalue _unused_,
+                const char *lvalue,
                 int ltype _unused_,
                 const char *rvalue,
-                void *data _unused_,
+                void *data,
                 void *userdata) {
 
-        Unit *u = ASSERT_PTR(userdata);
+        char **setting = ASSERT_PTR(data);
+        bool input = streq(lvalue, "StandardInput");
 
         if (isempty(rvalue) || streq(rvalue, "inherit")) {
-                u->standard_error = mfree(u->standard_error);
+                *setting = mfree(*setting);
                 return 0;
         }
-        if (!streq(rvalue, "null")) {
-                log_syntax(unit, LOG_WARNING, filename, line, 0,
-                           "Unsupported StandardError= value '%s'; only null/inherit are supported, ignoring.", rvalue);
-                return 0;
+        if (STR_IN_SET(rvalue, "null", "socket"))
+                return free_and_strdup(setting, rvalue);
+        if (!input && (startswith(rvalue, "file:/") || startswith(rvalue, "append:/") ||
+                       startswith(rvalue, "truncate:/"))) {
+                _cleanup_free_ char *expanded = NULL;
+                if (unit_specifier_printf(userdata, rvalue, PATH_MAX, &expanded) >= 0) {
+                        free_and_replace(*setting, expanded);
+                        return 0;
+                }
         }
-        return free_and_strdup(&u->standard_error, rvalue) < 0 ? -ENOMEM : 0;
+        log_syntax(unit, LOG_WARNING, filename, line, 0, "Unsupported %s= value '%s', ignoring.", lvalue, rvalue);
+        return 0;
 }
 
 static int ignore_setting(
@@ -969,7 +1014,7 @@ static const ConfigTableItem config_items[] = {
         { "Unit", "PartOf", parse_dependencies, DEP_PART_OF, 0 },
         { "Unit", "BindsTo", parse_dependencies, DEP_BINDS_TO, 0 },
         { "Unit", "RequiresOverridable", parse_dependencies, DEP_REQUIRES, 0 },
-        { "Unit", "Requisite", parse_dependencies, DEP_REQUIRES, 0 },
+        { "Unit", "Requisite", parse_dependencies, DEP_REQUISITE, 0 },
         { "Unit", "StopWhenUnneeded", ignore_setting, 0, 0 },
         { "Unit", "RefuseManualStart", parse_boolean_setting, 0, UNIT_OFFSET(refuse_manual_start) },
         { "Unit", "RefuseManualStop", parse_boolean_setting, 0, UNIT_OFFSET(refuse_manual_stop) },
@@ -979,13 +1024,13 @@ static const ConfigTableItem config_items[] = {
         { "Unit", "ConditionPathExists", parse_condition, 0, 0 },
         { "Unit", "ConditionPathIsDirectory", ignore_setting, 0, 0 },
         { "Unit", "AssertPathExists", ignore_setting, 0, 0 },
-        { "Unit", "OnFailure", ignore_setting, 0, 0 },
+        { "Unit", "OnFailure", parse_dependencies, DEP_ON_FAILURE, 0 },
         { "Unit", "OnSuccess", ignore_setting, 0, 0 },
         { "Unit", "PropagatesReloadTo", ignore_setting, 0, 0 },
         { "Unit", "ReloadPropagatedFrom", ignore_setting, 0, 0 },
         { "Unit", "JoinsNamespaceOf", ignore_setting, 0, 0 },
-        { "Unit", "AllowIsolate", ignore_setting, 0, 0 },
-        { "Unit", "IgnoreOnIsolate", ignore_setting, 0, 0 },
+        { "Unit", "AllowIsolate", parse_boolean_setting, 0, UNIT_OFFSET(allow_isolate) },
+        { "Unit", "IgnoreOnIsolate", parse_boolean_setting, 0, UNIT_OFFSET(ignore_on_isolate) },
         { "Unit", "JobTimeoutSec", ignore_setting, 0, 0 },
         { "Unit", "JobRunningTimeoutSec", ignore_setting, 0, 0 },
         { "Unit", "FailureAction", ignore_setting, 0, 0 },
@@ -1024,9 +1069,9 @@ static const ConfigTableItem config_items[] = {
         { "Service", "WatchdogSec", ignore_setting, 0, 0 },
         { "Service", "RuntimeMaxSec", ignore_setting, 0, 0 },
         { "Service", "RestartMode", ignore_setting, 0, 0 },
-        { "Service", "RestartPreventExitStatus", ignore_setting, 0, 0 },
-        { "Service", "RestartForceExitStatus", ignore_setting, 0, 0 },
-        { "Service", "SuccessExitStatus", ignore_setting, 0, 0 },
+        { "Service", "RestartPreventExitStatus", parse_exit_filter, 0, UNIT_OFFSET(prevent_exit) },
+        { "Service", "RestartForceExitStatus", parse_exit_filter, 0, UNIT_OFFSET(force_exit) },
+        { "Service", "SuccessExitStatus", parse_exit_filter, 0, UNIT_OFFSET(success_exit) },
         { "Service", "KillMode", parse_kill_mode, 0, 0 },
         { "Service", "KillSignal", parse_signal_setting, 0, UNIT_OFFSET(kill_signal) },
         { "Service", "RestartKillSignal", parse_signal_setting, 0, UNIT_OFFSET(restart_kill_signal) },
@@ -1036,8 +1081,11 @@ static const ConfigTableItem config_items[] = {
         { "Service", "SameProcessGroup", parse_boolean_setting, 0, UNIT_OFFSET(same_pgrp) },
         { "Service", "OOMPolicy", ignore_setting, 0, 0 },
         { "Service", "FileDescriptorStoreMax", ignore_setting, 0, 0 },
-        { "Service", "StandardOutput", ignore_setting, 0, 0 },
-        { "Service", "StandardError", parse_standard_error, 0, 0 },
+        { "Service", "StandardInput", parse_stdio, 0, UNIT_OFFSET(standard_input) },
+        { "Service", "StandardOutput", parse_stdio, 0, UNIT_OFFSET(standard_output) },
+        { "Service", "StandardError", parse_stdio, 0, UNIT_OFFSET(standard_error) },
+        { "Service", "RuntimeDirectory", parse_strv_setting, 0, UNIT_OFFSET(runtime_directories) },
+        { "Service", "RuntimeDirectoryMode", parse_mode_setting, 0, UNIT_OFFSET(runtime_directory_mode) },
         { "Service", "SyslogIdentifier", ignore_setting, 0, 0 },
         { "Service", "UMask", ignore_setting, 0, 0 },
         { "Service", "Nice", ignore_setting, 0, 0 },
@@ -1102,8 +1150,8 @@ static const ConfigTableItem config_items[] = {
         { "Socket", "ReusePort", ignore_setting, 0, 0 },
         { "Socket", "PassCredentials", ignore_setting, 0, 0 },
         { "Socket", "PassSecurity", ignore_setting, 0, 0 },
-        { "Socket", "SocketUser", ignore_setting, 0, 0 },
-        { "Socket", "SocketGroup", ignore_setting, 0, 0 },
+        { "Socket", "SocketUser", parse_string, 0, UNIT_OFFSET(socket_user) },
+        { "Socket", "SocketGroup", parse_string, 0, UNIT_OFFSET(socket_group) },
 
         { "Timer", "OnCalendar", parse_timer_setting, 0, 0 },
         { "Timer", "OnActiveSec", parse_timer_setting, 0, 0 },

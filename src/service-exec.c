@@ -31,17 +31,67 @@
 #include "strv.h"
 #include "user-util-lite.h"
 #include "user-util.h"
-
-extern char **environ;
 #include "manager-internal.h"
 
 static int unit_exec_ready_handler(sd_event_source *s _unused_, int fd, uint32_t revents, void *userdata);
 
 /* --- process supervision -------------------------------------------------- */
 
+int unit_prepare_directories(Unit *u) {
+        _cleanup_free_ struct passwd *pw = NULL;
+        _cleanup_free_ struct group *gr = NULL;
+
+        if (strv_isempty(u->runtime_directories))
+                return 0;
+        if ((u->user && lite_getpwnam(u->user, &pw) < 0) ||
+            (u->group && lite_getgrnam(u->group, &gr) < 0))
+                return -ESRCH;
+
+        STRV_FOREACH(name, u->runtime_directories) {
+                _cleanup_free_ char *path = NULL;
+                _cleanup_close_ int fd = -EBADF;
+
+                if (!filename_is_valid(*name))
+                        return -EINVAL;
+                path = path_join(u->manager->runtime_root, *name);
+                if (!path)
+                        return -ENOMEM;
+                if (mkdir(path, 0700) == 0) {
+                        if (strv_extend(&u->created_directories, path) < 0) {
+                                (void) rmdir(path);
+                                return -ENOMEM;
+                        }
+                } else if (errno != EEXIST)
+                        return -errno;
+                fd = open(path, O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+                if (fd < 0)
+                        return -errno;
+                if (fchown(fd, pw ? pw->pw_uid : geteuid(), gr ? gr->gr_gid : pw ? pw->pw_gid : getegid()) < 0 ||
+                    fchmod(fd, u->runtime_directory_mode) < 0)
+                        return -errno;
+        }
+        return 0;
+}
+
+void unit_release_directories(Unit *u) {
+        STRV_FOREACH(path, u->created_directories)
+                if (rmdir(*path) < 0 && !IN_SET(errno, ENOENT, ENOTEMPTY))
+                        log_warning_errno(errno, "%s: cannot remove %s: %m", u->name, *path);
+        u->created_directories = strv_free(u->created_directories);
+}
+
 static int unit_build_environment(Unit *u, char ***ret) {
         _cleanup_strv_free_ char **env = NULL;
 
+        if (!strv_isempty(u->runtime_directories)) {
+                _cleanup_strv_free_ char **paths = NULL;
+                STRV_FOREACH(name, u->runtime_directories)
+                        if (strv_extendf(&paths, "%s/%s", u->manager->runtime_root, *name) < 0)
+                                return -ENOMEM;
+                _cleanup_free_ char *joined = strv_join(paths, ":");
+                if (!joined || strv_env_assign(&env, "RUNTIME_DIRECTORY", joined) < 0)
+                        return -ENOMEM;
+        }
         STRV_FOREACH(name, u->pass_environment) {
                 const char *v = secure_getenv(*name);
                 if (v && strv_extendf(&env, "%s=%s", *name, v) < 0)
@@ -93,16 +143,16 @@ static int unit_build_environment(Unit *u, char ***ret) {
                  * user and wins over the manager's inherited environment;
                  * without User= the inherited value (if any) wins. */
                 if ((pw->pw_name && !strv_env_get(env, "USER") &&
-                     (u->user || !secure_getenv("USER")) &&
+                     (!u->manager->user_mode || u->user || !secure_getenv("USER")) &&
                      strv_extendf(&env, "USER=%s", pw->pw_name) < 0) ||
                     (pw->pw_name && !strv_env_get(env, "LOGNAME") &&
-                     (u->user || !secure_getenv("LOGNAME")) &&
+                     (!u->manager->user_mode || u->user || !secure_getenv("LOGNAME")) &&
                      strv_extendf(&env, "LOGNAME=%s", pw->pw_name) < 0) ||
                     (pw->pw_dir && !strv_env_get(env, "HOME") &&
-                     (u->user || !secure_getenv("HOME")) &&
+                     (!u->manager->user_mode || u->user || !secure_getenv("HOME")) &&
                      strv_extendf(&env, "HOME=%s", pw->pw_dir) < 0) ||
                     (pw->pw_shell && !strv_env_get(env, "SHELL") &&
-                     (u->user || !secure_getenv("SHELL")) &&
+                     (!u->manager->user_mode || u->user || !secure_getenv("SHELL")) &&
                      strv_extendf(&env, "SHELL=%s", pw->pw_shell) < 0))
                         return -ENOMEM;
         }
@@ -303,20 +353,59 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
                                 child_fail(exec_write_fd);
                 }
 
-                /* StandardError=null: discard stderr (systemd.exec(5)). */
-                if (u->standard_error && streq(u->standard_error, "null")) {
-                        int null_fd = open("/dev/null", O_WRONLY|O_CLOEXEC);
-                        if (null_fd < 0)
+                const char *stdio[] = { u->standard_input, u->standard_output, u->standard_error };
+                for (int i = 0; i < 3; i++) {
+                        const char *setting = stdio[i];
+                        _cleanup_close_ int file = -EBADF;
+                        int source;
+
+                        if (!setting)
+                                continue;
+                        if (streq(setting, "socket")) {
+                                if (n_listen != 1)
+                                        child_fail(exec_write_fd);
+                                source = except_fds[0];
+                        } else {
+                                const char *path = streq(setting, "null") ? "/dev/null" : strchr(setting, ':') + 1;
+                                int flags = i == 0 ? O_RDONLY : O_CREAT|O_WRONLY;
+                                if (startswith(setting, "append:"))
+                                        flags |= O_APPEND;
+                                if (startswith(setting, "truncate:"))
+                                        flags |= O_TRUNC;
+                                source = file = open(path, flags|O_CLOEXEC|O_NOFOLLOW, 0644);
+                        }
+                        if (source < 0 || dup2(source, i) < 0)
                                 child_fail(exec_write_fd);
-                        if (dup2(null_fd, STDERR_FILENO) < 0)
-                                child_fail(exec_write_fd);
-                        safe_close(null_fd);
+                }
+                if (n_listen == 1 && (streq_ptr(u->standard_input, "socket") ||
+                                      streq_ptr(u->standard_output, "socket") ||
+                                      streq_ptr(u->standard_error, "socket"))) {
+                        safe_close(except_fds[0]);
+                        n_listen = 0;
                 }
 
-                /* Merge the configured environment into the inherited one. */
-                merged = strv_env_merge(environ, env);
-                if (!merged)
+                /* Only user managers propagate the complete process environment. */
+                merged = u->manager->user_mode ? strv_env_merge(environ, env) : TAKE_PTR(env);
+                if (!merged ||
+                    (!strv_env_get(merged, "PATH") &&
+                     strv_env_assign(&merged, "PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin") < 0) ||
+                    strv_env_assign(&merged, "INVOCATION_ID", SD_ID128_TO_STRING(u->invocation_id)) < 0 ||
+                    strv_env_assignf(&merged, "SYSTEMD_EXEC_PID", PID_FMT, getpid_cached()) < 0 ||
+                    (u->manager->user_mode && strv_env_assignf(&merged, "MANAGERPID", PID_FMT, getppid()) < 0) ||
+                    (u->main_pid > 0 && strv_env_assignf(&merged, "MAINPID", PID_FMT, u->main_pid) < 0))
                         child_fail(exec_write_fd);
+                if (phase == PHASE_STOP_POST) {
+                        if (strv_env_assign(&merged, "SERVICE_RESULT", u->result ?: "success") < 0)
+                                child_fail(exec_write_fd);
+                        if (u->exit_code == CLD_EXITED) {
+                                if (strv_env_assign(&merged, "EXIT_CODE", "exited") < 0 ||
+                                    strv_env_assignf(&merged, "EXIT_STATUS", "%d", u->exit_status) < 0)
+                                        child_fail(exec_write_fd);
+                        } else if (IN_SET(u->exit_code, CLD_KILLED, CLD_DUMPED) &&
+                                   (strv_env_assign(&merged, "EXIT_CODE", u->exit_code == CLD_DUMPED ? "dumped" : "killed") < 0 ||
+                                    strv_env_assign(&merged, "EXIT_STATUS", signal_to_string(u->exit_status)) < 0))
+                                child_fail(exec_write_fd);
+                }
 
                 if (u->type == UNIT_SERVICE && (main_process || IN_SET(u->notify_access, NOTIFY_EXEC, NOTIFY_ALL))) {
                         _cleanup_free_ char *notify_path = path_join(u->manager->runtime_root, "systemd/notify");
@@ -353,6 +442,8 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
         }
 
         safe_close(exec_pipe[1]);
+        if (main_process)
+                u->connection_fd = safe_close(u->connection_fd);
 
         if (!main_process && u->main_pid > 0 && u->running_pid == u->main_pid && u->child_source) {
                 /* A control command has its own watcher. Keep the main

@@ -129,7 +129,14 @@ Unit* unit_free(Unit *u) {
         free(u->user);
         free(u->group);
         free(u->bus_name);
+        free(u->standard_input);
+        free(u->standard_output);
         free(u->standard_error);
+        free(u->socket_user);
+        free(u->socket_group);
+        strv_free(u->runtime_directories);
+        strv_free(u->created_directories);
+        safe_close(u->connection_fd);
         unit_condition_free(u->conditions);
         bus_unit_unwatch_name(u);
         strv_free(u->sockets);
@@ -189,6 +196,8 @@ Unit* unit_new(Manager *m, const char *name) {
                 .exec_fd = -EBADF,
                 .main_exec_fd = -EBADF,
                 .path_inotify_fd = -EBADF,
+                .runtime_directory_mode = 0755,
+                .connection_fd = -EBADF,
                 .stdin_fd = -EBADF,
                 .stdout_fd = -EBADF,
                 .stderr_fd = -EBADF,
@@ -225,7 +234,13 @@ void unit_reset_config(Unit *u) {
         u->user = mfree(u->user);
         u->group = mfree(u->group);
         u->bus_name = mfree(u->bus_name);
+        u->standard_input = mfree(u->standard_input);
+        u->standard_output = mfree(u->standard_output);
         u->standard_error = mfree(u->standard_error);
+        u->runtime_directories = strv_free(u->runtime_directories);
+        u->runtime_directory_mode = 0755;
+        u->socket_user = mfree(u->socket_user);
+        u->socket_group = mfree(u->socket_group);
         u->conditions = unit_condition_free(u->conditions);
         u->aliases = strv_free(u->aliases);
         u->wanted_by = strv_free(u->wanted_by);
@@ -245,6 +260,8 @@ void unit_reset_config(Unit *u) {
         u->default_dependencies = true;
         u->service_kind = SERVICE_SIMPLE;
         u->restart_policy = RESTART_NO;
+        u->success_exit = u->prevent_exit = u->force_exit = (ExitFilter) {};
+        u->notify_reload = u->allow_isolate = u->ignore_on_isolate = false;
         u->kill_mode = KILL_CONTROL_GROUP;
         u->kill_signal = SIGTERM;
         u->restart_kill_signal = 0;
@@ -331,7 +348,16 @@ int unit_validate_settings(Unit *u) {
                 return unit_set_bad_setting(u, "Socket has no Listen= setting");
         if (u->type == UNIT_SOCKET && !u->socket_service) {
                 _cleanup_free_ char *service = NULL;
-                r = unit_name_change_suffix(u->name, ".service", &service);
+                if (u->accept) {
+                        _cleanup_free_ char *prefix = NULL;
+                        r = unit_name_to_prefix(u->name, &prefix);
+                        if (r < 0)
+                                return r;
+                        service = strjoin(prefix, "@.service");
+                        if (!service)
+                                return -ENOMEM;
+                } else
+                        r = unit_name_change_suffix(u->name, ".service", &service);
                 if (r < 0)
                         return r;
                 u->socket_service = TAKE_PTR(service);
@@ -899,8 +925,31 @@ static int enable_one_unit(
         return 0;
 }
 
-int manager_enable_unit_files(
+static int remove_install_link(const char *path, UnitFileChange **changes, size_t *n) {
+        _cleanup_free_ char *old = NULL;
+        int r = readlink_malloc(path, &old);
+        if (r < 0)
+                return r;
+        r = unit_file_change_add(changes, n, "unlink", path, old);
+        if (r < 0)
+                return r;
+        return unlink(path) < 0 ? -errno : 0;
+}
+
+static void rollback_install_links(UnitFileChange *changes, size_t n) {
+        for (size_t i = n; i > 0; i--) {
+                UnitFileChange *c = changes + i - 1;
+                if (streq(c->type, "symlink") && link_points_to_unit(c->path, c->source)) {
+                        if (unlink(c->path) < 0 && errno != ENOENT)
+                                log_warning_errno(errno, "Failed to remove %s during rollback: %m", c->path);
+                } else if (streq(c->type, "unlink") && c->source && symlink(c->source, c->path) < 0)
+                        log_warning_errno(errno, "Failed to restore %s during rollback: %m", c->path);
+        }
+}
+
+int manager_install_unit_files(
                 Manager *m,
+                const char *method,
                 char **files,
                 bool runtime,
                 bool force,
@@ -915,10 +964,50 @@ int manager_enable_unit_files(
         bool install_info = false;
         int r;
 
+        if (streq(method, "ReenableUnitFiles")) {
+                r = manager_disable_unit_files(m, files, runtime, NULL, &changes, &n);
+                if (r < 0)
+                        return r;
+        }
         config = manager_unit_config_path(m, runtime);
-        if (!config)
-                return -ENOMEM;
+        if (!config) {
+                r = -ENOMEM;
+                goto fail;
+        }
         STRV_FOREACH(file, files) {
+                if (STR_IN_SET(method, "MaskUnitFiles", "UnmaskUnitFiles", "SetDefaultTarget")) {
+                        bool set_default = streq(method, "SetDefaultTarget");
+                        _cleanup_free_ char *path = NULL;
+                        const char *source = "/dev/null";
+
+                        if (!unit_name_is_valid(*file, UNIT_NAME_ANY)) {
+                                r = -EINVAL;
+                                goto fail;
+                        }
+                        if (set_default) {
+                                Unit *target = manager_load_unit(m, *file);
+                                if (!target || target->type != UNIT_TARGET || streq(*file, "default.target") ||
+                                    target->load_state != UNIT_LOADED || !target->fragment_path) {
+                                        r = -EINVAL;
+                                        goto fail;
+                                }
+                                source = target->fragment_path;
+                        }
+                        path = path_join(config, set_default ? "default.target" : *file);
+                        if (!path) {
+                                r = -ENOMEM;
+                                goto fail;
+                        }
+                        if (streq(method, "UnmaskUnitFiles")) {
+                                if (!link_points_to_unit(path, "/dev/null"))
+                                        continue;
+                                r = remove_install_link(path, &changes, &n);
+                        } else
+                                r = install_link(source, path, force, &changes, &n);
+                        if (r < 0)
+                                goto fail;
+                        continue;
+                }
                 _cleanup_free_ char *base = NULL;
                 Unit *u;
                 if (path_is_absolute(*file)) {
@@ -959,14 +1048,7 @@ int manager_enable_unit_files(
         *ret_n = n;
         return 0;
 fail:
-        for (size_t i = n; i > 0; i--) {
-                UnitFileChange *c = changes + i - 1;
-                if (streq(c->type, "symlink") && link_points_to_unit(c->path, c->source)) {
-                        if (unlink(c->path) < 0 && errno != ENOENT)
-                                log_warning_errno(errno, "Failed to remove %s during rollback: %m", c->path);
-                } else if (streq(c->type, "unlink") && c->source && symlink(c->source, c->path) < 0)
-                        log_warning_errno(errno, "Failed to restore %s during rollback: %m", c->path);
-        }
+        rollback_install_links(changes, n);
         unit_file_changes_free(changes, n);
         return r;
 }
@@ -1009,9 +1091,7 @@ static int remove_install_links(
                     !(u->fragment_path && u->load_state != UNIT_MASKED &&
                       link_points_to_unit(path, u->fragment_path)))
                         continue;
-                if (unlink(path) < 0)
-                        return -errno;
-                r = unit_file_change_add(changes, n, "unlink", path, NULL);
+                r = remove_install_link(path, changes, n);
                 if (r < 0)
                         return r;
         }
@@ -1086,6 +1166,7 @@ int manager_disable_unit_files(
                 *ret_install_info = install_info;
         return 0;
 fail:
+        rollback_install_links(changes, n);
         unit_file_changes_free(changes, n);
         return r;
 }

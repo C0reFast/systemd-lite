@@ -11,7 +11,6 @@
 #include <signal.h>
 #include <unistd.h>
 
-
 #include "alloc-util.h"
 #include "architecture.h"
 #include "bus-common-errors.h"
@@ -490,7 +489,20 @@ static int method_enable_unit_files_generic(
                 return sd_bus_error_set(error, SD_BUS_ERROR_ACCESS_DENIED,
                                         "Access denied to unit file management.");
 
-        r = sd_bus_message_read_strv(message, &files);
+        const char *method = sd_bus_message_get_member(message);
+        bool set_default = streq(method, "SetDefaultTarget");
+        bool unmask = streq(method, "UnmaskUnitFiles");
+
+        if (set_default) {
+                const char *name;
+                int replace;
+                r = sd_bus_message_read(message, "sb", &name, &replace);
+                if (r < 0)
+                        return r;
+                force = replace;
+                r = strv_extend(&files, name);
+        } else
+                r = sd_bus_message_read_strv(message, &files);
         if (r < 0)
                 return r;
         if (sd_bus_message_is_method_call(message, NULL, "EnableUnitFilesWithFlags") ||
@@ -505,9 +517,9 @@ static int method_enable_unit_files_generic(
                                                 "Unsupported unit file flags.");
                 runtime = flags & 1ULL;
                 force = flags & 2ULL;
-        } else {
+        } else if (!set_default) {
                 int runtime_int, force_int = 0;
-                r = disable ? sd_bus_message_read(message, "b", &runtime_int) :
+                r = disable || unmask ? sd_bus_message_read(message, "b", &runtime_int) :
                               sd_bus_message_read(message, "bb", &runtime_int, &force_int);
                 if (r < 0)
                         return r;
@@ -518,7 +530,7 @@ static int method_enable_unit_files_generic(
         if (disable)
                 r = manager_disable_unit_files(m, files, runtime, &install_info, &changes, &n_changes);
         else
-                r = manager_enable_unit_files(m, files, runtime, force, &install_info,
+                r = manager_install_unit_files(m, method, files, runtime, force, &install_info,
                                               &changes, &n_changes);
         if (r < 0) {
                 unit_file_changes_free(changes, n_changes);
@@ -530,7 +542,8 @@ static int method_enable_unit_files_generic(
         r = sd_bus_message_new_method_return(message, &reply);
         if (r < 0)
                 goto fail;
-        if (!disable || sd_bus_message_is_method_call(message, NULL,
+        if ((!disable && !unmask && !set_default && !streq(method, "MaskUnitFiles")) ||
+            sd_bus_message_is_method_call(message, NULL,
                                                        "DisableUnitFilesWithFlagsAndInstallInfo")) {
                 r = sd_bus_message_append(reply, "b", install_info);
                 if (r < 0)
@@ -701,9 +714,15 @@ static int mgr_prop_s(
                 v = "-CGROUP -NAMESPACES";
         else if (streq(property, "Architecture"))
                 v = architecture_to_string(native_architecture());
-        else if (streq(property, "SystemState"))
-                v = m->shutting_down ? "stopping" : "running";
-        else if (streq(property, "ControlGroup"))
+        else if (streq(property, "SystemState")) {
+                v = m->shutting_down ? "stopping" : m->starting ? "starting" : "running";
+                if (!m->shutting_down && !m->starting)
+                        for (Unit *u = m->units; u; u = u->next)
+                                if (u->active_state == UNIT_FAILED) {
+                                        v = "degraded";
+                                        break;
+                                }
+        } else if (streq(property, "ControlGroup"))
                 v = "";
         else if (streq(property, "LogLevel"))
                 v = "info";
@@ -991,6 +1010,10 @@ const sd_bus_vtable bus_manager_vtable[] = {
         SD_BUS_METHOD("SetActivationEnvironment", "a{ss}", NULL,
                       method_set_activation_environment, SD_BUS_VTABLE_UNPRIVILEGED),
         SD_BUS_METHOD("GetDefaultTarget", NULL, "s", method_get_default_target, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_METHOD("MaskUnitFiles", "asbb", "a(sss)", method_enable_unit_files, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_METHOD("UnmaskUnitFiles", "asb", "a(sss)", method_enable_unit_files, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_METHOD("ReenableUnitFiles", "asbb", "ba(sss)", method_enable_unit_files, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_METHOD("SetDefaultTarget", "sb", "a(sss)", method_enable_unit_files, SD_BUS_VTABLE_UNPRIVILEGED),
         SD_BUS_METHOD_WITH_ARGS("EnableUnitFiles",
                                 SD_BUS_ARGS("as", files, "b", runtime, "b", force),
                                 SD_BUS_RESULT("b", carries_install_info, "a(sss)", changes),

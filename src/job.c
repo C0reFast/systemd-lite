@@ -40,6 +40,15 @@ Job* job_new(Manager *m, Unit *u, JobKind kind) {
         return j;
 }
 
+void job_set_mode(Job *j, const char *mode) {
+        j->irreversible = streq(mode, "replace-irreversibly");
+        j->ignore_order = streq(mode, "ignore-dependencies");
+        j->ignore_requirements = j->ignore_order || streq(mode, "ignore-requirements");
+        j->isolate = streq(mode, "isolate");
+        j->triggering = streq(mode, "triggering");
+        j->fail_on_conflict = streq(mode, "fail");
+}
+
 void job_install(Job *j) {
         Manager *m = j->manager;
 

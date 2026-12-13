@@ -3,35 +3,70 @@
 #include <errno.h>
 #include <unistd.h>
 
-
 #include "bus-common-errors.h"
 #include "log.h"
 #include "set.h"
 #include "string-util.h"
 #include "strv.h"
-
-extern char **environ;
 #include "manager-internal.h"
 
 static bool unit_has_ordering_before(Unit *first, Unit *second);
 static int manager_pump(Manager *m, bool wait);
 
-static int collect_start_closure(Unit *u, Set **closure) {
+static int collect_requirements(Unit *u, Set *accepted, Set **closure, Set **wanted) {
+        if (set_contains(accepted, u))
+                return 0;
+
         int r = set_ensure_put(closure, NULL, u);
         if (r <= 0)
                 return r;
 
+        if (u->job && u->job->ignore_requirements)
+                return 0;
         for (Dependency *d = u->dependencies; d; d = d->next) {
                 Unit *other;
                 if (!IN_SET(d->kind, DEP_REQUIRES, DEP_WANTS, DEP_BINDS_TO))
                         continue;
                 other = manager_load_unit(u->manager, d->name);
                 if (!other || other->load_state != UNIT_LOADED) {
-                        if (d->kind == DEP_REQUIRES)
-                                log_warning("%s: required dependency %s is not loadable.", u->name, d->name);
+                        if (d->kind != DEP_WANTS)
+                                return log_warning_errno(SYNTHETIC_ERRNO(ENOENT),
+                                                         "%s: required dependency %s is not loadable.", u->name, d->name);
                         continue;
                 }
-                r = collect_start_closure(other, closure);
+                if (d->kind == DEP_WANTS)
+                        r = set_ensure_put(wanted, NULL, other);
+                else
+                        r = collect_requirements(other, accepted, closure, wanted);
+                if (r < 0)
+                        return r;
+        }
+        return 0;
+}
+
+/* Validate each optional branch independently. A missing hard requirement
+ * below Wants= must neither abort the parent nor publish a partial branch. */
+static int collect_start_closure(Unit *root, Set **closure) {
+        _cleanup_set_free_ Set *wanted = NULL;
+        Unit *u;
+        int r = collect_requirements(root, NULL, closure, &wanted);
+        if (r < 0)
+                return r;
+
+        while ((u = set_steal_first(wanted))) {
+                _cleanup_set_free_ Set *branch = NULL, *nested = NULL;
+
+                if (set_contains(*closure, u))
+                        continue;
+                r = collect_requirements(u, *closure, &branch, &nested);
+                if (r == -ENOENT)
+                        continue;
+                if (r < 0)
+                        return r;
+                r = set_move(*closure, branch);
+                if (r < 0)
+                        return r;
+                r = set_move(wanted, nested);
                 if (r < 0)
                         return r;
         }
@@ -39,6 +74,8 @@ static int collect_start_closure(Unit *u, Set **closure) {
 }
 
 static bool unit_has_ordering_before(Unit *first, Unit *second) {
+        if ((first->job && first->job->ignore_order) || (second->job && second->job->ignore_order))
+                return false;
         for (Dependency *d = first->dependencies; d; d = d->next)
                 if (d->kind == DEP_BEFORE && manager_get_unit(first->manager, d->name) == second)
                         return true;
@@ -86,7 +123,10 @@ static int collect_stop_closure(Unit *u, Set **closure) {
                 return r;
 
         for (Unit *other = u->manager->units; other; other = other->next)
-                if (unit_depends_on(other, DEP_PART_OF, u)) {
+                if (unit_depends_on(other, DEP_PART_OF, u) ||
+                    (IN_SET(other->active_state, UNIT_ACTIVE, UNIT_RELOADING) &&
+                     (unit_depends_on(other, DEP_REQUIRES, u) || unit_depends_on(other, DEP_REQUISITE, u) ||
+                      unit_depends_on(other, DEP_BINDS_TO, u)))) {
                         r = collect_stop_closure(other, closure);
                         if (r < 0)
                                 return r;
@@ -94,9 +134,73 @@ static int collect_stop_closure(Unit *u, Set **closure) {
         return 0;
 }
 
-/* PartOf determines membership, not order. Mark the entire transaction
+void unit_propagate_state(Unit *u) {
+        Manager *m = u->manager;
+
+        if (u->active_state == UNIT_FAILED)
+                for (Dependency *d = u->dependencies; d; d = d->next) {
+                        if (d->kind != DEP_ON_FAILURE)
+                                continue;
+                        Unit *other = manager_load_unit(m, d->name);
+                        if (!other || other == u || other->load_state != UNIT_LOADED || other->job ||
+                            streq_ptr(other->result, "start-limit-hit"))
+                                continue;
+                        Job *j = manager_enqueue_job(m, other, JOB_START);
+                        if (j)
+                                manager_queue_job(m, j);
+                }
+        for (Unit *other = m->units; other; other = other->next)
+                if (!other->deferred_stop && !other->restart_after_stop &&
+                    IN_SET(other->active_state, UNIT_ACTIVE, UNIT_RELOADING) &&
+                    unit_depends_on(other, DEP_BINDS_TO, u)) {
+                        Job *j = manager_enqueue_job(m, other, JOB_STOP);
+                        if (j)
+                                manager_queue_job(m, j);
+                }
+}
+
+/* Allocate every implicit job before publishing the transaction. Job.next is
+ * private to this list until job_install() links it into the manager. */
+static void staged_jobs_free(Job **jobs) {
+        while (*jobs) {
+                Job *j = *jobs;
+                *jobs = j->next;
+                job_free(j);
+        }
+}
+
+static int stage_job(Job **jobs, Unit *u, JobKind kind, Job *request) {
+        if (u->job) {
+                if (u->job->kind == kind)
+                        return 0;
+                if (u->job->irreversible || (request && request->fail_on_conflict))
+                        return -EDEADLK;
+        }
+        Job *j = job_new(u->manager, u, kind);
+        if (!j)
+                return -ENOMEM;
+        j->irreversible = request && request->irreversible;
+        j->dispatched = true;
+        j->start_after_stop = kind == JOB_START && u->active_state == UNIT_DEACTIVATING;
+        j->next = *jobs;
+        *jobs = j;
+        return 0;
+}
+
+static void publish_jobs(Job **jobs) {
+        while (*jobs) {
+                Job *j = *jobs;
+                *jobs = j->next;
+                if (j->unit->job)
+                        manager_finish_job(j->manager, j->unit, "canceled");
+                job_install(j);
+        }
+}
+
+/* Dependencies determine membership, not order. Mark the entire transaction
  * before unit_stop_pending() evaluates the reverse ordering edges. */
-static int schedule_stop_closure(Set *closure, Unit *restart_root) {
+static int schedule_stop_closure(Set *closure, Unit *root, bool restart) {
+        _cleanup_(staged_jobs_free) Job *jobs = NULL;
         _cleanup_set_free_ Set *visiting = NULL, *done = NULL;
         Unit *u;
 
@@ -104,15 +208,20 @@ static int schedule_stop_closure(Set *closure, Unit *restart_root) {
                 int r = visit_order(u, closure, true, &visiting, &done);
                 if (r < 0)
                         return log_warning_errno(r, "%s: cannot order stop transaction: %m", u->name);
+                if (u == root)
+                        continue;
+                if (restart && u->active_state == UNIT_ACTIVE) {
+                        r = stage_job(&jobs, u, JOB_RESTART, root->job);
+                        if (r < 0)
+                                return r;
+                } else if (u->job && u->job->kind != JOB_STOP &&
+                           (u->job->irreversible || (root->job && root->job->fail_on_conflict)))
+                        return -EDEADLK;
         }
+        publish_jobs(&jobs);
         SET_FOREACH(u, closure) {
-                if (restart_root && u != restart_root && u->active_state == UNIT_ACTIVE) {
-                        Job *j = manager_enqueue_job(u->manager, u, JOB_RESTART);
-                        if (!j)
-                                return -ENOMEM;
-                        /* The parent transaction dispatches this restart directly.
-                         * deferred_stop records any remaining ordering wait. */
-                        j->dispatched = true;
+                if (restart && u != root && u->active_state == UNIT_ACTIVE) {
+                        u->job->dispatched = true;
                         u->restart_after_stop = true;
                 }
                 if (u->job && u->job->kind == JOB_START && !u->job->start_after_stop)
@@ -134,7 +243,17 @@ int request_start_closure(Unit *root) {
                         return log_warning_errno(r, "%s: cannot order start transaction: %m", root->name);
         }
         _cleanup_set_free_ Set *conflicts = NULL, *stopped = NULL;
-        SET_FOREACH(u, closure)
+        if (root->job && root->job->isolate)
+                for (Unit *other = root->manager->units; other; other = other->next)
+                        if (!set_contains(closure, other) && !other->ignore_on_isolate &&
+                            !IN_SET(other->active_state, UNIT_INACTIVE, UNIT_FAILED)) {
+                                r = set_ensure_put(&conflicts, NULL, other);
+                                if (r < 0)
+                                        return r;
+                        }
+        SET_FOREACH(u, closure) {
+                if (u->job && u->job->ignore_requirements)
+                        continue;
                 for (Unit *other = root->manager->units; other; other = other->next) {
                         if (!unit_depends_on(u, DEP_CONFLICTS, other) &&
                             !unit_depends_on(other, DEP_CONFLICTS, u))
@@ -147,25 +266,35 @@ int request_start_closure(Unit *root) {
                                         return r;
                         }
                 }
+        }
         SET_FOREACH(u, conflicts) {
                 r = collect_stop_closure(u, &stopped);
                 if (r < 0)
                         return r;
         }
-        r = schedule_stop_closure(stopped, NULL);
+        _cleanup_(staged_jobs_free) Job *jobs = NULL;
+        SET_FOREACH(u, stopped)
+                if (set_contains(closure, u))
+                        return -EDEADLK;
+        SET_FOREACH(u, closure) {
+                if (u->active_state == UNIT_DEACTIVATING ||
+                    (!u->job && u->active_state != UNIT_ACTIVE && u->phase == PHASE_IDLE)) {
+                        r = stage_job(&jobs, u, JOB_START, root->job);
+                        if (r < 0)
+                                return r;
+                } else if (u != root && u->job && u->job->kind == JOB_STOP &&
+                           (u->job->irreversible || (root->job && root->job->fail_on_conflict)))
+                        return -EDEADLK;
+        }
+
+        r = schedule_stop_closure(stopped, root, false);
         if (r < 0)
                 return r;
+        publish_jobs(&jobs);
         SET_FOREACH(u, closure)
                 if (u->active_state != UNIT_ACTIVE && u->phase != PHASE_AUTO_RESTART) {
-                        if (u->active_state == UNIT_DEACTIVATING) {
-                                if (!manager_enqueue_job(u->manager, u, JOB_START))
-                                        return -ENOMEM;
-                        } else if (!u->job && u->phase == PHASE_IDLE) {
-                                Job *j = manager_enqueue_job(u->manager, u, JOB_START);
-                                if (!j)
-                                        return -ENOMEM;
-                                j->dispatched = true;
-                        }
+                        if (u->active_state == UNIT_DEACTIVATING && u->job)
+                                u->job->start_after_stop = true;
                         u->start_requested = true;
                         u->start_dependency_failed = false;
                 }
@@ -181,15 +310,39 @@ int manager_apply_job(Manager *m, Unit *u, JobKind kind) {
         switch (kind) {
         case JOB_STOP: {
                 _cleanup_set_free_ Set *visited = NULL;
-                r = collect_stop_closure(u, &visited);
+                if (u->job && u->job->triggering)
+                        for (Unit *other = m->units; other; other = other->next) {
+                                const char *name = other->socket_service ?: other->timer_unit ?: other->path_unit;
+                                if (name && manager_get_unit(m, name) == u) {
+                                        r = collect_stop_closure(other, &visited);
+                                        if (r < 0)
+                                                return r;
+                                }
+                        }
+                r = u->job && u->job->ignore_requirements ?
+                        set_ensure_put(&visited, NULL, u) : collect_stop_closure(u, &visited);
                 if (r < 0)
                         return r;
-                return schedule_stop_closure(visited, u->restart_after_stop ? u : NULL);
+                return schedule_stop_closure(visited, u, u->restart_after_stop);
         }
 
         case JOB_RELOAD:
                 if (u->active_state != UNIT_ACTIVE)
                         return -ENOEXEC;
+                if (u->notify_reload && !u->commands[PHASE_RELOAD]) {
+                        if (u->main_pid <= 0)
+                                return -ESRCH;
+                        u->reload_begin = now(CLOCK_MONOTONIC);
+                        if (kill(u->main_pid, SIGHUP) < 0)
+                                return -errno;
+                        u->reload_requested = true;
+                        u->reload_acknowledged = false;
+                        u->reload_result = NULL;
+                        unit_set_state(u, UNIT_RELOADING, "reload");
+                        if (unit_arm_timeout(u, u->timeout_start_usec) < 0)
+                                unit_finish_reload(u, "resources");
+                        return 0;
+                }
                 if (!u->commands[PHASE_RELOAD])
                         return -ENOTSUP;
                 u->reload_requested = true;
@@ -211,7 +364,10 @@ int manager_apply_job(Manager *m, Unit *u, JobKind kind) {
                         /* Stop first; manager_finish_job() queues the start
                          * follow-up once the unit has settled. */
                         u->restart_after_stop = true;
-                        return manager_apply_job(m, u, JOB_STOP);
+                        r = manager_apply_job(m, u, JOB_STOP);
+                        if (r < 0)
+                                u->restart_after_stop = false;
+                        return r;
                 }
                 break; /* fall through to start */
 
@@ -357,10 +513,18 @@ static bool unit_start_pending(Unit *u) {
                 return false;
 
         for (Dependency *d = u->dependencies; d; d = d->next) {
-                if (!IN_SET(d->kind, DEP_REQUIRES, DEP_BINDS_TO))
+                if (u->job && u->job->ignore_requirements)
+                        break;
+                if (!IN_SET(d->kind, DEP_REQUIRES, DEP_REQUISITE, DEP_BINDS_TO))
                         continue;
                 Unit *other = manager_get_unit(u->manager, d->name);
+                if (other && d->kind != DEP_REQUIRES && unit_has_ordering_before(other, u) &&
+                    (other->start_requested || other->active_state == UNIT_ACTIVATING))
+                        return false;
                 if (other && other->load_state == UNIT_LOADED &&
+                    (d->kind != DEP_REQUISITE || IN_SET(other->active_state, UNIT_ACTIVE, UNIT_RELOADING)) &&
+                    (d->kind != DEP_BINDS_TO || !unit_has_ordering_before(other, u) ||
+                     IN_SET(other->active_state, UNIT_ACTIVE, UNIT_RELOADING)) &&
                     (!unit_has_ordering_before(other, u) || other->start_requested ||
                      (other->active_state != UNIT_FAILED && !other->start_dependency_failed)))
                         continue;

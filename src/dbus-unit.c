@@ -10,7 +10,6 @@
 #include <signal.h>
 #include <unistd.h>
 
-
 #include "alloc-util.h"
 #include "bus-common-errors.h"
 #include "bus-internal.h"
@@ -69,10 +68,12 @@ PROP_GETTER(unit_prop_reload_result, u->reload_result ?: "success")
 PROP_GETTER(unit_prop_status_text, u->status_text)
 PROP_GETTER(unit_prop_pid_file, u->pid_file)
 PROP_GETTER(unit_prop_working_directory, u->working_directory)
-PROP_GETTER(unit_prop_type, service_kind_to_string(u->service_kind))
+PROP_GETTER(unit_prop_type, u->notify_reload ? "notify-reload" : service_kind_to_string(u->service_kind))
 PROP_GETTER(unit_prop_restart, restart_policy_to_string(u->restart_policy))
 PROP_GETTER(unit_prop_kill_mode, kill_mode_to_string(u->kill_mode))
 PROP_GETTER(unit_prop_user, u->user)
+PROP_GETTER(unit_prop_socket_user, u->socket_user)
+PROP_GETTER(unit_prop_socket_group, u->socket_group)
 PROP_GETTER(unit_prop_group, u->group)
 PROP_GETTER(unit_prop_notify_access, notify_access_to_string(u->notify_access))
 
@@ -216,11 +217,15 @@ static int unit_prop_invocation_id(
                 sd_bus *bus _unused_,
                 const char *path _unused_,
                 const char *interface _unused_,
-                const char *property _unused_,
+                const char *property,
                 sd_bus_message *reply,
-                void *userdata _unused_,
+                void *userdata,
                 sd_bus_error *error _unused_) {
 
+        Unit *u = ASSERT_PTR(userdata);
+
+        if (streq(property, "InvocationID") && !sd_id128_is_null(u->invocation_id))
+                return sd_bus_message_append_array(reply, 'y', u->invocation_id.bytes, sizeof(sd_id128_t));
         return sd_bus_message_append(reply, "ay", 0);
 }
 
@@ -275,32 +280,14 @@ static int unit_prop_x(
         return sd_bus_message_append(reply, "x", INT64_C(-1));
 }
 
-static int unit_prop_exit_status_set(
-                sd_bus *bus _unused_,
-                const char *path _unused_,
-                const char *interface _unused_,
-                const char *property _unused_,
-                sd_bus_message *reply,
-                void *userdata _unused_,
-                sd_bus_error *error _unused_) {
-
-        int r;
-
-        r = sd_bus_message_open_container(reply, 'r', "aiai");
-        if (r < 0)
-                return r;
-        r = sd_bus_message_append(reply, "aiai", 0, 0);
-        if (r < 0)
-                return r;
-        return sd_bus_message_close_container(reply);
-}
-
 static DependencyKind dependency_kind_from_property(const char *property) {
         static const struct {
                 const char *name;
                 DependencyKind kind;
         } table[] = {
                 { "Requires", DEP_REQUIRES },
+                { "Requisite", DEP_REQUISITE },
+                { "OnFailure", DEP_ON_FAILURE },
                 { "Wants", DEP_WANTS },
                 { "BindsTo", DEP_BINDS_TO },
                 { "PartOf", DEP_PART_OF },
@@ -366,7 +353,8 @@ static int unit_prop_dependencies(
                         { "WantedBy", DEP_WANTS },
                         { "BoundBy", DEP_BINDS_TO },
                         { "ConflictedBy", DEP_CONFLICTS },
-                        { "RequisiteOf", DEP_REQUIRES },
+                        { "RequisiteOf", DEP_REQUISITE },
+                        { "OnFailureOf", DEP_ON_FAILURE },
                         { "ReloadPropagatedFrom", DEP_PART_OF },
                         { "StopPropagatedFrom", DEP_PART_OF },
                 };
@@ -432,12 +420,16 @@ static int unit_prop_can(
         Unit *u = ASSERT_PTR(userdata);
         bool b;
 
-        if (streq(property, "CanStart"))
+        if (STR_IN_SET(property, "CanIsolate", "AllowIsolate"))
+                b = u->allow_isolate;
+        else if (streq(property, "IgnoreOnIsolate"))
+                b = u->ignore_on_isolate;
+        else if (streq(property, "CanStart"))
                 b = u->load_state == UNIT_LOADED && !u->refuse_manual_start;
         else if (streq(property, "CanStop"))
                 b = (u->load_state == UNIT_LOADED || u->active_state != UNIT_INACTIVE) && !u->refuse_manual_stop;
         else if (streq(property, "CanReload"))
-                b = u->load_state == UNIT_LOADED && !!u->commands[PHASE_RELOAD];
+                b = u->load_state == UNIT_LOADED && (u->notify_reload || u->commands[PHASE_RELOAD]);
         else
                 b = false;
         return sd_bus_message_append(reply, "b", b);
@@ -668,46 +660,6 @@ static int unit_prop_t(
         return sd_bus_message_append(reply, "t", v);
 }
 
-static int unit_prop_environment(
-                sd_bus *bus _unused_,
-                const char *path _unused_,
-                const char *interface _unused_,
-                const char *property _unused_,
-                sd_bus_message *reply,
-                void *userdata,
-                sd_bus_error *error _unused_) {
-
-        Unit *u = ASSERT_PTR(userdata);
-        return append_strv(reply, u->environment);
-}
-
-static int unit_prop_environment_files(
-                sd_bus *bus _unused_,
-                const char *path _unused_,
-                const char *interface _unused_,
-                const char *property _unused_,
-                sd_bus_message *reply,
-                void *userdata,
-                sd_bus_error *error _unused_) {
-
-        Unit *u = ASSERT_PTR(userdata);
-        int r;
-
-        r = sd_bus_message_open_container(reply, 'a', "(sb)");
-        if (r < 0)
-                return r;
-        STRV_FOREACH(fn, u->environment_files) {
-                const char *p = *fn;
-                bool optional = p[0] == '-';
-                if (optional)
-                        p++;
-                r = sd_bus_message_append(reply, "(sb)", p, optional);
-                if (r < 0)
-                        return r;
-        }
-        return sd_bus_message_close_container(reply);
-}
-
 static int unit_prop_documentation(
                 sd_bus *bus _unused_,
                 const char *path _unused_,
@@ -772,58 +724,6 @@ CommandPhase exec_phase_from_property(const char *property) {
                      streq(property + strlen(table[i].name), "Ex")))
                         return table[i].phase;
         return _PHASE_INVALID;
-}
-
-static int unit_prop_exec(
-                sd_bus *bus _unused_,
-                const char *path _unused_,
-                const char *interface _unused_,
-                const char *property,
-                sd_bus_message *reply,
-                void *userdata,
-                sd_bus_error *error _unused_) {
-
-        Unit *u = ASSERT_PTR(userdata);
-        CommandPhase phase = exec_phase_from_property(property);
-        bool ex = endswith(property, "Ex");
-        int r;
-
-        r = sd_bus_message_open_container(reply, 'a', ex ? "(sasasttttuii)" : "(sasbttttuii)");
-        if (r < 0)
-                return r;
-        if (phase >= 0)
-                for (Command *c = u->commands[phase]; c; c = c->next) {
-                        r = sd_bus_message_open_container(reply, 'r', ex ? "sasasttttuii" : "sasbttttuii");
-                        if (r < 0)
-                                return r;
-                        r = sd_bus_message_append(reply, "s", c->path);
-                        if (r < 0)
-                                return r;
-                        r = append_strv(reply, c->argv);
-                        if (r < 0)
-                                return r;
-                        if (ex) {
-                                _cleanup_strv_free_ char **flags = NULL;
-                                if (c->ignore_failure && strv_extend(&flags, "ignore-failure") < 0)
-                                        return -ENOMEM;
-                                if (c->no_env_expand && strv_extend(&flags, "no-env-expand") < 0)
-                                        return -ENOMEM;
-                                r = append_strv(reply, flags);
-                        } else
-                                r = sd_bus_message_append(reply, "b", c->ignore_failure);
-                        if (r < 0)
-                                return r;
-                        r = sd_bus_message_append(reply, "ttttuii",
-                                                  c->started.realtime, c->started.monotonic,
-                                                  c->exited.realtime, c->exited.monotonic,
-                                                  (uint32_t) c->pid, c->code, c->status);
-                        if (r < 0)
-                                return r;
-                        r = sd_bus_message_close_container(reply);
-                        if (r < 0)
-                                return r;
-                }
-        return sd_bus_message_close_container(reply);
 }
 
 static int unit_prop_listen(
@@ -1158,7 +1058,7 @@ int unit_method_start_generic(
                 return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "Job mode %s is invalid.", mode);
 
         if (IN_SET(kind, JOB_RELOAD_OR_RESTART, JOB_RELOAD_OR_TRY_RESTART)) {
-                if (u->active_state == UNIT_ACTIVE && u->commands[PHASE_RELOAD])
+                if (u->active_state == UNIT_ACTIVE && (u->notify_reload || u->commands[PHASE_RELOAD]))
                         kind = JOB_RELOAD;
                 else
                         kind = kind == JOB_RELOAD_OR_RESTART ? JOB_RESTART : JOB_TRY_RESTART;
@@ -1176,7 +1076,7 @@ int unit_method_start_generic(
         /* unit_job_is_applicable() in the pinned src/core/unit.c: reload
          * requires ExecReload=; the client must get an immediate error
          * instead of a job that can never complete. */
-        if (kind == JOB_RELOAD && !u->commands[PHASE_RELOAD])
+        if (kind == JOB_RELOAD && !u->notify_reload && !u->commands[PHASE_RELOAD])
                 return sd_bus_error_setf(error, BUS_ERROR_JOB_TYPE_NOT_APPLICABLE,
                                          "Job type reload is not applicable for unit %s.", u->name);
         if ((kind == JOB_START && u->refuse_manual_start) ||
@@ -1185,9 +1085,21 @@ int unit_method_start_generic(
                 return sd_bus_error_setf(error, BUS_ERROR_ONLY_BY_DEPENDENCY,
                                          "Operation refused, unit %s may be requested by dependency only.", u->name);
 
+        if ((streq(mode, "isolate") && (kind != JOB_START || !u->allow_isolate)) ||
+            (streq(mode, "triggering") && kind != JOB_STOP))
+                return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "Invalid mode %s for %s.", mode, u->name);
+        if (u->job && u->job->kind != kind && (u->job->irreversible || streq(mode, "fail")))
+                return sd_bus_error_setf(error, BUS_ERROR_TRANSACTION_IS_DESTRUCTIVE,
+                                         "Conflicting job for %s.", u->name);
+
+        bool merged = u->job && u->job->kind == kind;
         j = manager_enqueue_job(u->manager, u, kind);
         if (!j)
                 return -ENOMEM;
+        if (!merged)
+                job_set_mode(j, mode);
+        else if (streq(mode, "replace-irreversibly"))
+                j->irreversible = true;
         /* Only queue here: applying the job may fork children or complete
          * other jobs synchronously, which must not re-enter the event loop
          * from inside this bus callback. The daemon loop dispatches it. */
@@ -1334,7 +1246,7 @@ static const sd_bus_vtable bus_unit_vtable[] = {
         UNIT_PROP("Names", "as", unit_prop_names, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("Following", "s", unit_prop_empty_s, 0),
         UNIT_PROP("Requires", "as", unit_prop_dependencies, SD_BUS_VTABLE_PROPERTY_CONST),
-        UNIT_PROP("Requisite", "as", unit_prop_empty_as, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("Requisite", "as", unit_prop_dependencies, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("Wants", "as", unit_prop_dependencies, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("BindsTo", "as", unit_prop_dependencies, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("PartOf", "as", unit_prop_dependencies, SD_BUS_VTABLE_PROPERTY_CONST),
@@ -1351,8 +1263,8 @@ static const sd_bus_vtable bus_unit_vtable[] = {
         UNIT_PROP("After", "as", unit_prop_dependencies, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("OnSuccess", "as", unit_prop_empty_as, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("OnSuccessOf", "as", unit_prop_empty_as, SD_BUS_VTABLE_PROPERTY_CONST),
-        UNIT_PROP("OnFailure", "as", unit_prop_empty_as, SD_BUS_VTABLE_PROPERTY_CONST),
-        UNIT_PROP("OnFailureOf", "as", unit_prop_empty_as, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("OnFailure", "as", unit_prop_dependencies, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("OnFailureOf", "as", unit_prop_dependencies, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("Triggers", "as", unit_prop_dependencies, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("TriggeredBy", "as", unit_prop_dependencies, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("PropagatesReloadTo", "as", unit_prop_empty_as, SD_BUS_VTABLE_PROPERTY_CONST),
@@ -1519,6 +1431,11 @@ static const sd_bus_vtable bus_service_vtable[] = {
         UNIT_PROP("ExecStopPostEx", "a(sasasttttuii)", unit_prop_exec, SD_BUS_VTABLE_PROPERTY_EMITS_INVALIDATION),
         /* ExecContext properties (subset relevant to this manager) */
         UNIT_PROP("Environment", "as", unit_prop_environment, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("StandardInput", "s", service_prop_execution, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("StandardOutput", "s", service_prop_execution, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("StandardError", "s", service_prop_execution, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("RuntimeDirectory", "as", service_prop_execution, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("RuntimeDirectoryMode", "u", service_prop_execution, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("EnvironmentFiles", "a(sb)", unit_prop_environment_files, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("PassEnvironment", "as", unit_prop_strv, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("UnsetEnvironment", "as", unit_prop_strv, SD_BUS_VTABLE_PROPERTY_CONST),
@@ -1600,8 +1517,8 @@ static const sd_bus_vtable bus_socket_vtable[] = {
         UNIT_PROP("BindIPv6Only", "s", unit_prop_const_s, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("Backlog", "u", unit_prop_u, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("TimeoutUSec", "t", unit_prop_t, SD_BUS_VTABLE_PROPERTY_CONST),
-        UNIT_PROP("SocketUser", "s", unit_prop_empty_s, SD_BUS_VTABLE_PROPERTY_CONST),
-        UNIT_PROP("SocketGroup", "s", unit_prop_empty_s, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("SocketUser", "s", unit_prop_socket_user, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("SocketGroup", "s", unit_prop_socket_group, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("SocketMode", "u", unit_prop_u, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("DirectoryMode", "u", unit_prop_u, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("Accept", "b", unit_prop_bool, SD_BUS_VTABLE_PROPERTY_CONST),

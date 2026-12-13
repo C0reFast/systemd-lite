@@ -23,6 +23,46 @@ typedef struct BusContext {
         sd_event_source *api_reconnect;
 } BusContext;
 
+int service_prop_execution(
+                sd_bus *bus,
+                const char *path,
+                const char *interface,
+                const char *property,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *error);
+int unit_prop_exit_status_set(
+                sd_bus *bus,
+                const char *path,
+                const char *interface,
+                const char *property,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *error);
+int unit_prop_environment(
+                sd_bus *bus,
+                const char *path,
+                const char *interface,
+                const char *property,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *error);
+int unit_prop_environment_files(
+                sd_bus *bus,
+                const char *path,
+                const char *interface,
+                const char *property,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *error);
+int unit_prop_exec(
+                sd_bus *bus,
+                const char *path,
+                const char *interface,
+                const char *property,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *error);
 int append_strv(sd_bus_message *m, char *const *l);
 int unit_validate_load_state(Unit *u, sd_bus_error *error);
 CommandPhase exec_phase_from_property(const char *property);
