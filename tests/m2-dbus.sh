@@ -154,6 +154,16 @@ fi
 sc show nonexistent.service -p LoadState | grep -q 'LoadState=not-found'
 
 # busctl against the private socket: Manager methods + unit GetAll("")
+case $(uname -m) in
+    aarch64) architecture=arm64 ;;
+    x86_64) architecture=x86-64 ;;
+    *) architecture= ;;
+esac
+if [[ -n $architecture ]]; then
+    actual=$(bc get-property org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+        org.freedesktop.systemd1.Manager Architecture)
+    echo "$actual" | grep -Fx "s \"$architecture\""
+fi
 bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
    org.freedesktop.systemd1.Manager GetUnit s demo.service | grep -q '/org/freedesktop/systemd1/unit/demo_2eservice'
 bc call org.freedesktop.systemd1 /org/freedesktop/systemd1 \

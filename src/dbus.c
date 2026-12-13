@@ -26,6 +26,7 @@
 #include "sd-id128.h"
 
 #include "alloc-util.h"
+#include "architecture.h"
 #include "bus-common-errors.h"
 #include "bus-internal.h"
 #include "bus-label.h"
@@ -2957,15 +2958,10 @@ static int method_clear_jobs(sd_bus_message *message, void *userdata, sd_bus_err
 
         for (Unit *u = m->units; u; u = u->next) {
                 Job *j = u->job;
-                bool waiting = u->start_requested && u->phase == PHASE_IDLE &&
-                               u->main_pid <= 0 && u->control_pid <= 0;
-                if (j && j->restart_start)
-                        continue;
-                if (waiting)
-                        u->start_requested = false;
-                if (j && (waiting || j->start_after_stop || j->queue_next ||
-                          j->queue_prev || m->job_queue == j))
+                if (j && job_is_waiting(j))
                         manager_finish_job(m, u, "canceled");
+                else if (!j)
+                        u->deferred_stop = false; /* Implicit PartOf and conflict stops. */
         }
         return sd_bus_reply_method_return(message, NULL);
 }
@@ -3006,7 +3002,7 @@ static int mgr_prop_s(
         else if (streq(property, "Features"))
                 v = "-CGROUP -NAMESPACES";
         else if (streq(property, "Architecture"))
-                v = "x86-64";
+                v = architecture_to_string(native_architecture());
         else if (streq(property, "SystemState"))
                 v = m->shutting_down ? "stopping" : "running";
         else if (streq(property, "ControlGroup"))

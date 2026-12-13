@@ -400,6 +400,7 @@ void manager_queue_job(Manager *m, Job *j);
 void manager_dispatch_jobs(Manager *m);
 void manager_request_shutdown(Manager *m);
 void unit_set_state(Unit *u, UnitActiveState active, const char *substate);
+void unit_resume_triggers(Unit *u);
 void unit_set_result(Unit *u, const char *result);
 void unit_start_post_or_running(Unit *u);
 int unit_stop_now(Unit *u);

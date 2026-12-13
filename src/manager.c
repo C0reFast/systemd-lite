@@ -55,7 +55,6 @@ static void unit_mark_failed(Unit *u, const char *result);
 static void unit_exec_ready(Unit *u, pid_t pid);
 static int request_start_closure(Unit *root);
 static int unit_start_socket(Unit *u);
-static void unit_resume_triggers(Unit *u);
 static bool unit_has_ordering_before(Unit *first, Unit *second);
 static int unit_exec_ready_handler(sd_event_source *s, int fd, uint32_t revents, void *userdata);
 static int socket_dispatch_io(sd_event_source *s, int fd, uint32_t revents, void *userdata);
@@ -2387,7 +2386,7 @@ static int path_arm(Unit *u) {
         return path_arm_full(u, true);
 }
 
-static void unit_resume_triggers(Unit *u) {
+void unit_resume_triggers(Unit *u) {
         socket_service_notify(u);
         for (Unit *p = u->manager->units; p; p = p->next)
                 if (p->type == UNIT_PATH && p->active_state == UNIT_ACTIVE && p->path_unit &&

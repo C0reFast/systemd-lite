@@ -52,6 +52,67 @@ unit mid.service '[Service]' 'ExecStart=/bin/sh -c "sleep 40 & echo $! >/tmp/mid
 unit pre.service '[Service]' 'ExecStartPre=/bin/sh -c "sleep 40 & echo $! >/tmp/pre"' 'ExecStart=/bin/sleep 40'
 boot
 trap cleanup EXIT
+
+# Cancel a triggered job while its ordered dependency still owns the start hook.
+unit barrier.service '[Service]' Type=oneshot RemainAfterExit=yes TimeoutStartSec=10s \
+    'ExecStart=/bin/sh -c "while ! test -f /tmp/permit; do sleep .05; done"'
+unit queued.service '[Unit]' Requires=barrier.service After=barrier.service '[Service]' 'ExecStart=/bin/sleep 40'
+unit queued.path '[Path]' PathChanged=/tmp/changed
+touch /tmp/changed
+sc start queued.path
+echo first >>/tmp/changed
+await_state barrier activating
+bc CancelJob u "$(prop queued Job)"
+test "$(prop queued.path SubState)" = waiting
+touch /tmp/permit
+await_state barrier active
+test "$(state queued)" = inactive
+echo next >>/tmp/changed
+await_state queued active
+sc stop queued.path queued barrier
+
+# Clearing a queued socket activation must allow the pending connection to retry.
+rm /tmp/permit
+unit pending.socket '[Socket]' ListenStream=/tmp/pending
+unit pending.service '[Unit]' Requires=barrier.service After=barrier.service '[Service]' 'ExecStart=/bin/sleep 40'
+sc start pending.socket
+connect /tmp/pending
+await_state barrier activating
+bc ClearJobs
+touch /tmp/permit
+await_state pending active
+sc stop pending.socket pending barrier
+
+# A restart has begun once the old instance stops, even if a prerequisite
+# blocks the second half. CancelJob must preserve the original job.
+sc start queued
+sc stop barrier
+rm /tmp/permit
+sc restart --no-block queued
+await_state barrier activating
+restart_id=$(prop queued Job)
+bc CancelJob u "$restart_id"
+test "$(prop queued Job)" = "$restart_id"
+touch /tmp/permit
+await_state queued active
+sc stop queued barrier
+
+# ClearJobs must leave an executing hook alone and cancel the ordered stop behind it.
+unit hold.service '[Service]' 'ExecStart=/bin/sleep 40'
+unit firststop.service '[Unit]' PartOf=hold.service After=hold.service '[Service]' 'ExecStart=/bin/sleep 40' \
+    'ExecStop=/bin/sh -c "while ! test -f /tmp/finish; do sleep .05; done"' TimeoutStopSec=10s
+sc start hold firststop
+sc stop --no-block hold
+await_state firststop deactivating
+[[ $(bc ListJobs) == *'"hold.service" "stop" "waiting"'* ]]
+bc ClearJobs
+test -z "$(prop hold Job)"
+test "$(state firststop)" = deactivating
+touch /tmp/finish
+await_state firststop inactive
+test "$(state hold)" = active
+sc stop hold
+
 for name in fork fail; do
     fails sc start "$name"
     gone "/tmp/$name"

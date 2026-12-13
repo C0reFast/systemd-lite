@@ -143,7 +143,7 @@ systemd 257 及 `vendor/systemd` 固定版本源码（版本记录见
 | `Halt/PowerOff/Reboot/KExec/Exit/SwitchRoot/SoftReboot` | 系统生命周期 | 未实现；PID 1 关机语义为停止服务后退出，不调用 reboot(2)（见 AGENTS.md） | 非目标 |
 | `LinkUnitFiles/MaskUnitFiles/UnmaskUnitFiles/PresetUnitFiles/ReenableUnitFiles/SetDefaultTarget` | 安装扩展 | 未实现 | 缺失 |
 | `Subscribe` 信号 | 订阅后收 PropertiesChanged 等 | 已实现订阅跟踪；被总线客户端引用的 unit（`AddRef`/`Ref`）无需 Subscribe 也向 API 总线发 PropertiesChanged（dbus.c `bus_unit_send_change`，对应上游 `bus_foreach_bus`）；信号覆盖面为已实现属性 | 简化 |
-| Manager 属性 | 真实值 | `Version="257 (systemd-lite)"`、`Features="-CGROUP -NAMESPACES"`、`Architecture` 硬编码 x86-64、`SystemState` 仅 running/stopping（无 degraded/starting）、`Virtualization/Tainted` 空、时间戳部分合成（dbus.c `mgr_prop_s`） | 简化 |
+| Manager 属性 | 真实值 | `Version="257 (systemd-lite)"`、`Features="-CGROUP -NAMESPACES"`、`SystemState` 仅 running/stopping（无 degraded/starting）、`Virtualization/Tainted` 空、时间戳部分合成（dbus.c `mgr_prop_s`） | 简化 |
 | accounting 属性 | cgroup 真实数据 | UINT64_MAX 哨兵；`ControlGroup` 合成标识；`GetUnitProcesses` 只报管理器跟踪的 PID，非 cgroup 枚举 | 非目标 |
 | `Conditions/Asserts` 属性 | 条件明细 | 明细数组为空，ConditionResult 反映已支持的条件，AssertResult 恒为 true | 非目标 |
 | `ExecStart` 等命令属性 | 含解析后完整 argv 与时间戳 | 已实现 `a(sasbttttuii)` 与 `...Ex a(sasasttttuii)` 结构；时间戳部分字段为 0 | 简化 |

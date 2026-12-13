@@ -52,6 +52,9 @@ void job_install(Job *j) {
 }
 
 bool job_is_waiting(Job *j) {
+        /* The stop and start halves of a restart share one running job. */
+        if (j->restart_start)
+                return false;
         return !j->dispatched || j->start_after_stop || j->unit->deferred_stop ||
                (j->unit->start_requested && j->unit->phase == PHASE_IDLE);
 }
@@ -94,10 +97,15 @@ void manager_finish_job(Manager *m, Unit *u, const char *result) {
 
         if (!j || j->finished)
                 return;
-        if (streq(result, "canceled") && u->phase == PHASE_IDLE) {
-                u->start_dependency_failed = u->start_requested;
-                u->start_requested = false;
+        if (streq(result, "canceled")) {
                 u->deferred_stop = false;
+                if (u->phase == PHASE_IDLE && u->start_requested) {
+                        u->start_dependency_failed = true;
+                        u->start_requested = false;
+                        /* A canceled activation never changes state to rearm its listeners. */
+                        if (!m->shutting_down)
+                                unit_resume_triggers(u);
+                }
         }
         /* Run the start phase under the original job ID and JobType. */
         if (u->restart_after_stop) {

@@ -262,9 +262,14 @@ Job 语义遵循固定版本的 `src/core/job.c` 与 `src/core/transaction.c`：
 会安装一个立即完成的空操作 job，已有停止作业继续执行。没有 `ExecReload` 时 `ReloadUnit` 以
 `org.freedesktop.systemd1.JobTypeNotApplicable` 失败。
 
-等待依赖的作业返回 `waiting`，已执行的返回 `running`。通过 Manager.CancelJob
-或 Job.Cancel 取消等待作业时，有序的 Requires 依赖方不能越过已取消的启动。
-已经开始执行的作业不受这两个方法影响。检查作业行为时应同时核对作业 ID、
+Manager 的 `Architecture` 属性使用 vendored systemd 的本机架构名称，例如
+ARM64 构建返回 `arm64`，x86-64 构建返回 `x86-64`。
+
+等待依赖的作业返回 `waiting`，已执行的返回 `running`。Manager.ClearJobs
+清除等待启动和等待停止的作业。它与 Manager.CancelJob、Job.Cancel 都保留
+已经开始执行的作业，包括已停止旧实例、正在等待依赖的重启作业。
+取消等待启动时，有序的 Requires 依赖方不能越过已取消的启动，路径和套接字
+恢复监听。检查作业行为时应同时核对作业 ID、
 JobRemoved 的结果和最终进程，避免仅凭命令返回值判断服务是否已执行。
 
 `Type=simple` 在创建主进程后继续启动流程，`Type=exec` 则等待主程序成功执行。
