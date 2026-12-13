@@ -1093,6 +1093,17 @@ int unit_method_start_generic(
                                          "Conflicting job for %s.", u->name);
 
         bool merged = u->job && u->job->kind == kind;
+        if (!merged && (u->job || IN_SET(kind, JOB_RESTART, JOB_TRY_RESTART))) {
+                r = unit_check_job(u, kind, mode);
+                if (r == -ENOENT)
+                        return sd_bus_error_setf(error, BUS_ERROR_NO_SUCH_UNIT, "Missing dependency for %s.", u->name);
+                if (r == -ELOOP)
+                        return sd_bus_error_setf(error, BUS_ERROR_TRANSACTION_ORDER_IS_CYCLIC, "Ordering cycle for %s.", u->name);
+                if (r == -EDEADLK)
+                        return sd_bus_error_setf(error, BUS_ERROR_TRANSACTION_IS_DESTRUCTIVE, "Conflicting job for %s.", u->name);
+                if (r < 0)
+                        return r;
+        }
         j = manager_enqueue_job(u->manager, u, kind);
         if (!j)
                 return -ENOMEM;

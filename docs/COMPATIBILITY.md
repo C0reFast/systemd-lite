@@ -9,15 +9,18 @@
 - 启动默认目标期间 `SystemState=starting`，首批作业结束后为 `running`。
   存在失败单元时为 `degraded`，关机期间为 `stopping`。
 - `Requisite=` 检查活动状态，不主动启动依赖。`Requires=`、`Requisite=`
-  和 `BindsTo=` 将显式停止和重启传播给活动成员。`BindsTo=` 还跟随
-  意外失活。服务进入 failed 后，`OnFailure=` 指定的单元会收到启动请求。
+  和 `BindsTo=` 将显式停止传播到排队、启动中、等待自动重试和运行中的成员。
+  重启上游会重新拉起原先 active 的成员。`BindsTo=` 还跟随意外失活。
+  服务进入 failed 后，`OnFailure=` 指定的单元会收到启动请求。
 - `fail` 拒绝覆盖不同的排队作业，`replace-irreversibly` 保护已有作业。
   `ignore-requirements` 跳过需求依赖，`ignore-dependencies` 还会忽略排序。
   `isolate` 要求 `AllowIsolate=yes`，保留目标依赖与 `IgnoreOnIsolate=yes`
   单元。`triggering` 停止目标及其 socket、timer 和 path 触发器。
 - 派发前检查必需单元能否加载、排序环和冲突，并提前分配隐式作业。
   一个 `Wants=` 分支缺少必需依赖时，跳过该分支，保留父目标和其他可用分支。
-  事务提交后的命令执行失败不会回滚已执行的进程。
+  D-Bus 替换已有作业前会预检新请求，失败时保留原作业 ID。
+  重启前统一检查根单元和待重启成员的启动依赖、冲突和排序环。
+  预检后仍会在派发时重新检查。已执行的命令和进程变化不会回滚。
 - `SuccessExitStatus=` 允许附加的成功退出码或信号。
   `RestartPreventExitStatus=` 优先于 `RestartForceExitStatus=` 和一般重启策略。
   unit 文件接受数字、退出状态名和信号名，瞬态服务接受 `(aiai)`。

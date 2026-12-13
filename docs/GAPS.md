@@ -36,7 +36,7 @@ systemd 257 及 `vendor/systemd` 固定版本源码（版本记录见
 
 | 项 | 标准 systemd | systemd-lite | 类别 |
 | --- | --- | --- | --- |
-| `Requires=`、`Requisite=`、`BindsTo=` | 包括等待、激活和重载状态的传播规则 | 显式停止和重启主要传播到活动成员，自动重启等待期间不会取消重试。绑定失活跟随针对运行中的成员 | 简化 |
+| `Requires=`、`Requisite=`、`BindsTo=` | 包括等待、激活和重载状态的传播规则 | 显式停止覆盖排队、激活、自动重试等待和运行中的成员。绑定失活也会取消启动。重启仅重新拉起原先 active 的依赖方 | 简化 |
 | `RequiresOverridable=` | 历史别名，弱 requires | 按 `Requires=` 处理 | 简化 |
 | `Upholds=` | 持续保持依赖处于活动状态 | 警告忽略 | 非目标 |
 | `StopWhenUnneeded=` | 无被需要时自动停止 | 警告一次并忽略，无自动停止逻辑 | 简化 |
@@ -44,7 +44,7 @@ systemd 257 及 `vendor/systemd` 固定版本源码（版本记录见
 | `PropagatesReloadTo=/ReloadPropagatedFrom=/StopPropagatedFrom=` | reload/stop 传播 | 警告忽略（`PartOf=` 已实现停止和活跃成员重启传播） | 非目标 |
 | `DefaultDependencies=` | 默认注入 sysinit/shutdown 等依赖 | 解析存储，但不注入任何默认依赖；无 sysinit/basic/shutdown 隐含拓扑 | 简化 |
 | Job mode | 全部作业合并规则 | 支持范围见兼容性契约。同类型请求合并后保留原模式，传播到其他单元的冲突可能通过作业结果异步报告 | 简化 |
-| 事务原子性 | 事务先验证后提交 | 已检查排序、加载与冲突并预分配隐式作业。根作业仍先入队，后续验证失败时不恢复已替换的旧根作业。重启的停止、启动两阶段分别验证 | 简化 |
+| 事务原子性 | 事务先验证后提交 | D-Bus 在替换根作业前检查依赖、排序和冲突。重启前联合检查活动成员的启动依赖。预检与派发之间的状态变化、分配失败以及实际停服后的启动失败仍不回滚 | 简化 |
 | `JobTimeoutSec=` 等 | job 级超时 | 警告忽略（只有 start/stop 超时） | 非目标 |
 | `CollectMode=` | GC 策略 | 瞬态 unit 经 `StartTransientUnit` 的 `CollectMode` 属性已生效（manager.c `unit_may_gc`）；unit 文件中的 `CollectMode=` 仍警告忽略（config.c 表项） | 简化 |
 | `StartLimitAction=` | 触发动作 | 警告忽略（start-limit 判定本身已实现，`Result=start-limit-hit`） | 非目标 |

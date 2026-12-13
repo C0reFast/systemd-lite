@@ -416,6 +416,7 @@ int manager_stop_unit(Manager *m, Unit *u, bool wait);
 int manager_restart_unit(Manager *m, Unit *u, bool wait);
 int manager_reload_unit(Manager *m, Unit *u, bool wait);
 int manager_run_pending(Manager *m);
+int unit_check_job(Unit *u, JobKind kind, const char *mode);
 int manager_apply_job(Manager *m, Unit *u, JobKind kind);
 void manager_queue_job(Manager *m, Job *j);
 void manager_dispatch_jobs(Manager *m);

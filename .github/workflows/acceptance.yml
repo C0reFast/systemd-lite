@@ -21,3 +21,9 @@ jobs:
         run: ninja -C build
       - name: Run container acceptance suite
         run: bash tests/container-all.sh
+      - name: Exercise seven packaged services together on Debian 13
+        run: bash tests/real-services/run.sh
+      - name: Build and boot the standalone multi-service example
+        run: |
+          docker build -f examples/services.Dockerfile -t localhost/systemd-lite:services .
+          bash tests/real-services/example.sh

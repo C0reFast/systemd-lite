@@ -4,6 +4,12 @@
 
 ## 未发布 · 2026-12-13
 
+### M21 作业替换与重启预检
+
+- D-Bus 替换作业前检查新请求。缺少必需依赖时保留原作业。重启前检查所有待重启成员，发现依赖缺失、相互冲突或排序环时保留运行中的服务。
+- **行为变化**　手动停止上游时，`Requires=`、`Requisite=`、`BindsTo=` 依赖方的排队启动和自动重试也会取消。要跳过停止传播可指定 `--job-mode=ignore-requirements`。绑定服务在等待就绪时也会跟随上游失活。
+- 将 [M21](tests/m21-transactions.sh) 加入五镜像验收。CI 另行运行 Debian 13 七服务共存和 PID 1 示例镜像验收。
+
 ### 单容器多服务示例
 
 - 新增 [Debian 13 七服务镜像](examples/services.Dockerfile)，由 systemd-lite 作为 PID 1 启动，提供 Docker 健康检查和同一容器二次启动验收。

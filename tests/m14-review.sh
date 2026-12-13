@@ -235,7 +235,10 @@ unit child.service '[Unit]' Requires=needed.service After=needed.service '[Servi
     "ExecStart=/bin/sh -c 'if test -e /tmp/retried; then exec sleep 60; fi; touch /tmp/retried; exit 5'"
 sc start child
 for _ in {1..100}; do [[ $(prop child SubState) == auto-restart ]] && break; sleep .02; done
-sc stop needed
+# Suppress stop propagation so the retry must start its missing prerequisite.
+test "$(prop child SubState)" = auto-restart
+sc stop --job-mode=ignore-requirements needed
+await_state needed inactive
 await_state child active
 test "$(state needed)" = active
 sc reset-failed child

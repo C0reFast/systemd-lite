@@ -10,10 +10,14 @@
 #include "strv.h"
 #include "manager-internal.h"
 
-static bool unit_has_ordering_before(Unit *first, Unit *second);
 static int manager_pump(Manager *m, bool wait);
 
-static int collect_requirements(Unit *u, Set *accepted, Set **closure, Set **wanted) {
+/* Evaluate a proposed root job without replacing the live job or emitting signals. */
+static const Job* transaction_job(Unit *u, const Job *request) {
+        return request && request->unit == u ? request : u->job;
+}
+
+static int collect_requirements(Unit *u, Set *accepted, Set **closure, Set **wanted, const Job *request) {
         if (set_contains(accepted, u))
                 return 0;
 
@@ -21,7 +25,8 @@ static int collect_requirements(Unit *u, Set *accepted, Set **closure, Set **wan
         if (r <= 0)
                 return r;
 
-        if (u->job && u->job->ignore_requirements)
+        const Job *job = transaction_job(u, request);
+        if (job && job->ignore_requirements)
                 return 0;
         for (Dependency *d = u->dependencies; d; d = d->next) {
                 Unit *other;
@@ -37,7 +42,7 @@ static int collect_requirements(Unit *u, Set *accepted, Set **closure, Set **wan
                 if (d->kind == DEP_WANTS)
                         r = set_ensure_put(wanted, NULL, other);
                 else
-                        r = collect_requirements(other, accepted, closure, wanted);
+                        r = collect_requirements(other, accepted, closure, wanted, request);
                 if (r < 0)
                         return r;
         }
@@ -46,10 +51,10 @@ static int collect_requirements(Unit *u, Set *accepted, Set **closure, Set **wan
 
 /* Validate each optional branch independently. A missing hard requirement
  * below Wants= must neither abort the parent nor publish a partial branch. */
-static int collect_start_closure(Unit *root, Set **closure) {
+static int collect_start_closure(Unit *root, Set **closure, const Job *request) {
         _cleanup_set_free_ Set *wanted = NULL;
         Unit *u;
-        int r = collect_requirements(root, NULL, closure, &wanted);
+        int r = collect_requirements(root, NULL, closure, &wanted, request);
         if (r < 0)
                 return r;
 
@@ -58,7 +63,7 @@ static int collect_start_closure(Unit *root, Set **closure) {
 
                 if (set_contains(*closure, u))
                         continue;
-                r = collect_requirements(u, *closure, &branch, &nested);
+                r = collect_requirements(u, *closure, &branch, &nested, request);
                 if (r == -ENOENT)
                         continue;
                 if (r < 0)
@@ -73,8 +78,10 @@ static int collect_start_closure(Unit *root, Set **closure) {
         return 0;
 }
 
-static bool unit_has_ordering_before(Unit *first, Unit *second) {
-        if ((first->job && first->job->ignore_order) || (second->job && second->job->ignore_order))
+static bool ordered_before(Unit *first, Unit *second, const Job *request) {
+        const Job *a = transaction_job(first, request), *b = transaction_job(second, request);
+
+        if ((a && a->ignore_order) || (b && b->ignore_order))
                 return false;
         for (Dependency *d = first->dependencies; d; d = d->next)
                 if (d->kind == DEP_BEFORE && manager_get_unit(first->manager, d->name) == second)
@@ -85,29 +92,52 @@ static bool unit_has_ordering_before(Unit *first, Unit *second) {
         return false;
 }
 
+static bool unit_has_ordering_before(Unit *first, Unit *second) {
+        return ordered_before(first, second, NULL);
+}
+
 /* Check the combined ordering graph before changing any pending request.
  * An already running activation no longer waits for its predecessors. */
-int visit_order(Unit *u, Set *closure, bool stopping, Set **visiting, Set **done) {
+static int visit_transaction_order(
+                Unit *u,
+                Set *closure,
+                bool stopping,
+                Set **visiting,
+                Set **done,
+                const Job *request,
+                Set *restarting) {
+
         if (set_contains(*done, u))
                 return 0;
         if (stopping) {
                 if (!u->deferred_stop && !set_contains(closure, u))
                         return 0;
-        } else if (u->active_state == UNIT_ACTIVE || u->phase != PHASE_IDLE ||
-                   (!u->start_requested && !set_contains(closure, u)))
-                return 0;
+        } else {
+                bool will_start = (request && request->unit == u) ||
+                                  (u->active_state == UNIT_ACTIVE && set_contains(restarting, u));
+
+                if (!will_start && (u->active_state == UNIT_ACTIVE || u->phase != PHASE_IDLE))
+                        return 0;
+                if (!u->start_requested && !set_contains(closure, u))
+                        return 0;
+        }
+
         int r = set_ensure_put(visiting, NULL, u);
         if (r <= 0)
                 return r < 0 ? r : -ELOOP;
 
         for (Unit *other = u->manager->units; other; other = other->next)
-                if (stopping ? unit_has_ordering_before(u, other) : unit_has_ordering_before(other, u)) {
-                        r = visit_order(other, closure, stopping, visiting, done);
+                if (stopping ? ordered_before(u, other, request) : ordered_before(other, u, request)) {
+                        r = visit_transaction_order(other, closure, stopping, visiting, done, request, restarting);
                         if (r < 0)
                                 return r;
                 }
         set_remove(*visiting, u);
         return set_ensure_put(done, NULL, u);
+}
+
+int visit_order(Unit *u, Set *closure, bool stopping, Set **visiting, Set **done) {
+        return visit_transaction_order(u, closure, stopping, visiting, done, NULL, NULL);
 }
 
 static bool unit_depends_on(Unit *u, DependencyKind kind, Unit *other) {
@@ -117,6 +147,10 @@ static bool unit_depends_on(Unit *u, DependencyKind kind, Unit *other) {
         return false;
 }
 
+static bool unit_has_activation(Unit *u) {
+        return u->start_requested || IN_SET(u->active_state, UNIT_ACTIVE, UNIT_RELOADING, UNIT_ACTIVATING);
+}
+
 static int collect_stop_closure(Unit *u, Set **closure) {
         int r = set_ensure_put(closure, NULL, u);
         if (r <= 0)
@@ -124,7 +158,7 @@ static int collect_stop_closure(Unit *u, Set **closure) {
 
         for (Unit *other = u->manager->units; other; other = other->next)
                 if (unit_depends_on(other, DEP_PART_OF, u) ||
-                    (IN_SET(other->active_state, UNIT_ACTIVE, UNIT_RELOADING) &&
+                    (unit_has_activation(other) &&
                      (unit_depends_on(other, DEP_REQUIRES, u) || unit_depends_on(other, DEP_REQUISITE, u) ||
                       unit_depends_on(other, DEP_BINDS_TO, u)))) {
                         r = collect_stop_closure(other, closure);
@@ -151,7 +185,7 @@ void unit_propagate_state(Unit *u) {
                 }
         for (Unit *other = m->units; other; other = other->next)
                 if (!other->deferred_stop && !other->restart_after_stop &&
-                    IN_SET(other->active_state, UNIT_ACTIVE, UNIT_RELOADING) &&
+                    unit_has_activation(other) &&
                     unit_depends_on(other, DEP_BINDS_TO, u)) {
                         Job *j = manager_enqueue_job(m, other, JOB_STOP);
                         if (j)
@@ -169,13 +203,16 @@ static void staged_jobs_free(Job **jobs) {
         }
 }
 
-static int stage_job(Job **jobs, Unit *u, JobKind kind, Job *request) {
+static int stage_job(Job **jobs, Unit *u, JobKind kind, const Job *request) {
         if (u->job) {
                 if (u->job->kind == kind)
                         return 0;
                 if (u->job->irreversible || (request && request->fail_on_conflict))
                         return -EDEADLK;
         }
+        if (!jobs) /* Validation only. */
+                return 0;
+
         Job *j = job_new(u->manager, u, kind);
         if (!j)
                 return -ENOMEM;
@@ -197,27 +234,41 @@ static void publish_jobs(Job **jobs) {
         }
 }
 
+static int plan_start(Unit *root, const Job *request, Set *restarting, bool commit);
+
 /* Dependencies determine membership, not order. Mark the entire transaction
  * before unit_stop_pending() evaluates the reverse ordering edges. */
-static int schedule_stop_closure(Set *closure, Unit *root, bool restart) {
+
+static int schedule_stop_closure(Set *closure, Unit *root, bool restart, const Job *request, bool commit) {
         _cleanup_(staged_jobs_free) Job *jobs = NULL;
         _cleanup_set_free_ Set *visiting = NULL, *done = NULL;
         Unit *u;
 
+        if (restart) {
+                /* A conflict between two independently valid members must be
+                 * detected before stopping either of them. */
+                int r = plan_start(root, request, closure, false);
+                if (r < 0)
+                        return r;
+        }
+
         SET_FOREACH(u, closure) {
-                int r = visit_order(u, closure, true, &visiting, &done);
+                int r = visit_transaction_order(u, closure, true, &visiting, &done, request, NULL);
                 if (r < 0)
                         return log_warning_errno(r, "%s: cannot order stop transaction: %m", u->name);
                 if (u == root)
                         continue;
                 if (restart && u->active_state == UNIT_ACTIVE) {
-                        r = stage_job(&jobs, u, JOB_RESTART, root->job);
+                        r = stage_job(commit ? &jobs : NULL, u, JOB_RESTART, request);
                         if (r < 0)
                                 return r;
                 } else if (u->job && u->job->kind != JOB_STOP &&
-                           (u->job->irreversible || (root->job && root->job->fail_on_conflict)))
+                           (u->job->irreversible || (request && request->fail_on_conflict)))
                         return -EDEADLK;
         }
+        if (!commit)
+                return 0;
+
         publish_jobs(&jobs);
         SET_FOREACH(u, closure) {
                 if (restart && u != root && u->active_state == UNIT_ACTIVE) {
@@ -231,19 +282,29 @@ static int schedule_stop_closure(Set *closure, Unit *root, bool restart) {
         return 0;
 }
 
-int request_start_closure(Unit *root) {
+static int plan_start(Unit *root, const Job *request, Set *restarting, bool commit) {
         _cleanup_set_free_ Set *closure = NULL, *visiting = NULL, *done = NULL;
         Unit *u;
-        int r = collect_start_closure(root, &closure);
+        int r = collect_start_closure(root, &closure, request);
         if (r < 0)
                 return r;
+        SET_FOREACH(u, restarting) {
+                if (u == root || u->active_state != UNIT_ACTIVE)
+                        continue;
+                if (u->load_state != UNIT_LOADED)
+                        return -ENOENT;
+                r = collect_start_closure(u, &closure, request);
+                if (r < 0)
+                        return r;
+        }
         SET_FOREACH(u, closure) {
-                r = visit_order(u, closure, false, &visiting, &done);
+                r = visit_transaction_order(u, closure, false, &visiting, &done,
+                                            commit ? NULL : request, restarting);
                 if (r < 0)
                         return log_warning_errno(r, "%s: cannot order start transaction: %m", root->name);
         }
         _cleanup_set_free_ Set *conflicts = NULL, *stopped = NULL;
-        if (root->job && root->job->isolate)
+        if (request && request->isolate)
                 for (Unit *other = root->manager->units; other; other = other->next)
                         if (!set_contains(closure, other) && !other->ignore_on_isolate &&
                             !IN_SET(other->active_state, UNIT_INACTIVE, UNIT_FAILED)) {
@@ -252,7 +313,8 @@ int request_start_closure(Unit *root) {
                                         return r;
                         }
         SET_FOREACH(u, closure) {
-                if (u->job && u->job->ignore_requirements)
+                const Job *job = transaction_job(u, request);
+                if (job && job->ignore_requirements)
                         continue;
                 for (Unit *other = root->manager->units; other; other = other->next) {
                         if (!unit_depends_on(u, DEP_CONFLICTS, other) &&
@@ -277,18 +339,20 @@ int request_start_closure(Unit *root) {
                 if (set_contains(closure, u))
                         return -EDEADLK;
         SET_FOREACH(u, closure) {
+                if ((u == root && request) || (set_contains(restarting, u) && u->active_state == UNIT_ACTIVE))
+                        continue;
                 if (u->active_state == UNIT_DEACTIVATING ||
                     (!u->job && u->active_state != UNIT_ACTIVE && u->phase == PHASE_IDLE)) {
-                        r = stage_job(&jobs, u, JOB_START, root->job);
+                        r = stage_job(commit ? &jobs : NULL, u, JOB_START, request);
                         if (r < 0)
                                 return r;
                 } else if (u != root && u->job && u->job->kind == JOB_STOP &&
-                           (u->job->irreversible || (root->job && root->job->fail_on_conflict)))
+                           (u->job->irreversible || (request && request->fail_on_conflict)))
                         return -EDEADLK;
         }
 
-        r = schedule_stop_closure(stopped, root, false);
-        if (r < 0)
+        r = schedule_stop_closure(stopped, root, false, request, commit);
+        if (r < 0 || !commit)
                 return r;
         publish_jobs(&jobs);
         SET_FOREACH(u, closure)
@@ -301,6 +365,55 @@ int request_start_closure(Unit *root) {
         return 0;
 }
 
+int request_start_closure(Unit *root) {
+        return plan_start(root, root->job, NULL, true);
+}
+
+static int plan_stop(Unit *u, const Job *request, bool restart, bool commit) {
+        _cleanup_set_free_ Set *visited = NULL;
+        int r;
+
+        if (request && request->triggering)
+                for (Unit *other = u->manager->units; other; other = other->next) {
+                        const char *name = other->socket_service ?: other->timer_unit ?: other->path_unit;
+                        if (name && manager_get_unit(u->manager, name) == u) {
+                                r = collect_stop_closure(other, &visited);
+                                if (r < 0)
+                                        return r;
+                        }
+                }
+        r = request && request->ignore_requirements ?
+                set_ensure_put(&visited, NULL, u) : collect_stop_closure(u, &visited);
+        if (r < 0)
+                return r;
+        return schedule_stop_closure(visited, u, restart, request, commit);
+}
+
+int unit_check_job(Unit *u, JobKind kind, const char *mode) {
+        Job request = { .unit = u, .kind = kind };
+
+        job_set_mode(&request, mode);
+        switch (kind) {
+        case JOB_STOP:
+                return plan_stop(u, &request, false, false);
+        case JOB_RELOAD:
+                return u->active_state == UNIT_ACTIVE ? 0 : -ENOEXEC;
+        case JOB_TRY_RESTART:
+                if (!IN_SET(u->active_state, UNIT_ACTIVE, UNIT_ACTIVATING, UNIT_RELOADING))
+                        return 0;
+                _fallthrough_;
+        case JOB_RESTART:
+                if (u->active_state == UNIT_ACTIVE || u->phase != PHASE_IDLE ||
+                    u->main_pid > 0 || u->control_pid > 0)
+                        return plan_stop(u, &request, true, false);
+                _fallthrough_;
+        case JOB_START:
+                return plan_start(u, &request, NULL, false);
+        default:
+                return -EINVAL;
+        }
+}
+
 int manager_apply_job(Manager *m, Unit *u, JobKind kind) {
         int r;
 
@@ -308,23 +421,8 @@ int manager_apply_job(Manager *m, Unit *u, JobKind kind) {
                 return -ESHUTDOWN;
 
         switch (kind) {
-        case JOB_STOP: {
-                _cleanup_set_free_ Set *visited = NULL;
-                if (u->job && u->job->triggering)
-                        for (Unit *other = m->units; other; other = other->next) {
-                                const char *name = other->socket_service ?: other->timer_unit ?: other->path_unit;
-                                if (name && manager_get_unit(m, name) == u) {
-                                        r = collect_stop_closure(other, &visited);
-                                        if (r < 0)
-                                                return r;
-                                }
-                        }
-                r = u->job && u->job->ignore_requirements ?
-                        set_ensure_put(&visited, NULL, u) : collect_stop_closure(u, &visited);
-                if (r < 0)
-                        return r;
-                return schedule_stop_closure(visited, u, u->restart_after_stop);
-        }
+        case JOB_STOP:
+                return plan_stop(u, u->job, u->restart_after_stop, true);
 
         case JOB_RELOAD:
                 if (u->active_state != UNIT_ACTIVE)
