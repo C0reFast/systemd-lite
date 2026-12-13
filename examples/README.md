@@ -13,6 +13,44 @@
 | Rocky Linux 10 | `rockylinux:10` | `examples/rpm.Dockerfile` |
 | Debian 13 | `debian:13` | `examples/debian13.Dockerfile` |
 
+## Debian 13 单容器七服务
+
+在仓库根目录构建 [services.Dockerfile](services.Dockerfile)。镜像使用本机
+编译的静态二进制，构建时需要访问 Debian 软件源。
+
+```sh
+ninja -C build
+docker build -f examples/services.Dockerfile -t localhost/systemd-lite:services .
+docker run -d --name sl-services -p 127.0.0.1:8080:80 -p 127.0.0.1:8081:8080 localhost/systemd-lite:services
+docker ps --filter name=sl-services
+```
+
+systemd-lite 作为 PID 1 加载 [multi-user.target](services/multi-user.target)，
+通过 dbus.socket 激活 dbus-broker，同时管理 nginx、Apache、Redis、
+PostgreSQL 17、MariaDB 和 cron。镜像只加载 `/etc/systemd-lite/units`
+中的 unit。Apache 使用额外的 PIDFile 配置，容器内监听 8080。
+
+等 Docker 显示 `healthy` 后，可以访问两个 HTTP 服务、检查数据库并重启 Redis。
+
+```sh
+curl -I http://127.0.0.1:8080/  # nginx
+curl -I http://127.0.0.1:8081/  # Apache
+docker exec sl-services systemctl list-units --type=service
+docker exec sl-services runuser -u postgres -- psql -Atc 'select 1'
+docker exec sl-services mariadb -Nse 'select 1'
+docker exec sl-services systemctl restart redis-server
+docker exec sl-services redis-cli ping
+docker exec sl-services /usr/local/bin/check-services
+docker stop -t 30 sl-services
+docker rm sl-services
+```
+
+该示例用于本地演示。数据库在构建时初始化，数据保存在容器可写层，
+删除容器会丢失更改。示例命令仅将两个 HTTP 端口映射到本机回环地址。
+
+运行 `bash tests/real-services/example.sh` 可在断网的临时容器中检查
+两次启动、服务健康、重载、重启及正常停机。
+
 ## root 形态
 
 ```sh

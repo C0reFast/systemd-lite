@@ -1,0 +1,3 @@
+[Unit]
+Description=Debian multi-service example
+Wants=dbus.socket nginx.service apache2.service redis-server.service postgresql@17-main.service mariadb.service cron.service

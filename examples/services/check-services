@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+busctl --system --no-pager list | grep -q '^org.freedesktop.systemd1 '
+for service in dbus nginx apache2 redis-server postgresql@17-main mariadb cron; do
+    systemctl is-active --quiet "$service.service"
+done
+curl -fsSI http://127.0.0.1/ | grep -qi '^Server: nginx'
+curl -fsSI http://127.0.0.1:8080/ | grep -qi '^Server: Apache'
+test "$(redis-cli ping)" = PONG
+test "$(runuser -u postgres -- psql -Atc 'select 1')" = 1
+test "$(mariadb -Nse 'select 1')" = 1

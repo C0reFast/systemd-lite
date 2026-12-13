@@ -156,6 +156,8 @@ scope，供测试与嵌入场景使用。
 
 ## 真实应用兼容性
 
+可直接构建[单容器七服务示例镜像](examples/README.md#debian-13-单容器七服务)，由 systemd-lite 作为 PID 1 管理。
+
 [Debian 13 应用验收](tests/m20-real-services.sh) 将下列发行版 unit 复制到
 独立搜索路径。在一个容器内，由同一个 systemd-lite（`--test-mode`）管理七个
 同时运行的服务。测试在重载、重启和逐个停服后复查其余服务的主进程 PID
