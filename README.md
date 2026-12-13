@@ -144,6 +144,36 @@ scope，供测试与嵌入场景使用。
 可用（`tests/container-user.sh` 覆盖这两种形态）。不满足时管理器仍可
 运行并通过自带 CLI 管理服务，只是没有用户总线。
 
+## 从旧版升级
+
+系统管理器现在只把 `PassEnvironment=` 指定的进程环境变量传入服务。
+例如容器用 `docker run -e APP_PORT=8080` 配置端口时，请在服务的
+`[Service]` 中加入 `PassEnvironment=APP_PORT`。也可使用 `Environment=`、
+`EnvironmentFile=` 或 `systemctl set-environment`。用户管理器继续继承进程环境。
+
+显式停止或重启被依赖的服务会传播给已运行的 `Requires=` 依赖方。
+如果仅需尝试拉起另一个服务，可使用 `Wants=`，按需另加 `After=`。
+
+## 真实应用兼容性
+
+[Debian 13 应用验收](tests/m20-real-services.sh) 将下列发行版 unit 复制到
+独立搜索路径。构建镜像时需要软件源，验收时禁用外部网络，使用容器内的
+回环地址和 Unix socket。运行 `bash tests/real-services/run.sh` 可单独复测。
+
+| 应用 | unit 调整 | 功能检查 |
+| --- | --- | --- |
+| nginx | 原样 | HTTP 200，reload 后再次请求 |
+| Apache HTTP Server | [增加 PIDFile](tests/real-services/apache2-pid.conf) | HTTP 200，graceful reload 后再次请求 |
+| Redis | 原样 | notify 就绪，重启前后 PING 返回 PONG |
+| PostgreSQL 17 | 原样，实例为 `17-main` | 以 postgres 身份执行 SQL，reload 后复查 |
+| MariaDB | 原样 | notify 就绪，本地 SQL 查询 |
+| cron | 原样 | 实际执行分钟任务，检查子进程回收与停止 |
+| dbus-broker | 将 `dbus.service` 指向发行版 broker 单元 | socket 激活，重启后重新注册总线名称 |
+
+Apache 的启动器退出后，管理器无法仅凭进程组确定主进程。示例 drop-in
+使用 Debian 的 PID 文件路径。表中覆盖启动、就绪和非总线服务停止，
+其余发行版的应用包、长期负载和完整沙箱语义不在这组测试内。
+
 ## 验收测试
 
 `meson test -C build` 默认为每项测试启动一个 AlmaLinux 10 容器，用真实的
@@ -208,6 +238,11 @@ scope，供测试与嵌入场景使用。
   检查启动、重载、停止作业合并及停止期间重新启动。重载钩子阻塞期间同时读取
   主进程属性并执行 `daemon-reload`，核对作业路径、进程身份和钩子顺序。
 
+- `m18-semantics` 覆盖健康状态、退出码、服务环境、重载通知、依赖传播、
+  作业模式和冲突事务。
+- `m19-features` 覆盖安装操作、运行目录、文件输出、FIFO、连接实例和
+  `systemd-run` 定时任务。
+
 容器只读挂载测试脚本和待测二进制。测试使用各自容器里的 `/run`、
 D-Bus 和服务目录，直接运行内部测试脚本会被拒绝。
 
@@ -215,6 +250,7 @@ D-Bus 和服务目录，直接运行内部测试脚本会被拒绝。
 也可通过 `SL_CONTAINER_RUNTIME` 选择 Docker 或 Podman。
 
 ```sh
+SL_TEST_PARALLEL=1 bash tests/container-all.sh      # 可选，各镜像并行，各镜像内串行
 tests/container-all.sh                             # 五个发行版均跑完整套件和启动场景
 tests/container-all.sh build/src/systemd-lite debian:13      # 指定基础镜像
 bash tests/container-test.sh build/src/systemd-lite m2-dbus  # 单项测试，默认 AlmaLinux 10
