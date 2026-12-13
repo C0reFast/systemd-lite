@@ -129,6 +129,25 @@ test "$(state firststop)" = deactivating
 touch /tmp/finish
 await_state firststop inactive
 test "$(state hold)" = active
+
+# An implicit PartOf restart is already running once the member enters ExecStop.
+rm /tmp/finish
+sc start firststop
+old_member=$(prop firststop MainPID)
+old_parent=$(prop hold MainPID)
+sc restart --no-block hold
+await_state firststop deactivating
+sc daemon-reload
+jobs=$(bc ListJobs)
+[[ $jobs == *'"firststop.service" "restart" "running"'* && $jobs == *'"hold.service" "restart" "waiting"'* ]]
+member_job=$(prop firststop Job)
+bc ClearJobs
+test -z "$(prop hold Job)"
+test "$(prop firststop Job)" = "$member_job"
+touch /tmp/finish
+await_state firststop active
+test "$(prop firststop MainPID)" != "$old_member"
+test "$(prop hold MainPID)" = "$old_parent"
 sc stop hold
 
 for name in fork fail; do

@@ -2704,8 +2704,12 @@ static int schedule_stop_closure(Set *closure, Unit *restart_root) {
         }
         SET_FOREACH(u, closure) {
                 if (restart_root && u != restart_root && u->active_state == UNIT_ACTIVE) {
-                        if (!manager_enqueue_job(u->manager, u, JOB_RESTART))
+                        Job *j = manager_enqueue_job(u->manager, u, JOB_RESTART);
+                        if (!j)
                                 return -ENOMEM;
+                        /* The parent transaction dispatches this restart directly.
+                         * deferred_stop records any remaining ordering wait. */
+                        j->dispatched = true;
                         u->restart_after_stop = true;
                 }
                 if (u->job && u->job->kind == JOB_START && !u->job->start_after_stop)
