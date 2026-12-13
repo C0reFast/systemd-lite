@@ -11,7 +11,7 @@
 - 区分 `Requisite=` 与 `Requires=`，补齐活动依赖方的停止和重启传播、`BindsTo=` 失活跟随与 `OnFailure=`。支持隔离、冲突保护、忽略依赖和停止触发器等作业模式。提前检查必需依赖和冲突，预分配隐式作业。无效的可选分支不再阻断 AlmaLinux 9 和 Rocky Linux 9 的系统总线启动。
 - 增加管理器启动和降级状态、成功退出码与重启例外、调用 ID、停止钩子结果、notify-reload 和定时器随机延迟。
 - 增加 mask、unmask、reenable、set-default、瞬态定时器、标准输出与错误文件重定向、单层运行目录、socket 属主、FIFO 激活及连接模板实例。
-- 增加 [m18](tests/m18-semantics.sh) 和 [m19](tests/m19-features.sh)，全量验收可用 `SL_TEST_PARALLEL=1` 按镜像并行。新增独立的 [Debian 13 应用验收](tests/real-services/run.sh)，覆盖七项服务。Apache 需要补充 PIDFile，详见 [兼容性矩阵](README.md#真实应用兼容性)。
+- 增加 [m18](tests/m18-semantics.sh) 和 [m19](tests/m19-features.sh)，全量验收可用 `SL_TEST_PARALLEL=1` 按镜像并行。新增独立的 [Debian 13 应用验收](tests/real-services/run.sh)，在同一容器中同时运行七项服务，重载、重启和逐个停服后检查其余服务的主进程与功能。Apache 需要补充 PIDFile，详见 [兼容性矩阵](README.md#真实应用兼容性)。
 - 验收通过。五个发行版共运行 110 组黑盒测试，静态链接、PID 1、系统总线、非特权用户启动和客户端矩阵均通过。普通和 Release 构建各通过七项 Debian 13 真实应用检查。
 - 剩余差异见 [GAPS](docs/GAPS.md)，包括根作业替换后的回滚、运行目录清理范围和自定义重载信号。
 

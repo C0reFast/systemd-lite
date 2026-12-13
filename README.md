@@ -157,7 +157,10 @@ scope，供测试与嵌入场景使用。
 ## 真实应用兼容性
 
 [Debian 13 应用验收](tests/m20-real-services.sh) 将下列发行版 unit 复制到
-独立搜索路径。构建镜像时需要软件源，验收时禁用外部网络，使用容器内的
+独立搜索路径。在一个容器内，由同一个 systemd-lite（`--test-mode`）管理七个
+同时运行的服务。测试在重载、重启和逐个停服后复查其余服务的主进程 PID
+和功能响应。nginx 监听 80，Apache 改用 8080，分别校验 HTTP 状态码和
+Server 响应头。构建镜像时需要软件源，验收时禁用外部网络，使用容器内的
 回环地址和 Unix socket。运行 `bash tests/real-services/run.sh` 可单独复测。
 
 | 应用 | unit 调整 | 功能检查 |

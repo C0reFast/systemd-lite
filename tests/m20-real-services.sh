@@ -10,6 +10,9 @@ for unit in nginx.service apache2.service redis-server.service postgresql@.servi
     cp -L "/usr/lib/systemd/system/$unit" .
 done
 # Apache forks into a new session. Its packaged PID path avoids guessing across sessions.
+# Leave port 80 to nginx in the shared network namespace.
+sed -i 's/^Listen 80$/Listen 8080/' /etc/apache2/ports.conf
+sed -i 's/\*:80>/*:8080>/' /etc/apache2/sites-available/000-default.conf
 mkdir apache2.service.d
 cp /tests/real-services/apache2-pid.conf apache2.service.d/pid.conf
 ln -s dbus-broker.service dbus.service
@@ -31,7 +34,17 @@ sc() { timeout 20 systemctl --no-pager --no-ask-password "$@"; }
 for _ in {1..100}; do [[ -S /run/systemd/private ]] && break; sleep .05; done
 probe() {
     case "$1" in
-        nginx|apache2) python3 -c 'import http.client; c=http.client.HTTPConnection("127.0.0.1",80,timeout=2); c.request("GET","/"); assert c.getresponse().status==200' ;;
+        nginx|apache2) python3 - "$1" <<'PYTHON'
+import http.client
+import sys
+app = sys.argv[1]
+port, server = (80, "nginx") if app == "nginx" else (8080, "Apache")
+conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+conn.request("GET", "/")
+response = conn.getresponse()
+assert response.status == 200 and response.getheader("Server", "").startswith(server)
+PYTHON
+            ;;
         redis-server) [[ $(redis-cli ping) == PONG ]] ;;
         postgresql@17-main) [[ $(runuser -u postgres -- psql -Atc 'select 1') == 1 ]] ;;
         mariadb) [[ $(mariadb -Nse 'select 1') == 1 ]] ;;
@@ -39,51 +52,65 @@ probe() {
         dbus) busctl --system --no-pager list | grep -F org.freedesktop.systemd1 >/dev/null ;;
     esac
 }
-check() {
-    local app=$1 pid
-    if [[ $app == dbus ]]; then
-        # Connect to the socket first, without explicitly starting its service.
-        for _ in {1..60}; do probe dbus 2>/dev/null && break; sleep .1; done
-    else
-        sc start "$app.service" || return 1
-    fi
-    sc is-active --quiet "$app.service" || return 1
-    pid=$(sc show "$app.service" -p MainPID --value)
-    ((pid > 1)) || return 1
-    for _ in {1..60}; do probe "$app" 2>/dev/null && break; sleep .1; done
-    probe "$app" || return 1
-    if [[ $(sc show "$app.service" -p CanReload --value) == yes ]]; then
-        sc reload "$app.service" || return 1
-        probe "$app" || return 1
-    fi
-    if [[ $app == dbus || $app == redis-server ]]; then
-        sc restart "$app.service" || return 1
-        [[ ! -e /proc/$pid ]] || return 1
-        pid=$(sc show "$app.service" -p MainPID --value)
-        ((pid > 1)) || return 1
-        for _ in {1..60}; do probe "$app" 2>/dev/null && break; sleep .1; done
-        probe "$app" || return 1
-    elif [[ $app == cron ]]; then
-        for _ in {1..70}; do [[ -s /tmp/sl-cron.pid ]] && break; sleep 1; done
-        [[ -s /tmp/sl-cron.pid ]] || return 1
-        local child
-        read -r child </tmp/sl-cron.pid || return 1
-        for _ in {1..50}; do [[ ! -e /proc/$child ]] && break; sleep .1; done
-        [[ ! -e /proc/$child ]] || return 1
-    fi
-    if [[ $app != dbus ]]; then
-        sc stop "$app.service" || return 1
-        [[ ! -e /proc/$pid ]] || return 1
-    fi
+apps=(dbus nginx apache2 redis-server postgresql@17-main mariadb cron)
+declare -A pids
+wait_ready() {
+    local app=$1
+    for _ in {1..60}; do
+        if probe "$app" 2>/dev/null; then break; fi
+        sleep .1
+    done
+    probe "$app"
+    sc is-active --quiet "$app.service"
+    pids[$app]=$(sc show "$app.service" -p MainPID --value)
+    ((pids[$app] > 1))
 }
-failed=0
-for app in dbus nginx apache2 redis-server postgresql@17-main mariadb cron; do
-    if check "$app"; then
-        echo "$app OK"
-    else
-        echo "$app FAIL" >&2
-        sc status "$app" || :
-        failed=1
+check_live() {
+    local app
+    for app in "${apps[@]}"; do
+        [[ -v pids[$app] ]] || continue
+        sc is-active --quiet "$app.service"
+        [[ $(sc show "$app.service" -p MainPID --value) == "${pids[$app]}" ]]
+        probe "$app"
+    done
+}
+
+# Activate the broker via its socket, then keep every service running.
+for app in "${apps[@]}"; do
+    if [[ $app != dbus ]]; then sc start "$app.service"; fi
+    wait_ready "$app"
+    echo "$app ready (PID ${pids[$app]})"
+done
+check_live
+echo "All seven services healthy together"
+
+for app in "${apps[@]}"; do
+    if [[ $(sc show "$app.service" -p CanReload --value) == yes ]]; then
+        sc reload "$app.service"
+        check_live
+        echo "$app reload OK"
     fi
 done
-((failed == 0))
+for app in redis-server dbus; do
+    old=${pids[$app]}
+    sc restart "$app.service"
+    [[ ! -e /proc/$old ]]
+    wait_ready "$app"
+    check_live
+    echo "$app restart OK"
+done
+
+for _ in {1..70}; do [[ -s /tmp/sl-cron.pid ]] && break; sleep 1; done
+read -r child </tmp/sl-cron.pid
+for _ in {1..50}; do [[ ! -e /proc/$child ]] && break; sleep .1; done
+[[ ! -e /proc/$child ]]
+check_live
+echo "cron task OK"
+
+for app in "${apps[@]:1}"; do
+    sc stop "$app.service"
+    [[ ! -e /proc/${pids[$app]} ]]
+    unset 'pids[$app]'
+    check_live
+    echo "$app stop OK"
+done
