@@ -15,6 +15,18 @@ int service_prop_execution(
 
         Unit *u = ASSERT_PTR(userdata);
 
+        if (streq(property, "StateDirectory"))
+                return append_strv(reply, u->state_directories);
+        if (streq(property, "StateDirectoryMode"))
+                return sd_bus_message_append(reply, "u", (uint32_t) u->state_directory_mode);
+        if (streq(property, "CacheDirectory"))
+                return append_strv(reply, u->cache_directories);
+        if (streq(property, "CacheDirectoryMode"))
+                return sd_bus_message_append(reply, "u", (uint32_t) u->cache_directory_mode);
+        if (streq(property, "LogsDirectory"))
+                return append_strv(reply, u->logs_directories);
+        if (streq(property, "LogsDirectoryMode"))
+                return sd_bus_message_append(reply, "u", (uint32_t) u->logs_directory_mode);
         if (streq(property, "RuntimeDirectory"))
                 return append_strv(reply, u->runtime_directories);
         if (streq(property, "RuntimeDirectoryMode"))

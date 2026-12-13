@@ -2,6 +2,8 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <fnmatch.h>
+#include <fcntl.h>
 #include <pwd.h>
 #include <signal.h>
 #include <stdio.h>
@@ -10,6 +12,9 @@
 
 #include "alloc-util.h"
 #include "chase.h"
+#include "conf-files.h"
+#include "fd-util.h"
+#include "fileio.h"
 #include "dirent-util.h"
 #include "env-util.h"
 #include "fd-util.h"
@@ -134,6 +139,11 @@ Unit* unit_free(Unit *u) {
         free(u->standard_error);
         free(u->socket_user);
         free(u->socket_group);
+        free(u->failure_mode);
+        free(u->success_mode);
+        strv_free(u->state_directories);
+        strv_free(u->cache_directories);
+        strv_free(u->logs_directories);
         strv_free(u->runtime_directories);
         strv_free(u->created_directories);
         safe_close(u->connection_fd);
@@ -159,6 +169,8 @@ Unit* unit_free(Unit *u) {
         safe_close(u->exec_fd);
         socket_listen_free(u->listen);
         free(u->socket_service);
+        free(u->connection_socket);
+        free(u->connection_source);
         timer_spec_free(u->timers);
         free(u->timer_unit);
         free(u->timer_stamp_path);
@@ -185,9 +197,17 @@ Unit* unit_new(Manager *m, const char *name) {
                 .result = strdup("success"),
                 .default_dependencies = true,
                 .condition_result = true,
+                .assert_result = true,
+                .state_directory_mode = 0755,
+                .cache_directory_mode = 0755,
+                .logs_directory_mode = 0755,
                 .kill_signal = SIGTERM,
+                .reload_signal = SIGHUP,
                 .final_kill_signal = SIGKILL,
                 .send_sigkill = true,
+                .max_connections = 64,
+                .trigger_burst = UINT_MAX,
+                .trigger_interval = 2 * USEC_PER_SEC,
                 .timeout_start_usec = 90 * USEC_PER_SEC,
                 .timeout_stop_usec = 90 * USEC_PER_SEC,
                 .restart_usec = 100 * USEC_PER_MSEC,
@@ -238,6 +258,13 @@ void unit_reset_config(Unit *u) {
         u->standard_output = mfree(u->standard_output);
         u->standard_error = mfree(u->standard_error);
         u->runtime_directories = strv_free(u->runtime_directories);
+        u->failure_mode = mfree(u->failure_mode);
+        u->success_mode = mfree(u->success_mode);
+        u->stop_when_unneeded = false;
+        u->state_directories = strv_free(u->state_directories);
+        u->cache_directories = strv_free(u->cache_directories);
+        u->logs_directories = strv_free(u->logs_directories);
+        u->state_directory_mode = u->cache_directory_mode = u->logs_directory_mode = 0755;
         u->runtime_directory_mode = 0755;
         u->socket_user = mfree(u->socket_user);
         u->socket_group = mfree(u->socket_group);
@@ -264,6 +291,7 @@ void unit_reset_config(Unit *u) {
         u->notify_reload = u->allow_isolate = u->ignore_on_isolate = false;
         u->kill_mode = KILL_CONTROL_GROUP;
         u->kill_signal = SIGTERM;
+        u->reload_signal = SIGHUP;
         u->restart_kill_signal = 0;
         u->final_kill_signal = SIGKILL;
         u->send_sigkill = true;
@@ -284,6 +312,11 @@ void unit_reset_config(Unit *u) {
         u->path_make_directory = false;
         u->path_directory_mode = 0755;
         u->accept = false;
+        u->fixed_random_delay = false;
+        u->max_connections = 64;
+        u->max_connections_per_source = 0;
+        u->trigger_burst = UINT_MAX;
+        u->trigger_interval = 2 * USEC_PER_SEC;
         u->socket_mode = 0666;
         u->backlog = SOMAXCONN;
         u->remove_on_stop = false;
@@ -344,6 +377,8 @@ int unit_validate_settings(Unit *u) {
                 u->notify_access = NOTIFY_MAIN;
         if (u->type == UNIT_SERVICE && u->service_kind == SERVICE_DBUS && !u->bus_name)
                 return unit_set_bad_setting(u, "Service has no BusName= setting");
+        if (u->trigger_burst == UINT_MAX)
+                u->trigger_burst = u->accept ? 150 : 15;
         if (u->type == UNIT_SOCKET && !u->listen)
                 return unit_set_bad_setting(u, "Socket has no Listen= setting");
         if (u->type == UNIT_SOCKET && !u->socket_service) {
@@ -528,6 +563,23 @@ int unit_specifier_printf(Unit *u, const char *format, size_t max_length, char *
                         if (r < 0)
                                 return r;
                         replacement = value;
+                        break;
+                case 'I': {
+                        _cleanup_free_ char *instance = NULL;
+                        if (unit_name_to_instance(u->name, &instance) < 0 ||
+                            unit_name_unescape(strempty(instance), &value) < 0)
+                                return -EINVAL;
+                        replacement = value;
+                        break;
+                }
+                case 'S':
+                        replacement = "/var/lib";
+                        break;
+                case 'C':
+                        replacement = "/var/cache";
+                        break;
+                case 'L':
+                        replacement = "/var/log";
                         break;
                 case 'i':
                         if (unit_name_to_instance(u->name, &value) < 0)
@@ -798,7 +850,7 @@ static int install_link(
         return unit_file_change_add(changes, n, "symlink", path, source);
 }
 
-static char* manager_unit_config_path(Manager *m, bool runtime) {
+char* manager_unit_config_path(Manager *m, bool runtime) {
         if (runtime)
                 return path_join(m->runtime_root, m->user_mode ? "systemd/user" : "systemd/system");
         return strdup(m->unit_paths[0]);
@@ -947,6 +999,84 @@ static void rollback_install_links(UnitFileChange *changes, size_t n) {
         }
 }
 
+static int disable_one_unit(
+                Manager *m, Unit *u, const char *config, Set **visited, bool *install_info,
+                UnitFileChange **changes, size_t *n);
+
+static int preset_files(Manager *m, char ***ret) {
+        _cleanup_strv_free_ char **dirs = NULL;
+
+        STRV_FOREACH(path, m->unit_paths)
+                if (strv_extendf(&dirs, "%s-preset", *path) < 0)
+                        return -ENOMEM;
+        return conf_files_list_strv(ret, ".preset", NULL, 0, (const char *const*) dirs);
+}
+
+/* The first matching preset wins. Only named units are processed. */
+static int preset_action(char **presets, const char *name) {
+        STRV_FOREACH(path, presets) {
+                _cleanup_fclose_ FILE *f = fopen(*path, "re");
+                if (!f)
+                        return -errno;
+                for (;;) {
+                        _cleanup_free_ char *line = NULL;
+                        int r = read_line(f, LONG_LINE_MAX, &line);
+                        if (r < 0)
+                                return r;
+                        if (r == 0)
+                                break;
+                        char *rest = line, *action = strtok_r(rest, WHITESPACE, &rest);
+                        char *pattern = strtok_r(NULL, WHITESPACE, &rest);
+                        if (!action || !pattern || fnmatch(pattern, name, FNM_NOESCAPE) != 0)
+                                continue;
+                        if (streq(action, "enable"))
+                                return 1;
+                        if (streq(action, "disable"))
+                                return 0;
+                        if (streq(action, "ignore"))
+                                return 2;
+                }
+        }
+        return 1;
+}
+
+static int revert_properties(Manager *m, const char *name, UnitFileChange **changes, size_t *n) {
+        bool runtime;
+        FOREACH_ARGUMENT(runtime, false, true) {
+                _cleanup_free_ char *config = manager_unit_config_path(m, runtime);
+                _cleanup_free_ char *dir = config ? strjoin(config, "/", name, ".d") : NULL;
+                _cleanup_free_ char *path = dir ? path_join(dir, SL_PROPERTIES_FILE) : NULL;
+                if (!path)
+                        return -ENOMEM;
+                _cleanup_close_ int fd = open(dir, O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+                if (fd < 0) {
+                        if (errno == ENOENT)
+                                continue;
+                        return -errno;
+                }
+                _cleanup_close_ int saved = openat(fd, SL_PROPERTIES_FILE, O_RDONLY|O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC);
+                if (saved < 0) {
+                        if (errno == ENOENT)
+                                continue;
+                        return -errno;
+                }
+                char header[STRLEN(SL_PROPERTIES_HEADER)];
+                if (read(saved, header, sizeof header) != sizeof header ||
+                    memcmp(header, SL_PROPERTIES_HEADER, sizeof header) != 0)
+                        continue;
+                if (unlinkat(fd, SL_PROPERTIES_FILE, 0) < 0) {
+                        if (errno == ENOENT)
+                                continue;
+                        return -errno;
+                }
+                int r = unit_file_change_add(changes, n, "unlink", path, NULL);
+                if (r < 0)
+                        return r;
+                (void) rmdir(dir);
+        }
+        return 0;
+}
+
 int manager_install_unit_files(
                 Manager *m,
                 const char *method,
@@ -964,6 +1094,13 @@ int manager_install_unit_files(
         bool install_info = false;
         int r;
 
+        _cleanup_strv_free_ char **presets = NULL;
+        bool preset = startswith(method, "PresetUnitFiles");
+        if (preset) {
+                r = preset_files(m, &presets);
+                if (r < 0)
+                        return r;
+        }
         if (streq(method, "ReenableUnitFiles")) {
                 r = manager_disable_unit_files(m, files, runtime, NULL, &changes, &n);
                 if (r < 0)
@@ -975,6 +1112,56 @@ int manager_install_unit_files(
                 goto fail;
         }
         STRV_FOREACH(file, files) {
+                if (streq(method, "RevertUnitFiles")) {
+                        if (!unit_name_is_valid(*file, UNIT_NAME_ANY)) {
+                                r = -EINVAL;
+                                goto fail;
+                        }
+                        r = revert_properties(m, *file, &changes, &n);
+                        if (r < 0)
+                                goto fail;
+                        continue;
+                }
+                if (streq(method, "LinkUnitFiles")) {
+                        _cleanup_free_ char *name = NULL, *path = NULL;
+                        struct stat st;
+
+                        if (!path_is_absolute(*file) || path_extract_filename(*file, &name) < 0 ||
+                            !unit_name_is_valid(name, UNIT_NAME_ANY) || stat(*file, &st) < 0 || !S_ISREG(st.st_mode)) {
+                                r = -EINVAL;
+                                goto fail;
+                        }
+                        path = path_join(config, name);
+                        if (!path) {
+                                r = -ENOMEM;
+                                goto fail;
+                        }
+                        if (!path_equal(*file, path)) {
+                                r = install_link(*file, path, force, &changes, &n);
+                                if (r < 0)
+                                        goto fail;
+                        }
+                        continue;
+                }
+                if (preset) {
+                        if (!unit_name_is_valid(*file, UNIT_NAME_ANY)) {
+                                r = -EINVAL;
+                                goto fail;
+                        }
+                        r = preset_action(presets, *file);
+                        if (r < 0)
+                                goto fail;
+                        if (r == 2 || (r == 0 && streq(method, "PresetUnitFilesEnable")) ||
+                            (r == 1 && streq(method, "PresetUnitFilesDisable")))
+                                continue;
+                        if (r == 0) {
+                                Unit *target = manager_load_unit(m, *file);
+                                r = target ? disable_one_unit(m, target, config, &visited, &install_info, &changes, &n) : -EINVAL;
+                                if (r < 0)
+                                        goto fail;
+                                continue;
+                        }
+                }
                 if (STR_IN_SET(method, "MaskUnitFiles", "UnmaskUnitFiles", "SetDefaultTarget")) {
                         bool set_default = streq(method, "SetDefaultTarget");
                         _cleanup_free_ char *path = NULL;

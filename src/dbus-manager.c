@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <fnmatch.h>
+#include <inttypes.h>
 #include <signal.h>
 #include <unistd.h>
 
@@ -470,6 +471,136 @@ static int method_set_activation_environment(
         return sd_bus_reply_method_return(message, NULL);
 }
 
+static int method_ref_unit(sd_bus_message *message, void *userdata, sd_bus_error *error) {
+        const char *name;
+        int r = sd_bus_message_read(message, "s", &name);
+        if (r < 0)
+                return r;
+        Unit *u = manager_get_unit(userdata, name);
+        if (!u)
+                return sd_bus_error_setf(error, BUS_ERROR_NO_SUCH_UNIT, "Unit %s not loaded.", name);
+        r = streq(sd_bus_message_get_member(message), "RefUnit") ?
+                bus_unit_add_ref(u, message) : bus_unit_remove_ref(u, message);
+        if (r < 0)
+                return r;
+        return sd_bus_reply_method_return(message, NULL);
+}
+
+static int method_set_unit_properties(sd_bus_message *message, void *userdata, sd_bus_error *error) {
+        Manager *m = ASSERT_PTR(userdata);
+        _cleanup_free_ char *dir = NULL, *base = NULL, *content = NULL;
+        _cleanup_close_ int fd = -EBADF;
+        const char *name;
+        int runtime, r;
+
+        r = sd_bus_query_sender_privilege(message, -1);
+        if (r <= 0)
+                return r < 0 ? r : -EACCES;
+        r = sd_bus_message_read(message, "sb", &name, &runtime);
+        if (r < 0)
+                return r;
+        if (!unit_name_is_valid(name, UNIT_NAME_PLAIN|UNIT_NAME_INSTANCE))
+                return -EINVAL;
+        Unit *u = manager_load_unit(m, name);
+        if (!u || u->load_state != UNIT_LOADED)
+                return sd_bus_error_setf(error, BUS_ERROR_NO_SUCH_UNIT, "Unit %s not loaded.", name);
+        if (u->type != UNIT_SERVICE || u->transient)
+                return -EOPNOTSUPP;
+
+        usec_t restart = u->restart_usec, start = u->timeout_start_usec, stop = u->timeout_stop_usec;
+
+        r = sd_bus_message_enter_container(message, 'a', "(sv)");
+        if (r < 0)
+                return r;
+        bool changed[3] = {};
+        while ((r = sd_bus_message_enter_container(message, 'r', "sv")) > 0) {
+                const char *key;
+                r = sd_bus_message_read(message, "s", &key);
+                if (r < 0)
+                        return r;
+                usec_t *value = streq(key, "RestartUSec") ? &restart :
+                                streq(key, "TimeoutStartUSec") ? &start :
+                                streq(key, "TimeoutStopUSec") ? &stop : NULL;
+                if (!value)
+                        return sd_bus_error_setf(error, SD_BUS_ERROR_PROPERTY_READ_ONLY, "Unsupported property %s.", key);
+                r = sd_bus_message_read(message, "v", "t", value);
+                if (r <= 0)
+                        return r < 0 ? r : -EINVAL;
+                r = sd_bus_message_exit_container(message);
+                if (r < 0)
+                        return r;
+                changed[value == &restart ? 0 : value == &start ? 1 : 2] = true;
+        }
+        if (r < 0)
+                return r;
+        r = sd_bus_message_exit_container(message);
+        if (r < 0)
+                return r;
+        if (!changed[0] && !changed[1] && !changed[2])
+                return sd_bus_reply_method_return(message, NULL);
+
+        base = manager_unit_config_path(m, runtime);
+        if (!base)
+                return -ENOMEM;
+        dir = strjoin(base, "/", u->name, ".d");
+        if (!dir)
+                return -ENOMEM;
+        r = mkdir_p(dir, 0755);
+        if (r < 0)
+                return r;
+        fd = open(dir, O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+        if (fd < 0)
+                return -errno;
+        /* Preserve previously set keys, without pinning unrelated fragment
+         * defaults. Do not overwrite a user-provided drop-in of the same name. */
+        _cleanup_close_ int old = openat(fd, SL_PROPERTIES_FILE, O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
+        _cleanup_free_ char *previous = NULL;
+        if (old >= 0) {
+                _cleanup_fclose_ FILE *f = NULL;
+                struct stat st;
+                if (fstat(old, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size > 1024)
+                        return -EINVAL;
+                r = take_fdopen_unlocked(&old, "r", &f);
+                if (r < 0)
+                        return r;
+                r = read_full_stream(f, &previous, NULL);
+                if (r < 0)
+                        return r;
+                if (!startswith(previous, SL_PROPERTIES_HEADER))
+                        return -EEXIST;
+        } else if (errno != ENOENT)
+                return -errno;
+
+        const char *keys[] = { "RestartSec=", "TimeoutStartSec=", "TimeoutStopSec=" };
+        usec_t values[] = { restart, start, stop };
+        _cleanup_strv_free_ char **settings = NULL;
+        for (size_t i = 0; i < ELEMENTSOF(keys); i++) {
+                if (!changed[i]) {
+                        const char *v = previous ? find_line_startswith(previous, keys[i]) : NULL;
+                        if (!v)
+                                continue;
+                        _cleanup_free_ char *line = strndup(v, strcspn(v, "\n"));
+                        if (!line || parse_sec(line, values + i) < 0)
+                                return -EINVAL;
+                }
+                if (strv_extendf(&settings, "%s%" PRIu64 "us", keys[i], values[i]) < 0)
+                        return -ENOMEM;
+        }
+        _cleanup_free_ char *body = strv_join(settings, "\n");
+        if (!body)
+                return -ENOMEM;
+        content = strjoin(SL_PROPERTIES_HEADER, body);
+        if (!content)
+                return -ENOMEM;
+        r = write_string_file_at(fd, SL_PROPERTIES_FILE, content, WRITE_STRING_FILE_CREATE|WRITE_STRING_FILE_ATOMIC);
+        if (r < 0)
+                return r;
+        u->restart_usec = restart;
+        u->timeout_start_usec = start;
+        u->timeout_stop_usec = stop;
+        return sd_bus_reply_method_return(message, NULL);
+}
+
 static int method_enable_unit_files_generic(
                 sd_bus_message *message,
                 Manager *m,
@@ -517,7 +648,19 @@ static int method_enable_unit_files_generic(
                                                 "Unsupported unit file flags.");
                 runtime = flags & 1ULL;
                 force = flags & 2ULL;
-        } else if (!set_default) {
+        } else if (!set_default && !streq(method, "RevertUnitFiles")) {
+                if (streq(method, "PresetUnitFilesWithMode")) {
+                        const char *mode;
+                        r = sd_bus_message_read(message, "s", &mode);
+                        if (r < 0)
+                                return r;
+                        if (streq(mode, "enable-only"))
+                                method = "PresetUnitFilesEnable";
+                        else if (streq(mode, "disable-only"))
+                                method = "PresetUnitFilesDisable";
+                        else if (!streq(mode, "full"))
+                                return -EINVAL;
+                }
                 int runtime_int, force_int = 0;
                 r = disable || unmask ? sd_bus_message_read(message, "b", &runtime_int) :
                               sd_bus_message_read(message, "bb", &runtime_int, &force_int);
@@ -542,7 +685,7 @@ static int method_enable_unit_files_generic(
         r = sd_bus_message_new_method_return(message, &reply);
         if (r < 0)
                 goto fail;
-        if ((!disable && !unmask && !set_default && !streq(method, "MaskUnitFiles")) ||
+        if ((!disable && !unmask && !set_default && !STR_IN_SET(method, "MaskUnitFiles", "LinkUnitFiles", "RevertUnitFiles")) ||
             sd_bus_message_is_method_call(message, NULL,
                                                        "DisableUnitFilesWithFlagsAndInstallInfo")) {
                 r = sd_bus_message_append(reply, "b", install_info);
@@ -1010,6 +1153,13 @@ const sd_bus_vtable bus_manager_vtable[] = {
         SD_BUS_METHOD("SetActivationEnvironment", "a{ss}", NULL,
                       method_set_activation_environment, SD_BUS_VTABLE_UNPRIVILEGED),
         SD_BUS_METHOD("GetDefaultTarget", NULL, "s", method_get_default_target, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_METHOD("RefUnit", "s", "", method_ref_unit, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_METHOD("UnrefUnit", "s", "", method_ref_unit, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_METHOD("SetUnitProperties", "sba(sv)", "", method_set_unit_properties, 0),
+        SD_BUS_METHOD("LinkUnitFiles", "asbb", "a(sss)", method_enable_unit_files, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_METHOD("RevertUnitFiles", "as", "a(sss)", method_enable_unit_files, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_METHOD("PresetUnitFiles", "asbb", "ba(sss)", method_enable_unit_files, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_METHOD("PresetUnitFilesWithMode", "assbb", "ba(sss)", method_enable_unit_files, SD_BUS_VTABLE_UNPRIVILEGED),
         SD_BUS_METHOD("MaskUnitFiles", "asbb", "a(sss)", method_enable_unit_files, SD_BUS_VTABLE_UNPRIVILEGED),
         SD_BUS_METHOD("UnmaskUnitFiles", "asb", "a(sss)", method_enable_unit_files, SD_BUS_VTABLE_UNPRIVILEGED),
         SD_BUS_METHOD("ReenableUnitFiles", "asbb", "ba(sss)", method_enable_unit_files, SD_BUS_VTABLE_UNPRIVILEGED),

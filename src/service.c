@@ -536,6 +536,8 @@ int unit_watch_external_pid(Unit *u) {
 void unit_adopt_daemon(Unit *u, pid_t pid) {
         pid_t parent;
 
+        if (!u->same_pgrp && getpgid(pid) == pid)
+                u->main_pgid = pid;
         u->main_pid = u->exec_main_pid = pid;
         u->main_pid_starttime = pid_starttime(pid);
         u->main_pid_external = true;
@@ -676,7 +678,9 @@ void unit_child_exited(Unit *u, pid_t pid, int code, int status) {
 
         if (main) {
                 u->main_pid = 0;
-                u->main_pid_starttime = 0;
+                /* Keep the launcher's birth time until PIDFile= is resolved. */
+                if (!(u->service_kind == SERVICE_FORKING && u->pid_file && u->phase == PHASE_MAIN))
+                        u->main_pid_starttime = 0;
         } else
                 u->control_pid = 0;
         if (pid == u->running_pid)
@@ -810,8 +814,45 @@ void unit_exec_ready(Unit *u, pid_t pid) {
                 (void) unit_arm_timeout(u, timeout);
 }
 
+/* A handoff is limited to a live process in this service's private group.
+ * Release the launcher's event source so it is reaped as an orphan. */
+static void unit_notify_main_pid(Unit *u, const char *value) {
+        pid_t pid;
+        uint64_t ticks;
+
+        if (parse_pid(value, &pid) < 0 || pid <= 1 || pid == u->main_pid ||
+            u->main_pid <= 0 || u->control_pid > 0 || u->same_pgrp || u->main_pgid <= 1 ||
+            !IN_SET(u->phase, PHASE_MAIN, PHASE_IDLE) || getpgid(pid) != u->main_pgid ||
+            pid_is_alive(pid) <= 0)
+                return;
+        ticks = pid_starttime(pid);
+        if (ticks == 0 || (!u->poll_source && unit_watch_external_pid(u) < 0))
+                return;
+        u->child_source = sd_event_source_disable_unref(u->child_source);
+        u->main_child_source = sd_event_source_disable_unref(u->main_child_source);
+        u->exec_source = sd_event_source_disable_unref(u->exec_source);
+        u->exec_fd = safe_close(u->exec_fd);
+        u->main_exec_fd = safe_close(u->main_exec_fd);
+        u->running_pid = 0;
+        u->main_pid = u->exec_main_pid = pid;
+        u->main_pid_starttime = ticks;
+        u->main_pid_external = true;
+        bus_unit_send_change(u);
+}
+
 void unit_notify(Unit *u, const char *key, const char *value) {
-        if (streq(key, "READY") && streq_ptr(value, "1")) {
+        if (streq(key, "MAINPID"))
+                unit_notify_main_pid(u, value);
+        else if (streq(key, "EXTEND_TIMEOUT_USEC")) {
+                usec_t extension, timestamp = now(CLOCK_MONOTONIC);
+
+                if (u->timeout_source && u->phase != PHASE_AUTO_RESTART && u->deadline > timestamp &&
+                    safe_atou64(value, &extension) >= 0 && extension > 0 &&
+                    usec_add(timestamp, extension) > u->deadline &&
+                    usec_add(timestamp, extension) < USEC_INFINITY &&
+                    sd_event_source_set_time(u->timeout_source, timestamp + extension) >= 0)
+                        u->deadline = timestamp + extension;
+        } else if (streq(key, "READY") && streq_ptr(value, "1")) {
                 /* service_notify_message(): READY=1 completes the start
                  * regardless of the sender pid; NotifyAccess= already
                  * authorized it (a systemd-notify helper is not the main

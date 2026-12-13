@@ -20,7 +20,7 @@ fi
 blackbox=(m1-cli m1-specifiers m1-daemon m1-service m2-dbus m3-activation
           m4-user m5-timer-path m6-install m7-socket-boot m8-usability
           m9-transient m10-kill m11-restart m12-jobs-credentials m13-lifecycle m14-review m15-boundaries
-          m16-stress m17-concurrency m18-semantics m19-features m21-transactions)
+          m16-stress m17-concurrency m18-semantics m19-features m21-transactions m22-adoption m23-notify m24-restore m25-conditions m26-directories m27-hooks m28-transient m29-management m30-limits)
 
 run_suite() {
     local image=$1 fixture=$2 test_name output fails=0

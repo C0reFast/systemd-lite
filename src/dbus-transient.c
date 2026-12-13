@@ -256,6 +256,57 @@ static int transient_set_timer(Unit *u, sd_bus_message *message, bool calendar, 
         return r < 0 ? r : 1;
 }
 
+/* bus_append_path_property() and bus_append_socket_property() encode
+ * repeating settings as arrays of (kind, value), cleared by an empty array. */
+static int transient_set_trigger(Unit *u, sd_bus_message *message, bool apply) {
+        bool empty = true;
+        const char *kind, *value;
+        int r;
+
+        r = sd_bus_message_enter_container(message, 'a', "(ss)");
+        if (r <= 0)
+                return r < 0 ? r : -EINVAL;
+        while ((r = sd_bus_message_read(message, "(ss)", &kind, &value)) > 0) {
+                empty = false;
+                if (u->type == UNIT_SOCKET) {
+                        if (!STR_IN_SET(kind, "Stream", "SequentialPacket", "Datagram", "FIFO") ||
+                            isempty(value) || (streq(kind, "FIFO") && !path_is_absolute(value)))
+                                return -EINVAL;
+                        if (!apply)
+                                continue;
+                        SocketListen **tail = &u->listen;
+                        while (*tail)
+                                tail = &(*tail)->next;
+                        *tail = new0(SocketListen, 1);
+                        if (!*tail)
+                                return -ENOMEM;
+                        **tail = (SocketListen) { .kind = strdup(kind), .address = strdup(value), .fd = -EBADF };
+                        if (!(*tail)->kind || !(*tail)->address)
+                                return -ENOMEM;
+                } else {
+                        if (!STR_IN_SET(kind, "PathExists", "PathExistsGlob", "PathChanged",
+                                        "PathModified", "DirectoryNotEmpty") || !path_is_absolute(value))
+                                return -EINVAL;
+                        if (!apply)
+                                continue;
+                        PathSpec *p = new0(PathSpec, 1);
+                        if (!p)
+                                return -ENOMEM;
+                        *p = (PathSpec) { .kind = strdup(kind), .path = strdup(value), .next = u->paths };
+                        u->paths = p;
+                        if (!p->kind || !p->path)
+                                return -ENOMEM;
+                }
+        }
+        if (r < 0)
+                return r;
+        if (apply && empty) {
+                u->listen = socket_listen_free(u->listen);
+                u->paths = path_spec_free(u->paths);
+        }
+        return sd_bus_message_exit_container(message);
+}
+
 /* One (sv) entry. Returns 1 when handled, 0 for an unknown property,
  * negative on error. apply=false only validates/consumes the value. */
 static int transient_set_property(
@@ -274,6 +325,27 @@ static int transient_set_property(
         ServiceKind kind;
         int r;
 
+        if ((u->type == UNIT_SOCKET && streq(name, "Listen")) ||
+            (u->type == UNIT_PATH && streq(name, "Paths")))
+                return transient_set_trigger(u, message, apply);
+        if ((u->type == UNIT_SOCKET && STR_IN_SET(name, "Accept", "RemoveOnStop")) ||
+            (u->type == UNIT_PATH && streq(name, "MakeDirectory")) ||
+            (u->type == UNIT_TIMER && streq(name, "FixedRandomDelay"))) {
+                r = sd_bus_message_read(message, "b", &b);
+                if (r <= 0)
+                        return r;
+                if (apply) {
+                        if (streq(name, "Accept"))
+                                u->accept = b;
+                        else if (streq(name, "MakeDirectory"))
+                                u->path_make_directory = b;
+                        else if (streq(name, "RemoveOnStop"))
+                                u->remove_on_stop = b;
+                        else
+                                u->fixed_random_delay = b;
+                }
+                return 1;
+        }
         if (u->type == UNIT_TIMER) {
                 if (STR_IN_SET(name, "TimersMonotonic", "TimersCalendar"))
                         return transient_set_timer(u, message, streq(name, "TimersCalendar"), apply);
@@ -972,8 +1044,11 @@ int method_start_transient_unit(sd_bus_message *message, void *userdata, sd_bus_
                 }
         }
         for (size_t i = 0; i < n; i++) {
-                /* The timer activates its auxiliary service only when due. */
-                if (i > 0 && streq_ptr(pending[0].unit->timer_unit, pending[i].unit->name))
+                /* Only activate the auxiliary service when the trigger fires. */
+                Unit *trigger = pending[0].unit;
+                if (i > 0 && (streq_ptr(trigger->timer_unit, pending[i].unit->name) ||
+                              streq_ptr(trigger->socket_service, pending[i].unit->name) ||
+                              streq_ptr(trigger->path_unit, pending[i].unit->name)))
                         continue;
                 pending[i].job = job_new(m, pending[i].unit, JOB_START);
                 if (!pending[i].job) {

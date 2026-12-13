@@ -268,7 +268,6 @@ static sd_bus* bus_context_sender_bus(Manager *m, sd_bus_message *message) {
 typedef struct UnitRef {
         Unit *unit;
         sd_bus *bus;                 /* direct connection, or NULL for a bus name */
-        char *name;
         unsigned n;
         struct UnitRef *next;
 } UnitRef;
@@ -292,7 +291,6 @@ static void unit_ref_drop(UnitRef *r) {
                         peer_watch_free(dead);
                         break;
                 }
-        free(r->name);
         free(r);
 }
 
@@ -319,7 +317,6 @@ static int unit_refs_ensure_track(Unit *u) {
 
 int bus_unit_add_ref(Unit *u, sd_bus_message *message) {
         sd_bus *bus = bus_context_sender_bus(u->manager, message);
-        const char *sender = sd_bus_message_get_sender(message);
         int r;
 
         if (!bus)
@@ -333,8 +330,6 @@ int bus_unit_add_ref(Unit *u, sd_bus_message *message) {
                         return -ENOTCONN;
                 return sd_bus_track_add_sender(u->refs, message);
         }
-        if (!sender)
-                return -EINVAL;
         for (UnitRef *q = u->manager->bus ? u->manager->bus->unit_refs : NULL; q; q = q->next)
                 if (q->unit == u && q->bus == bus) {
                         q->n++;
@@ -343,14 +338,9 @@ int bus_unit_add_ref(Unit *u, sd_bus_message *message) {
         UnitRef *r2 = new0(UnitRef, 1);
         if (!r2)
                 return -ENOMEM;
-        *r2 = (UnitRef) { .unit = u, .bus = bus, .name = strdup(sender), .n = 1 };
-        if (!r2->name) {
-                free(r2);
-                return -ENOMEM;
-        }
+        *r2 = (UnitRef) { .unit = u, .bus = bus, .n = 1 };
         r = bus_context_watch_peer(u->manager, bus, unit_ref_peer_gone, r2);
         if (r < 0) {
-                free(r2->name);
                 free(r2);
                 return r;
         }
@@ -730,7 +720,9 @@ void bus_emit_all(
                 (void) sd_bus_emit_signalv(bus, path, interface, member, types, ap);
                 va_end(ap);
         }
-        if (c->api_bus) {
+        /* watch_bind can wait indefinitely. No subscriber can observe these
+         * signals until the public bus is connected, so never queue them. */
+        if (c->api_bus && sd_bus_is_ready(c->api_bus) > 0) {
                 va_list ap;
                 va_start(ap, types);
                 (void) sd_bus_emit_signalv(c->api_bus, path, interface, member, types, ap);
@@ -748,7 +740,7 @@ void bus_unit_send_change(Unit *u) {
          * unit signals when somebody subscribed or when the unit itself is
          * referenced by a bus client (systemd-run --wait, dbus-broker's
          * activation watch); neither calls Subscribe(). */
-        bool api = c->api_bus &&
+        bool api = c->api_bus && sd_bus_is_ready(c->api_bus) > 0 &&
                    ((c->subscribed && sd_bus_track_count(c->subscribed) > 0) ||
                     bus_unit_ref_count(u) > 0);
 
@@ -805,7 +797,7 @@ void bus_unit_removed(Unit *u) {
         if (c) {
                 for (size_t i = 0; (bus = next_signal_peer(c, &i)); )
                         (void) sd_bus_emit_object_removed(bus, u->bus_path);
-                if (c->api_bus)
+                if (c->api_bus && sd_bus_is_ready(c->api_bus) > 0)
                         (void) sd_bus_emit_object_removed(c->api_bus, u->bus_path);
         }
         bus_emit_all(u->manager, "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager",

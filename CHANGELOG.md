@@ -4,6 +4,15 @@
 
 ## 未发布 · 2026-12-13
 
+### M22～M31 服务监督、激活和稳定性
+
+- **升级注意**　PIDFile 必须是普通文件，末端符号链接、组或其他用户可写的文件会被拒绝。接管时检查属主、进程归属和启动时间。管理器忽略 boot ID 缺失或不匹配的快照。
+- M22～M24 支持私有进程组内的 MAINPID 交接、EXTEND_TIMEOUT_USEC 和 ReloadSignal。恢复退出状态、单调时间戳及活动 path、timer，在 daemon-reload 时重算仍在排队的启动依赖。
+- M25～M27 增加文件条件和断言、实例反转义、多层 RuntimeDirectory、系统模式的 StateDirectory、CacheDirectory、LogsDirectory，以及 OnSuccess、处理器作业模式和 StopWhenUnneeded。原先被忽略的条件和断言现在会影响启动结果。
+- M28～M30 支持 systemd-run 创建瞬态 path 和 socket、按名称引用单元、link、preset、有限的 set-property 和 revert，增加连接总量及来源限制、可配置的事件源限流和 FixedRandomDelay。具体范围见[兼容性契约](docs/COMPATIBILITY.md)。
+- [M31 压力测试](tests/m31-soak.sh) 暴露了公共总线尚未连接时积压作业信号的问题。现在就绪后才发送。新增 200 实例循环启停、随机异常退出恢复、重载、残留进程与资源检查。CI 跑 30 轮，独立测试默认 100 轮。
+- 五个镜像合计 160 组黑盒检查通过，另通过静态链接、PID 1、发行版总线、非特权用户和客户端矩阵。Debian 13 完成 100 轮、20,000 次实例启停。
+
 ### M21 作业替换与重启预检
 
 - D-Bus 替换作业前检查新请求。缺少必需依赖时保留原作业。重启前检查所有待重启成员，发现依赖缺失、相互冲突或排序环时保留运行中的服务。

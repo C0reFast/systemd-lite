@@ -14,6 +14,7 @@
 #include "sd-daemon.h"
 
 #include "alloc-util.h"
+#include "chase.h"
 #include "env-file.h"
 #include "env-util.h"
 #include "extract-word.h"
@@ -37,59 +38,101 @@ static int unit_exec_ready_handler(sd_event_source *s _unused_, int fd, uint32_t
 
 /* --- process supervision -------------------------------------------------- */
 
+typedef struct DirectoryList {
+        const char *root, *variable;
+        char **names;
+        mode_t mode;
+} DirectoryList;
+
+#define UNIT_DIRECTORIES(u) ((DirectoryList[]) {                                                \
+        { (u)->manager->runtime_root, "RUNTIME_DIRECTORY", (u)->runtime_directories, (u)->runtime_directory_mode }, \
+        { "/var/lib", "STATE_DIRECTORY", (u)->state_directories, (u)->state_directory_mode },     \
+        { "/var/cache", "CACHE_DIRECTORY", (u)->cache_directories, (u)->cache_directory_mode },    \
+        { "/var/log", "LOGS_DIRECTORY", (u)->logs_directories, (u)->logs_directory_mode },        \
+        {} })
+
+static int prepare_directory(Unit *u, DirectoryList *list, const char *name, uid_t uid, gid_t gid) {
+        _cleanup_strv_free_ char **components = NULL;
+        _cleanup_free_ char *path = NULL;
+        _cleanup_close_ int parent = -EBADF;
+
+        if (!path_is_normalized(name) || path_is_absolute(name) || strchr(name, ':'))
+                return -EINVAL;
+        components = strv_split(name, "/");
+        path = strdup(list->root);
+        if (!components || !path)
+                return -ENOMEM;
+        if (strv_isempty(components))
+                return -EINVAL;
+        parent = open(path, O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+        if (parent < 0)
+                return -errno;
+        STRV_FOREACH(part, components) {
+                if (!filename_is_valid(*part))
+                        return -EINVAL;
+                if (!path_extend(&path, *part))
+                        return -ENOMEM;
+                if (mkdirat(parent, *part, part[1] ? 0755 : 0700) == 0) {
+                        if (list->names == u->runtime_directories && strv_prepend(&u->created_directories, path) < 0) {
+                                (void) unlinkat(parent, *part, AT_REMOVEDIR);
+                                return -ENOMEM;
+                        }
+                } else if (errno != EEXIST)
+                        return -errno;
+                int fd = openat(parent, *part, O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+                if (fd < 0)
+                        return -errno;
+                safe_close(parent);
+                parent = fd;
+        }
+        if (fchown(parent, uid, gid) < 0 || fchmod(parent, list->mode) < 0)
+                return -errno;
+        return 0;
+}
+
 int unit_prepare_directories(Unit *u) {
         _cleanup_free_ struct passwd *pw = NULL;
         _cleanup_free_ struct group *gr = NULL;
 
-        if (strv_isempty(u->runtime_directories))
+        if (strv_isempty(u->runtime_directories) && strv_isempty(u->state_directories) &&
+            strv_isempty(u->cache_directories) && strv_isempty(u->logs_directories))
                 return 0;
         if ((u->user && lite_getpwnam(u->user, &pw) < 0) ||
             (u->group && lite_getgrnam(u->group, &gr) < 0))
                 return -ESRCH;
 
-        STRV_FOREACH(name, u->runtime_directories) {
-                _cleanup_free_ char *path = NULL;
-                _cleanup_close_ int fd = -EBADF;
-
-                if (!filename_is_valid(*name))
-                        return -EINVAL;
-                path = path_join(u->manager->runtime_root, *name);
-                if (!path)
-                        return -ENOMEM;
-                if (mkdir(path, 0700) == 0) {
-                        if (strv_extend(&u->created_directories, path) < 0) {
-                                (void) rmdir(path);
-                                return -ENOMEM;
-                        }
-                } else if (errno != EEXIST)
-                        return -errno;
-                fd = open(path, O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
-                if (fd < 0)
-                        return -errno;
-                if (fchown(fd, pw ? pw->pw_uid : geteuid(), gr ? gr->gr_gid : pw ? pw->pw_gid : getegid()) < 0 ||
-                    fchmod(fd, u->runtime_directory_mode) < 0)
-                        return -errno;
-        }
+        for (DirectoryList *list = UNIT_DIRECTORIES(u); list->root; list++)
+                STRV_FOREACH(name, list->names) {
+                        int r = prepare_directory(u, list, *name, pw ? pw->pw_uid : geteuid(),
+                                                  gr ? gr->gr_gid : pw ? pw->pw_gid : getegid());
+                        if (r < 0)
+                                return r;
+                }
         return 0;
 }
 
 void unit_release_directories(Unit *u) {
-        STRV_FOREACH(path, u->created_directories)
-                if (rmdir(*path) < 0 && !IN_SET(errno, ENOENT, ENOTEMPTY))
+        STRV_FOREACH(path, u->created_directories) {
+                _cleanup_free_ char *name = NULL;
+                _cleanup_close_ int parent = chase_and_open_parent(*path, NULL, CHASE_PROHIBIT_SYMLINKS, &name);
+                if (parent >= 0 && unlinkat(parent, name, AT_REMOVEDIR) < 0 && !IN_SET(errno, ENOENT, ENOTEMPTY))
                         log_warning_errno(errno, "%s: cannot remove %s: %m", u->name, *path);
+        }
         u->created_directories = strv_free(u->created_directories);
 }
 
 static int unit_build_environment(Unit *u, char ***ret) {
         _cleanup_strv_free_ char **env = NULL;
 
-        if (!strv_isempty(u->runtime_directories)) {
+        for (DirectoryList *list = UNIT_DIRECTORIES(u); list->root; list++) {
                 _cleanup_strv_free_ char **paths = NULL;
-                STRV_FOREACH(name, u->runtime_directories)
-                        if (strv_extendf(&paths, "%s/%s", u->manager->runtime_root, *name) < 0)
+                if (strv_isempty(list->names))
+                        continue;
+                STRV_FOREACH(name, list->names)
+                        if (strv_extendf(&paths, "%s/%s", list->root, *name) < 0)
                                 return -ENOMEM;
                 _cleanup_free_ char *joined = strv_join(paths, ":");
-                if (!joined || strv_env_assign(&env, "RUNTIME_DIRECTORY", joined) < 0)
+                if (!joined || strv_env_assign(&env, list->variable, joined) < 0)
                         return -ENOMEM;
         }
         STRV_FOREACH(name, u->pass_environment) {

@@ -24,23 +24,49 @@
 - `SuccessExitStatus=` 允许附加的成功退出码或信号。
   `RestartPreventExitStatus=` 优先于 `RestartForceExitStatus=` 和一般重启策略。
   unit 文件接受数字、退出状态名和信号名，瞬态服务接受 `(aiai)`。
-- `Type=notify-reload` 未配置 `ExecReload=` 时发送 SIGHUP，要求服务以
+- `Type=notify-reload` 未配置 `ExecReload=` 时发送 `ReloadSignal=` 指定的信号（默认 SIGHUP），要求服务以
   `RELOADING=1` 和本次请求之后的 `MONOTONIC_USEC=` 确认，再以 `READY=1`
   完成重载。超时使重载失败，主服务继续运行。
 - `StandardOutput=` 与 `StandardError=` 支持 `file:`、`append:`、`truncate:`
-  绝对路径及 `null`。`RuntimeDirectory=` 支持多个单层目录，按服务身份与
+  绝对路径及 `null`。`RuntimeDirectory=` 支持多个多层相对目录，按服务身份与
   `RuntimeDirectoryMode=` 建立，注入 `RUNTIME_DIRECTORY`，停止时移除本次新建的空目录。
 - `ListenFIFO=` 可激活服务。`SocketUser=` 和 `SocketGroup=` 设置文件系统端点属主。
   流式 socket 的 `Accept=yes` 为每条连接分配递增编号并启动对应模板实例。
   实例可通过 fd 3 或 `StandardInput=socket`、`StandardOutput=socket` 访问连接。
 - `RandomizedDelaySec=` 对每次调度的下次到期时间增加范围内的随机延迟。
 
+## 进程交接、恢复与运行目录
+
+- [M22](../tests/m22-adoption.sh) 用文件描述符检查 PIDFile 并读取同一文件。
+  只接受普通文件。拒绝组或其他人可写的文件和末端符号链接。候选进程不能
+  早于启动器，不能已经属于其他服务。独立会话允许管理器收养的子进程。
+- [M23](../tests/m23-notify.sh) 按数据报检查 NotifyAccess。MAINPID 限于本服务
+  独立进程组内的存活进程。EXTEND_TIMEOUT_USEC 只延长尚未到期的有限期限，
+  不缩短现有等待，不修改自动重试时间。
+- [M24](../tests/m24-restore.sh) 仅恢复相同 boot ID 的快照。接管存活主进程
+  还要求启动时间匹配。保留退出状态、主要单调时间戳和定时器基准，重建活动
+  path 和 timer 监听。daemon-reload 为仍在排队的 start 请求重算依赖。
+- [M25](../tests/m25-conditions.sh) 支持 Condition 和 Assert 前缀下的 PathExists、
+  PathExistsGlob、PathIsDirectory、PathIsSymbolicLink、FileNotEmpty、FileIsExecutable。
+  条件不满足则跳过，断言不满足则启动作业失败。支持 `%I` 反转义和类型级 drop-in。
+- [M26](../tests/m26-directories.sh) 系统模式下 StateDirectory、CacheDirectory、
+  LogsDirectory 分别以 /var/lib、/var/cache、/var/log 为根目录，提供对应的
+  Mode 配置和 STATE_DIRECTORY、CACHE_DIRECTORY、LOGS_DIRECTORY 环境变量。
+  停止服务保留以上三类目录。RuntimeDirectory 仅逆序删除当次新建的空目录。
+- [M27](../tests/m27-hooks.sh) 支持 OnSuccess、OnFailure 及各自的 JobMode，
+  包括 replace、fail、replace-irreversibly、ignore-requirements 和 ignore-dependencies。
+  StopWhenUnneeded 在最后一个活跃或等待启动的使用方退出后停止服务。
+- [M30](../tests/m30-limits.sh) Accept=yes 支持 MaxConnections 与
+  MaxConnectionsPerSource，来源为 IP 地址或 Unix 对端 UID。socket 和 path
+  的事件源支持 TriggerLimitIntervalSec 和 TriggerLimitBurst。FixedRandomDelay
+  用机器 ID 和单元名生成固定延迟。机器 ID 不可用时使用全零密钥。
+
 ## 范围
 
 支持的 unit 类型为 service、target、socket、timer、path。服务覆盖
 simple、exec、forking、notify、notify-reload、dbus、oneshot 执行方式；有序的 start/stop 钩子；
 重启策略；start/stop 超时；环境变量；工作目录。依赖覆盖 After、Before、
-Requires、Requisite、BindsTo、PartOf、Wants、Conflicts、OnFailure。
+Requires、Requisite、BindsTo、PartOf、Wants、Conflicts、OnFailure、OnSuccess。
 
 `Requires=` 会将依赖拉入启动事务。依赖无法加载，或依赖按排序关系
 先启动且启动失败时，本 unit 的启动 job 以 `dependency` 结束。
@@ -52,7 +78,7 @@ cgroup、命名空间、挂载、设备管理、网络配置、主机时钟/主�
 
 说明符与环境变量展开遵循 systemd.exec(5)/systemd.service(5)：
 `Environment=`、`WorkingDirectory=`、Exec* 命令行及依赖名、`Sockets=`、
-`Listen*=` 及 [Path] 的监视路径在加载时展开 `%` 说明符（支持 `%n %p %N %i %j %t %h %U %G`，
+`Listen*=` 及 [Path] 的监视路径在加载时展开 `%` 说明符（支持 `%n %p %N %i %I %j %t %h %U %G %S %C %L`，
 `%%` 转义为 `%`）；无法解析的说明符按设置项警告并忽略。`Environment=` 与
 `EnvironmentFile=` 中的 `$VAR` 保持字面量，`$VAR`/`${VAR}` 展开只发生在
 Exec* 命令行参数上；可执行路径的 `:` 前缀禁用整条命令行的变量展开，
@@ -168,7 +194,9 @@ GAPS.md，对齐后从该清单移除并在此增补。
 `/org/freedesktop/systemd1`，接口为
 `org.freedesktop.systemd1.Manager`。最小方法集合：
 
-- GetUnit、LoadUnit
+- GetUnit、LoadUnit、RefUnit、UnrefUnit
+- LinkUnitFiles、PresetUnitFiles、PresetUnitFilesWithMode、RevertUnitFiles
+- SetUnitProperties（文件服务的 RestartUSec、TimeoutStartUSec、TimeoutStopUSec）
 - StartUnit、StopUnit、RestartUnit、ReloadUnit、TryRestartUnit
 - KillUnit（含 Unit 对象上的 `Kill`）
 - StartTransientUnit
@@ -184,6 +212,11 @@ enable/disable 在 unit 搜索路径中管理 `[Install]` 的
 `WantedBy=`/`RequiredBy=`/`Also=`/`DefaultInstance=` 符号链接，支持
 `--runtime`（flags 第 0 位），并拒绝 SO_PEERCRED/总线发送者 UID 既非
 管理器 UID 也非 root 的调用方。
+
+[M29](../tests/m29-management.sh) 的 set-property 使用专用
+`90-systemd-lite-properties.conf` 保存修改的键。revert 只删除带有管理器标记的该文件。
+preset 在各 unit 搜索路径加 `-preset` 后缀的目录中读取 .preset 文件，按首条匹配的
+enable、disable 或 ignore 规则处理指定名称，未匹配时启用。
 
 未实现的方法返回 `org.freedesktop.DBus.Error.UnknownMethod`。客户端
 兼容性必须来自该协议行为，而不是检查客户端的 Version 字符串。
@@ -242,7 +275,8 @@ masked 名为 `UnitMasked`。属性两遍处理：先校验（`sd_bus_message_re
 再应用，未知属性为 `PropertyReadOnly`（"Cannot set property X, or
 unknown property."），非法值（如 `Type=bogus`）为 `InvalidArgs`；
 service 缺 `ExecStart` 为 `BadUnitSetting`。aux 列表中的 unit 一并创建
-并入队 start job。定时器对应的辅助 service 仅在到期时启动。
+并入队 start job。timer、path 和 socket 对应的辅助 service 只在触发时启动。
+瞬态 path 接受 `Paths`，socket 接受 `Listen`，类型均为 `a(ss)`。
 
 已实现的 service 属性：`Description`、依赖（`Requires/Wants/...`）、
 `CollectMode`（`inactive`/`inactive-or-failed`）、`AddRef`、`Type`、

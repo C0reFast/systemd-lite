@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/net.h>
@@ -154,8 +155,8 @@ int socket_open_fds(Unit *u, Unit *adopted) {
                 /* Upstream socket_watch_fds(): bound level-triggered polling
                  * so a service that has not drained its queue yet cannot
                  * monopolize the event loop. Accept=no defaults: 15/2s. */
-                (void) sd_event_source_set_ratelimit(s->source, 2 * USEC_PER_SEC,
-                                                     u->accept ? 150 : 15);
+                if (u->trigger_interval > 0 && u->trigger_burst > 0)
+                        (void) sd_event_source_set_ratelimit(s->source, u->trigger_interval, u->trigger_burst);
         }
         return 0;
 }
@@ -230,6 +231,41 @@ static Unit* socket_service_unit(Unit *u) {
         return u->activated_service;
 }
 
+static unsigned count_connections(Unit *u, const char *source) {
+        unsigned count = 0;
+
+        for (Unit *other = u->manager->units; other; other = other->next)
+                if (streq_ptr(other->connection_socket, u->name) &&
+                    (!source || streq_ptr(other->connection_source, source)) &&
+                    (other->job || !IN_SET(other->active_state, UNIT_INACTIVE, UNIT_FAILED)))
+                        count++;
+        return count;
+}
+
+unsigned socket_connection_count(Unit *u) {
+        return count_connections(u, NULL);
+}
+
+static int connection_source(int fd, char buf[static INET6_ADDRSTRLEN]) {
+        union sockaddr_union sa;
+        socklen_t len = sizeof sa;
+        struct ucred cred;
+
+        if (getpeername(fd, &sa.sa, &len) < 0)
+                return -errno;
+        if (sa.sa.sa_family == AF_UNIX) {
+                int r = getpeercred(fd, &cred);
+                if (r < 0)
+                        return r;
+                snprintf(buf, INET6_ADDRSTRLEN, "uid:" UID_FMT, cred.uid);
+                return 0;
+        }
+        if (!IN_SET(sa.sa.sa_family, AF_INET, AF_INET6))
+                return -EAFNOSUPPORT;
+        const void *addr = sa.sa.sa_family == AF_INET ? (void*) &sa.in.sin_addr : (void*) &sa.in6.sin6_addr;
+        return inet_ntop(sa.sa.sa_family, addr, buf, INET6_ADDRSTRLEN) ? 0 : -errno;
+}
+
 static int socket_dispatch_io(
                 sd_event_source *s _unused_,
                 int fd _unused_,
@@ -252,6 +288,14 @@ static int socket_dispatch_io(
 
                 if (connection < 0)
                         return 0;
+                char source[INET6_ADDRSTRLEN];
+                if (connection_source(connection, source) < 0 ||
+                    socket_connection_count(u) >= u->max_connections ||
+                    (u->max_connections_per_source > 0 &&
+                     count_connections(u, source) >= u->max_connections_per_source)) {
+                        u->n_refused++;
+                        return 0;
+                }
                 xsprintf(id, "%" PRIu64, ++u->manager->next_connection_id);
                 if (unit_name_replace_instance(u->socket_service, id, &name) < 0)
                         return 0;
@@ -259,7 +303,11 @@ static int socket_dispatch_io(
                 if (!service || service->load_state != UNIT_LOADED || service->job ||
                     service->active_state != UNIT_INACTIVE)
                         return 0;
+                if (free_and_strdup(&service->connection_socket, u->name) < 0 ||
+                    free_and_strdup(&service->connection_source, source) < 0)
+                        return -ENOMEM;
                 service->connection_instance = true;
+                u->n_accepted++;
                 service->connection_fd = TAKE_FD(connection);
                 j = manager_enqueue_job(u->manager, service, JOB_START);
                 if (!j)

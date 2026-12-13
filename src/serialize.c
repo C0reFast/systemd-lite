@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include "alloc-util.h"
+#include "chase.h"
 #include "dirent-util.h"
 #include "env-file.h"
 #include "env-util.h"
@@ -69,6 +70,9 @@ int unit_save_state(Unit *u) {
                      "control_pid=" PID_FMT "\ncontrol_starttime=%" PRIu64 "\n"
                      "start_ts=%" PRIu64 "\nexit_ts=%" PRIu64 "\n"
                      "active_ts=%" PRIu64 "\ninactive_ts=%" PRIu64 "\n"
+                     "activated=%" PRIu64 "\ntrigger_real=%" PRIu64 "\ntrigger_mono=%" PRIu64 "\n"
+                     "code=%d\nexit_status=%d\nstart_mono=%" PRIu64 "\nexit_mono=%" PRIu64 "\n"
+                     "active_mono=%" PRIu64 "\ninactive_mono=%" PRIu64 "\n"
                      "n_restarts=%u\nstatus=%s\n",
                      sd_id128_get_boot(&boot) >= 0 ? SD_ID128_TO_STRING(boot) : "",
                      SD_ID128_TO_STRING(u->invocation_id),
@@ -80,6 +84,9 @@ int unit_save_state(Unit *u) {
                      u->control_pid, u->control_starttime,
                      u->start_timestamp, u->exit_timestamp,
                      u->active_enter.realtime, u->inactive_enter.realtime,
+                     u->activated_monotonic, u->last_trigger_real, u->last_trigger_monotonic,
+                     u->exit_code, u->exit_status, u->start_timestamp_monotonic, u->exit_timestamp_monotonic,
+                     u->active_enter.monotonic, u->inactive_enter.monotonic,
                      u->n_restarts,
                      u->status_text ?: "") < 0)
                 return -ENOMEM;
@@ -87,6 +94,46 @@ int unit_save_state(Unit *u) {
         if (r < 0)
                 return r;
         return 0;
+}
+
+/* Inspect the same inode we read. Opening a FIFO or device here must never
+ * block the manager while the launcher is writing its PID file. */
+static pid_t read_daemon_pid(Unit *u) {
+        _cleanup_close_ int node = -EBADF, fd = -EBADF;
+        _cleanup_fclose_ FILE *f = NULL;
+        _cleanup_free_ char *line = NULL;
+        struct stat st;
+        pid_t pid, parent;
+
+        if (chase(u->pid_file, NULL, CHASE_SAFE|CHASE_NOFOLLOW, NULL, &node) < 0 ||
+            fstat(node, &st) < 0 || !S_ISREG(st.st_mode) || (st.st_mode & 0022))
+                return 0;
+        fd = fd_reopen(node, O_RDONLY|O_CLOEXEC|O_NONBLOCK|O_NOCTTY);
+        if (fd < 0 || take_fdopen_unlocked(&fd, "r", &f) < 0 ||
+            read_line(f, 64, &line) <= 0 || parse_pid(line, &pid) < 0 ||
+            pid <= 1 || pid == getpid_cached() || pid_is_alive(pid) <= 0)
+                return 0;
+        for (Unit *other = u->manager->units; other; other = other->next)
+                if (pid == other->main_pid || pid == other->control_pid || pid == other->running_pid)
+                        return 0;
+
+        if (st.st_uid != geteuid()) {
+                char path[DECIMAL_STR_MAX(pid_t) + 16];
+                struct stat process;
+
+                snprintf(path, sizeof path, "/proc/" PID_FMT, pid);
+                if (stat(path, &process) < 0 || process.st_uid != st.st_uid)
+                        return 0;
+        }
+        if (u->main_pid_starttime == 0 || pid_starttime(pid) < u->main_pid_starttime)
+                return 0;
+        if (!u->same_pgrp && u->main_pgid > 1 && getpgid(pid) == u->main_pgid)
+                return pid;
+
+        /* A new session (e.g. postgres) no longer shares the launcher's
+         * group. Require adoption by this manager and the checks above. */
+        return get_process_ppid(pid, &parent) >= 0 && parent == getpid_cached() &&
+               (st.st_uid == geteuid() || getsid(pid) == pid) ? pid : 0;
 }
 
 int unit_poll_handler(sd_event_source *s, uint64_t usec _unused_, void *userdata) {
@@ -110,7 +157,6 @@ int unit_poll_handler(sd_event_source *s, uint64_t usec _unused_, void *userdata
                 return 0;
         }
         if (u->phase == PHASE_MAIN && u->main_pid <= 0) {
-                _cleanup_free_ char *line = NULL;
                 pid_t pid;
 
                 if (!u->pid_file) {
@@ -118,8 +164,8 @@ int unit_poll_handler(sd_event_source *s, uint64_t usec _unused_, void *userdata
                         unit_stop_settle(u, false);
                         return 0;
                 }
-                if (read_one_line_file(u->pid_file, &line) >= 0 &&
-                    parse_pid(line, &pid) >= 0 && pid > 1 && pid != getpid_cached() && pid_is_alive(pid) > 0) {
+                pid = read_daemon_pid(u);
+                if (pid > 0) {
                         unit_adopt_daemon(u, pid);
                         if (!u->poll_source)
                                 return 0;
@@ -152,6 +198,8 @@ int unit_poll_handler(sd_event_source *s, uint64_t usec _unused_, void *userdata
         if (u->control_pid > 0)
                 return 0;
         u->timeout_source = sd_event_source_disable_unref(u->timeout_source);
+        if (u->phase == PHASE_STOPPING && IN_SET(u->kill_mode, KILL_CONTROL_GROUP, KILL_MIXED) && u->send_sigkill)
+                (void) unit_kill_group(u, u->final_kill_signal, NULL);
         if (u->phase == PHASE_STOPPING)
                 unit_stop_settle(u, streq_ptr(u->result, "success"));
         else if (u->phase == PHASE_IDLE && (!u->remain_after_exit || !streq_ptr(u->result, "success")))
@@ -168,10 +216,14 @@ int unit_poll_handler(sd_event_source *s, uint64_t usec _unused_, void *userdata
 static void unit_deserialize_state(Unit *u, const char *content) {
         pid_t saved_pid = 0;
         sd_id128_t boot;
-        bool same_boot = false;
 
         /* First pass: the starttime must be known before the pid can be
          * validated, regardless of the line order in the file. */
+        const char *id = find_line_startswith(content, "boot=");
+        if (!id || sd_id128_get_boot(&boot) < 0 ||
+            !startswith(id, SD_ID128_TO_STRING(boot)) || id[32] != '\n')
+                return;
+
         for (const char *p = content;;) {
                 _cleanup_free_ char *line = NULL;
                 char *eq;
@@ -184,9 +236,7 @@ static void unit_deserialize_state(Unit *u, const char *content) {
                 if (!eq)
                         continue;
                 *eq++ = 0;
-                if (streq(line, "boot"))
-                        same_boot = sd_id128_get_boot(&boot) >= 0 && streq(eq, SD_ID128_TO_STRING(boot));
-                else if (streq(line, "main_starttime"))
+                if (streq(line, "main_starttime"))
                         (void) safe_atou64(eq, &u->main_pid_starttime);
                 else if (streq(line, "control_pid"))
                         (void) parse_pid(eq, &u->control_pid);
@@ -222,10 +272,13 @@ static void unit_deserialize_state(Unit *u, const char *content) {
                 else if (streq(line, "result"))
                         (void) free_and_strdup(&u->result, eq);
                 else if (streq(line, "main_pid")) {
-                        if (saved_pid > 0 && kill(saved_pid, 0) >= 0 &&
+                        if (saved_pid > 1 && saved_pid != getpid_cached() && u->main_pid_starttime > 0 &&
+                            pid_is_alive(saved_pid) > 0 &&
                             pid_starttime_matches(saved_pid, u->main_pid_starttime)) {
                                 u->main_pid = u->exec_main_pid = saved_pid;
                                 u->main_pid_external = true;
+                                if (!u->same_pgrp && getpgid(saved_pid) == saved_pid)
+                                        u->main_pgid = saved_pid;
                         }
                 } else if (streq(line, "start_ts"))
                         (void) safe_atou64(eq, &u->start_timestamp);
@@ -235,14 +288,28 @@ static void unit_deserialize_state(Unit *u, const char *content) {
                         (void) safe_atou64(eq, &u->active_enter.realtime);
                 else if (streq(line, "inactive_ts"))
                         (void) safe_atou64(eq, &u->inactive_enter.realtime);
+                else if (streq(line, "activated"))
+                        (void) safe_atou64(eq, &u->activated_monotonic);
+                else if (streq(line, "trigger_real"))
+                        (void) safe_atou64(eq, &u->last_trigger_real);
+                else if (streq(line, "trigger_mono"))
+                        (void) safe_atou64(eq, &u->last_trigger_monotonic);
+                else if (streq(line, "code"))
+                        (void) safe_atoi(eq, &u->exit_code);
+                else if (streq(line, "exit_status"))
+                        (void) safe_atoi(eq, &u->exit_status);
+                else if (streq(line, "start_mono"))
+                        (void) safe_atou64(eq, &u->start_timestamp_monotonic);
+                else if (streq(line, "exit_mono"))
+                        (void) safe_atou64(eq, &u->exit_timestamp_monotonic);
+                else if (streq(line, "active_mono"))
+                        (void) safe_atou64(eq, &u->active_enter.monotonic);
+                else if (streq(line, "inactive_mono"))
+                        (void) safe_atou64(eq, &u->inactive_enter.monotonic);
                 else if (streq(line, "n_restarts"))
                         (void) safe_atou(eq, &u->n_restarts);
                 else if (streq(line, "status") && !isempty(eq))
                         (void) free_and_strdup(&u->status_text, eq);
-        }
-        if (!same_boot && streq_ptr(u->substate, "exited") && u->main_pid <= 0) {
-                u->active_state = UNIT_INACTIVE;
-                (void) free_and_strdup(&u->substate, "dead");
         }
 }
 
@@ -412,11 +479,19 @@ int manager_coldplug(Manager *m) {
                         }
                         break;
                 }
+                case UNIT_TIMER:
+                        if (u->active_state == UNIT_ACTIVE &&
+                            (timer_setup_persistent(u) < 0 || timer_arm(u) < 0))
+                                unit_mark_failed(u, "resources");
+                        break;
+                case UNIT_PATH:
+                        if (u->active_state == UNIT_ACTIVE) {
+                                if (path_arm(u) < 0)
+                                        unit_mark_failed(u, "resources");
+                                break;
+                        }
+                        _fallthrough_;
                 default:
-                        /* Targets are re-established by the default-target
-                         * start transaction; timer/path stamps and inotify
-                         * watches do not survive a restart. Reset so the
-                         * start job runs again. */
                         u->active_state = UNIT_INACTIVE;
                         (void) free_and_strdup(&u->substate, "dead");
                         break;

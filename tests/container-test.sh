@@ -13,4 +13,5 @@ test_name=${2:?}
 source "$tests_dir/container-lib.sh"
 image=$(sl_ctr_image "${3:-${SL_TEST_IMAGE:-almalinux:10}}")
 exec "${SL_CTR[@]}" --rm --pull=never --network=none -e SL_TEST_CONTAINER=1 \
+    -e SL_SOAK_ROUNDS -e SL_SOAK_SECONDS \
     -v "$binary:/sl:ro" -v "$tests_dir:/tests:ro" "$image" bash "/tests/$test_name.sh" /sl

@@ -252,6 +252,16 @@ Apache 的启动器退出后，管理器无法仅凭进程组确定主进程。�
 - `m21-transactions` 验证作业替换失败时保留原作业、整组重启前检查
   依赖与冲突、等待启动或自动重试期间的停止传播。
 
+- `m22-adoption`、`m23-notify`、`m24-restore` 覆盖 PIDFile 归属校验、主进程
+  交接、通知延期、重载信号和管理器状态恢复。
+- `m25-conditions`、`m26-directories`、`m27-hooks` 覆盖文件条件和断言、
+  目录生命周期、成功和失败处理器以及不再需要时自动停止。
+- `m28-transient`、`m29-management`、`m30-limits` 覆盖瞬态 path 和 socket、
+  单元管理、连接限制及定时器固定延迟。范围见[兼容性契约](docs/COMPATIBILITY.md)。
+- `m31-soak` 单独运行。每轮启动 200 个实例，随机终止一个并检查恢复，
+  重新加载配置后停止全部实例。检查子进程、作业、文件描述符及常驻内存。
+  默认 100 轮，CI 跑 30 轮。相对首轮的常驻内存增量超过 16 MiB 或描述符增量超过 2 时失败。
+
 容器只读挂载测试脚本和待测二进制。测试使用各自容器里的 `/run`、
 D-Bus 和服务目录，直接运行内部测试脚本会被拒绝。
 
@@ -263,6 +273,10 @@ SL_TEST_PARALLEL=1 bash tests/container-all.sh      # 可选，各镜像并行�
 tests/container-all.sh                             # 五个发行版均跑完整套件和启动场景
 tests/container-all.sh build/src/systemd-lite debian:13      # 指定基础镜像
 bash tests/container-test.sh build/src/systemd-lite m2-dbus  # 单项测试，默认 AlmaLinux 10
+image=$(bash tests/prepare-container-image.sh debian:13)
+bash tests/container-test.sh build/src/systemd-lite m31-soak "$image"
+# 可选长测，完成最少轮数后每轮间隔 30 秒，持续到指定秒数
+SL_SOAK_SECONDS=86400 SL_SOAK_ROUNDS=100 bash tests/container-test.sh build/src/systemd-lite m31-soak "$image"
 meson test -C build --repeat 20 -j2 --print-errorlogs m16-stress m17-concurrency
 image=$(bash tests/prepare-container-image.sh rockylinux:10) &&
     SL_TEST_IMAGE="$image" meson test -C build

@@ -11,6 +11,7 @@
 #include "mkdir.h"
 #include "path-util.h"
 #include "random-util.h"
+#include "siphash24.h"
 #include "stat-util.h"
 #include "string-util.h"
 #include "unit-name.h"
@@ -193,7 +194,14 @@ int timer_arm(Unit *u) {
                 return 0;
         }
         if (u->timer_random_usec > 0) {
-                usec_t delay = random_u64_range(u->timer_random_usec);
+                usec_t delay;
+                if (u->fixed_random_delay) {
+                        sd_id128_t key;
+                        if (sd_id128_get_machine(&key) < 0)
+                                key = SD_ID128_NULL;
+                        delay = siphash24(u->name, strlen(u->name), key.bytes) % u->timer_random_usec;
+                } else
+                        delay = random_u64_range(u->timer_random_usec);
                 next_mono = usec_add(next_mono, delay);
                 next_rt = usec_add(next_rt, delay);
         }

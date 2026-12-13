@@ -72,6 +72,11 @@ static int parse_string(
                 *s = mfree(*s);
                 return 0;
         }
+        if (STR_IN_SET(lvalue, "OnSuccessJobMode", "OnFailureJobMode") &&
+            !STR_IN_SET(rvalue, "fail", "replace", "replace-irreversibly", "ignore-dependencies", "ignore-requirements")) {
+                log_syntax(unit, LOG_WARNING, filename, line, 0, "Ignoring unsupported %s=%s", lvalue, rvalue);
+                return 0;
+        }
         if (STR_IN_SET(lvalue, "Description", "Service", "Unit", "PIDFile", "BusName")) {
                 int r = unit_specifier_printf(userdata, rvalue, PATH_MAX, &copy);
                 if (r < 0) {
@@ -301,19 +306,24 @@ static int parse_strv_setting(
                 *list = strv_free(*list);
                 return 0;
         }
+        if (((Unit*) userdata)->manager->user_mode &&
+            STR_IN_SET(lvalue, "StateDirectory", "CacheDirectory", "LogsDirectory")) {
+                log_syntax(unit, LOG_WARNING, filename, line, 0, "Ignoring %s= in user mode.", lvalue);
+                return 0;
+        }
         if (streq(lvalue, "ExecSearchPath"))
                 return strv_split_and_extend(list, rvalue, ":", true);
 
         r = strv_split_full(&items, rvalue, NULL, EXTRACT_UNQUOTE|EXTRACT_CUNESCAPE);
         if (r < 0)
                 return 0;
-        if (streq(lvalue, "EnvironmentFile")) {
+        if (streq(lvalue, "EnvironmentFile") || endswith(lvalue, "Directory")) {
                 STRV_FOREACH(item, items) {
                         _cleanup_free_ char *expanded = NULL;
 
                         r = unit_specifier_printf(userdata, *item, PATH_MAX, &expanded);
                         if (r < 0) {
-                                log_syntax(unit, LOG_WARNING, filename, line, r, "Invalid EnvironmentFile= specifier, ignoring: %s", *item);
+                                log_syntax(unit, LOG_WARNING, filename, line, r, "Invalid %s= specifier, ignoring: %s", lvalue, *item);
                                 continue;
                         }
                         r = strv_consume(list, TAKE_PTR(expanded));
@@ -874,8 +884,7 @@ static int parse_path_setting(
 }
 
 /* systemd.unit(5) conditions: "!" negates, "|" marks a trigger condition.
- * Only ConditionPathExists= is evaluated; other condition kinds remain
- * non-goals (warned once, treated as met). */
+ * Reset conditions and assertions independently. */
 static int parse_condition(
                 const char *unit,
                 const char *filename,
@@ -896,6 +905,10 @@ static int parse_condition(
 
         if (isempty(rvalue)) {
                 while (*list) {
+                        if (!!startswith((*list)->kind, "Assert") != !!startswith(lvalue, "Assert")) {
+                                list = &(*list)->next;
+                                continue;
+                        }
                         UnitCondition *dead = *list;
                         *list = dead->next;
                         free(dead->kind);
@@ -1015,17 +1028,28 @@ static const ConfigTableItem config_items[] = {
         { "Unit", "BindsTo", parse_dependencies, DEP_BINDS_TO, 0 },
         { "Unit", "RequiresOverridable", parse_dependencies, DEP_REQUIRES, 0 },
         { "Unit", "Requisite", parse_dependencies, DEP_REQUISITE, 0 },
-        { "Unit", "StopWhenUnneeded", ignore_setting, 0, 0 },
+        { "Unit", "StopWhenUnneeded", parse_boolean_setting, 0, UNIT_OFFSET(stop_when_unneeded) },
         { "Unit", "RefuseManualStart", parse_boolean_setting, 0, UNIT_OFFSET(refuse_manual_start) },
         { "Unit", "RefuseManualStop", parse_boolean_setting, 0, UNIT_OFFSET(refuse_manual_stop) },
         { "Unit", "DefaultDependencies", parse_boolean_setting, 0, UNIT_OFFSET(default_dependencies) },
         { "Unit", "StartLimitBurst", parse_unsigned_setting, 0, UNIT_OFFSET(restart_burst) },
         { "Unit", "StartLimitIntervalSec", parse_usec_setting, 0, UNIT_OFFSET(restart_interval_usec) },
         { "Unit", "ConditionPathExists", parse_condition, 0, 0 },
-        { "Unit", "ConditionPathIsDirectory", ignore_setting, 0, 0 },
-        { "Unit", "AssertPathExists", ignore_setting, 0, 0 },
+        { "Unit", "ConditionPathIsDirectory", parse_condition, 0, 0 },
+        { "Unit", "ConditionPathIsSymbolicLink", parse_condition, 0, 0 },
+        { "Unit", "ConditionFileNotEmpty", parse_condition, 0, 0 },
+        { "Unit", "ConditionFileIsExecutable", parse_condition, 0, 0 },
+        { "Unit", "ConditionPathExistsGlob", parse_condition, 0, 0 },
+        { "Unit", "AssertPathExists", parse_condition, 0, 0 },
+        { "Unit", "AssertPathIsDirectory", parse_condition, 0, 0 },
+        { "Unit", "AssertPathIsSymbolicLink", parse_condition, 0, 0 },
+        { "Unit", "AssertFileNotEmpty", parse_condition, 0, 0 },
+        { "Unit", "AssertFileIsExecutable", parse_condition, 0, 0 },
+        { "Unit", "AssertPathExistsGlob", parse_condition, 0, 0 },
         { "Unit", "OnFailure", parse_dependencies, DEP_ON_FAILURE, 0 },
-        { "Unit", "OnSuccess", ignore_setting, 0, 0 },
+        { "Unit", "OnSuccess", parse_dependencies, DEP_ON_SUCCESS, 0 },
+        { "Unit", "OnFailureJobMode", parse_string, 0, UNIT_OFFSET(failure_mode) },
+        { "Unit", "OnSuccessJobMode", parse_string, 0, UNIT_OFFSET(success_mode) },
         { "Unit", "PropagatesReloadTo", ignore_setting, 0, 0 },
         { "Unit", "ReloadPropagatedFrom", ignore_setting, 0, 0 },
         { "Unit", "JoinsNamespaceOf", ignore_setting, 0, 0 },
@@ -1073,6 +1097,7 @@ static const ConfigTableItem config_items[] = {
         { "Service", "RestartForceExitStatus", parse_exit_filter, 0, UNIT_OFFSET(force_exit) },
         { "Service", "SuccessExitStatus", parse_exit_filter, 0, UNIT_OFFSET(success_exit) },
         { "Service", "KillMode", parse_kill_mode, 0, 0 },
+        { "Service", "ReloadSignal", parse_signal_setting, 0, UNIT_OFFSET(reload_signal) },
         { "Service", "KillSignal", parse_signal_setting, 0, UNIT_OFFSET(kill_signal) },
         { "Service", "RestartKillSignal", parse_signal_setting, 0, UNIT_OFFSET(restart_kill_signal) },
         { "Service", "SendSIGKILL", parse_boolean_setting, 0, UNIT_OFFSET(send_sigkill) },
@@ -1084,6 +1109,12 @@ static const ConfigTableItem config_items[] = {
         { "Service", "StandardInput", parse_stdio, 0, UNIT_OFFSET(standard_input) },
         { "Service", "StandardOutput", parse_stdio, 0, UNIT_OFFSET(standard_output) },
         { "Service", "StandardError", parse_stdio, 0, UNIT_OFFSET(standard_error) },
+        { "Service", "StateDirectory", parse_strv_setting, 0, UNIT_OFFSET(state_directories) },
+        { "Service", "StateDirectoryMode", parse_mode_setting, 0, UNIT_OFFSET(state_directory_mode) },
+        { "Service", "CacheDirectory", parse_strv_setting, 0, UNIT_OFFSET(cache_directories) },
+        { "Service", "CacheDirectoryMode", parse_mode_setting, 0, UNIT_OFFSET(cache_directory_mode) },
+        { "Service", "LogsDirectory", parse_strv_setting, 0, UNIT_OFFSET(logs_directories) },
+        { "Service", "LogsDirectoryMode", parse_mode_setting, 0, UNIT_OFFSET(logs_directory_mode) },
         { "Service", "RuntimeDirectory", parse_strv_setting, 0, UNIT_OFFSET(runtime_directories) },
         { "Service", "RuntimeDirectoryMode", parse_mode_setting, 0, UNIT_OFFSET(runtime_directory_mode) },
         { "Service", "SyslogIdentifier", ignore_setting, 0, 0 },
@@ -1139,6 +1170,10 @@ static const ConfigTableItem config_items[] = {
         { "Socket", "Service", parse_string, 0, UNIT_OFFSET(socket_service) },
         { "Socket", "Accept", parse_boolean_setting, 0, UNIT_OFFSET(accept) },
         { "Socket", "SocketMode", parse_mode_setting, 0, UNIT_OFFSET(socket_mode) },
+        { "Socket", "MaxConnectionsPerSource", parse_unsigned_setting, 0, UNIT_OFFSET(max_connections_per_source) },
+        { "Socket", "MaxConnections", parse_unsigned_setting, 0, UNIT_OFFSET(max_connections) },
+        { "Socket", "TriggerLimitIntervalSec", parse_usec_setting, 0, UNIT_OFFSET(trigger_interval) },
+        { "Socket", "TriggerLimitBurst", parse_unsigned_setting, 0, UNIT_OFFSET(trigger_burst) },
         { "Socket", "Backlog", parse_unsigned_setting, 0, UNIT_OFFSET(backlog) },
         { "Socket", "RemoveOnStop", parse_boolean_setting, 0, UNIT_OFFSET(remove_on_stop) },
         { "Socket", "ExecStartPre", parse_command, PHASE_START_PRE, 0 },
@@ -1163,6 +1198,7 @@ static const ConfigTableItem config_items[] = {
         { "Timer", "Persistent", parse_boolean_setting, 0, UNIT_OFFSET(timer_persistent) },
         { "Timer", "RemainAfterElapse", parse_boolean_setting, 0, UNIT_OFFSET(timer_remain_after_elapse) },
         { "Timer", "AccuracySec", parse_usec_setting, 0, UNIT_OFFSET(timer_accuracy_usec) },
+        { "Timer", "FixedRandomDelay", parse_boolean_setting, 0, UNIT_OFFSET(fixed_random_delay) },
         { "Timer", "RandomizedDelaySec", parse_usec_setting, 0, UNIT_OFFSET(timer_random_usec) },
         { "Timer", "WakeSystem", ignore_setting, 0, 0 },
 
@@ -1173,6 +1209,8 @@ static const ConfigTableItem config_items[] = {
         { "Path", "DirectoryNotEmpty", parse_path_setting, 0, 0 },
         { "Path", "Unit", parse_string, 0, UNIT_OFFSET(path_unit) },
         { "Path", "MakeDirectory", parse_boolean_setting, 0, UNIT_OFFSET(path_make_directory) },
+        { "Path", "TriggerLimitIntervalSec", parse_usec_setting, 0, UNIT_OFFSET(trigger_interval) },
+        { "Path", "TriggerLimitBurst", parse_unsigned_setting, 0, UNIT_OFFSET(trigger_burst) },
         { "Path", "DirectoryMode", parse_mode_setting, 0, UNIT_OFFSET(path_directory_mode) },
 
         { "Install", "Alias", parse_install_strv, 0, UNIT_OFFSET(aliases) },

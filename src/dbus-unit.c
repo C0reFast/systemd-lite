@@ -229,7 +229,7 @@ static int unit_prop_invocation_id(
         return sd_bus_message_append(reply, "ay", 0);
 }
 
-static int unit_prop_empty_conditions(
+static int unit_prop_conditions(
                 sd_bus *bus _unused_,
                 const char *path _unused_,
                 const char *interface _unused_,
@@ -238,8 +238,18 @@ static int unit_prop_empty_conditions(
                 void *userdata _unused_,
                 sd_bus_error *error _unused_) {
 
-        return sd_bus_message_open_container(reply, 'a', "(sbbsi)") ?:
-               sd_bus_message_close_container(reply);
+        Unit *u = ASSERT_PTR(userdata);
+        int r = sd_bus_message_open_container(reply, 'a', "(sbbsi)");
+        if (r < 0)
+                return r;
+        for (UnitCondition *c = u->conditions; c; c = c->next) {
+                if (!!startswith(c->kind, "Assert") != streq(property, "Asserts"))
+                        continue;
+                r = sd_bus_message_append(reply, "(sbbsi)", c->kind, c->trigger, c->negate, c->argument, c->result);
+                if (r < 0)
+                        return r;
+        }
+        return sd_bus_message_close_container(reply);
 }
 
 static int unit_prop_empty_activation_details(
@@ -288,6 +298,7 @@ static DependencyKind dependency_kind_from_property(const char *property) {
                 { "Requires", DEP_REQUIRES },
                 { "Requisite", DEP_REQUISITE },
                 { "OnFailure", DEP_ON_FAILURE },
+                { "OnSuccess", DEP_ON_SUCCESS },
                 { "Wants", DEP_WANTS },
                 { "BindsTo", DEP_BINDS_TO },
                 { "PartOf", DEP_PART_OF },
@@ -355,6 +366,7 @@ static int unit_prop_dependencies(
                         { "ConflictedBy", DEP_CONFLICTS },
                         { "RequisiteOf", DEP_REQUISITE },
                         { "OnFailureOf", DEP_ON_FAILURE },
+                        { "OnSuccessOf", DEP_ON_SUCCESS },
                         { "ReloadPropagatedFrom", DEP_PART_OF },
                         { "StopPropagatedFrom", DEP_PART_OF },
                 };
@@ -458,9 +470,13 @@ static int unit_prop_bool(
         else if (streq(property, "NeedDaemonReload"))
                 b = unit_needs_reload(u);
         else if (streq(property, "ConditionResult") || streq(property, "AssertResult"))
-                b = streq(property, "AssertResult") ? true : u->condition_result;
+                b = streq(property, "AssertResult") ? u->assert_result : u->condition_result;
+        else if (streq(property, "StopWhenUnneeded"))
+                b = u->stop_when_unneeded;
         else if (streq(property, "GuessMainPID"))
                 b = true;
+        else if (streq(property, "FixedRandomDelay"))
+                b = u->fixed_random_delay;
         else if (streq(property, "Accept"))
                 b = u->accept;
         else if (streq(property, "RemoveOnStop"))
@@ -515,13 +531,15 @@ static int unit_prop_u(
         else if (streq(property, "NAccepted"))
                 v = u->n_accepted;
         else if (streq(property, "NConnections"))
-                v = u->n_connections;
+                v = socket_connection_count(u);
         else if (streq(property, "NRefused"))
                 v = u->n_refused;
+        else if (streq(property, "MaxConnectionsPerSource"))
+                v = u->max_connections_per_source;
         else if (streq(property, "MaxConnections"))
-                v = 64;
+                v = u->max_connections;
         else if (streq(property, "TriggerLimitBurst"))
-                v = 20;
+                v = u->trigger_burst;
         else if (streq(property, "PollLimitBurst"))
                 v = 150;
         else if (STR_IN_SET(property, "UID", "GID"))
@@ -580,7 +598,7 @@ static int unit_prop_i(
         else if (streq(property, "ExecMainStatus"))
                 v = u->exit_status;
         else if (streq(property, "ReloadSignal"))
-                v = SIGHUP;
+                v = u->reload_signal;
         else if (streq(property, "KillSignal"))
                 v = u->kill_signal;
         else if (streq(property, "RestartKillSignal"))
@@ -631,8 +649,10 @@ static int unit_prop_t(
                             "ConditionTimestampMonotonic", "AssertTimestamp", "AssertTimestampMonotonic",
                             "JobTimeoutUSec", "JobRunningTimeoutUSec", "TimeoutUSec",
                             "KeepAliveTimeUSec", "KeepAliveIntervalUSec", "DeferAcceptUSec",
-                            "TriggerLimitIntervalUSec", "PollLimitIntervalUSec", "DeferTriggerUSec"))
+                            "PollLimitIntervalUSec", "DeferTriggerUSec"))
                 v = 0;
+        else if (streq(property, "TriggerLimitIntervalUSec"))
+                v = u->trigger_interval;
         else if (streq(property, "NextElapseUSecRealtime"))
                 v = u->next_elapse_real ?: UINT64_MAX;
         else if (streq(property, "NextElapseUSecMonotonic"))
@@ -870,9 +890,10 @@ static int unit_prop_const_s(
         else if (streq(property, "CollectMode")) {
                 Unit *u = ASSERT_PTR(userdata);
                 v = u->collect_inactive_or_failed ? "inactive-or-failed" : "inactive";
-        } else if (streq(property, "OnSuccessJobMode") || streq(property, "OnFailureJobMode"))
-                v = "fail";
-        else if (streq(property, "JobTimeoutAction"))
+        } else if (streq(property, "OnSuccessJobMode") || streq(property, "OnFailureJobMode")) {
+                Unit *u = ASSERT_PTR(userdata);
+                v = (streq(property, "OnFailureJobMode") ? u->failure_mode : u->success_mode) ?: "replace";
+        } else if (streq(property, "JobTimeoutAction"))
                 v = "none";
         else if (streq(property, "StartLimitAction") || streq(property, "FailureAction") ||
                  streq(property, "SuccessAction"))
@@ -1272,8 +1293,8 @@ static const sd_bus_vtable bus_unit_vtable[] = {
         UNIT_PROP("ConflictedBy", "as", unit_prop_dependencies, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("Before", "as", unit_prop_dependencies, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("After", "as", unit_prop_dependencies, SD_BUS_VTABLE_PROPERTY_CONST),
-        UNIT_PROP("OnSuccess", "as", unit_prop_empty_as, SD_BUS_VTABLE_PROPERTY_CONST),
-        UNIT_PROP("OnSuccessOf", "as", unit_prop_empty_as, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("OnSuccess", "as", unit_prop_dependencies, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("OnSuccessOf", "as", unit_prop_dependencies, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("OnFailure", "as", unit_prop_dependencies, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("OnFailureOf", "as", unit_prop_dependencies, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("Triggers", "as", unit_prop_dependencies, SD_BUS_VTABLE_PROPERTY_CONST),
@@ -1337,8 +1358,8 @@ static const sd_bus_vtable bus_unit_vtable[] = {
         UNIT_PROP("ConditionTimestampMonotonic", "t", unit_prop_t, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
         UNIT_PROP("AssertTimestamp", "t", unit_prop_t, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
         UNIT_PROP("AssertTimestampMonotonic", "t", unit_prop_t, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
-        UNIT_PROP("Conditions", "a(sbbsi)", unit_prop_empty_conditions, SD_BUS_VTABLE_PROPERTY_EMITS_INVALIDATION),
-        UNIT_PROP("Asserts", "a(sbbsi)", unit_prop_empty_conditions, SD_BUS_VTABLE_PROPERTY_EMITS_INVALIDATION),
+        UNIT_PROP("Conditions", "a(sbbsi)", unit_prop_conditions, SD_BUS_VTABLE_PROPERTY_EMITS_INVALIDATION),
+        UNIT_PROP("Asserts", "a(sbbsi)", unit_prop_conditions, SD_BUS_VTABLE_PROPERTY_EMITS_INVALIDATION),
         UNIT_PROP("LoadError", "(ss)", unit_prop_load_error, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("Transient", "b", unit_prop_bool, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("Perpetual", "b", unit_prop_bool, SD_BUS_VTABLE_PROPERTY_CONST),
@@ -1445,6 +1466,12 @@ static const sd_bus_vtable bus_service_vtable[] = {
         UNIT_PROP("StandardInput", "s", service_prop_execution, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("StandardOutput", "s", service_prop_execution, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("StandardError", "s", service_prop_execution, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("StateDirectory", "as", service_prop_execution, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("StateDirectoryMode", "u", service_prop_execution, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("CacheDirectory", "as", service_prop_execution, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("CacheDirectoryMode", "u", service_prop_execution, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("LogsDirectory", "as", service_prop_execution, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("LogsDirectoryMode", "u", service_prop_execution, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("RuntimeDirectory", "as", service_prop_execution, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("RuntimeDirectoryMode", "u", service_prop_execution, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("EnvironmentFiles", "a(sb)", unit_prop_environment_files, SD_BUS_VTABLE_PROPERTY_CONST),

@@ -228,10 +228,20 @@ static int manager_dispatch_notify_fd(
 
         /* Attribute the message to a unit by sender PID; NotifyAccess=main
          * only accepts the main process, =all accepts any tracked process. */
+        Unit *u = manager_find_unit_by_pid(m, ucred->pid);
+        if (!u)
+                return 0;
+        if (u->notify_access == NOTIFY_NONE)
+                return 0;
+        if (u->notify_access == NOTIFY_MAIN && ucred->pid != u->main_pid)
+                return 0;
+        if (u->notify_access == NOTIFY_EXEC &&
+            ucred->pid != u->main_pid && ucred->pid != u->control_pid)
+                return 0;
+
         for (const char *p = buf;;) {
                 _cleanup_free_ char *line = NULL;
                 char *eq;
-                Unit *u;
                 int r;
 
                 r = extract_first_word(&p, &line, "\n", 0);
@@ -242,16 +252,6 @@ static int manager_dispatch_notify_fd(
                         continue;
                 *eq++ = 0;
 
-                u = manager_find_unit_by_pid(m, ucred->pid);
-                if (!u)
-                        continue;
-                if (u->notify_access == NOTIFY_NONE)
-                        continue;
-                if (u->notify_access == NOTIFY_MAIN && ucred->pid != u->main_pid)
-                        continue;
-                if (u->notify_access == NOTIFY_EXEC &&
-                    ucred->pid != u->main_pid && ucred->pid != u->control_pid)
-                        continue;
                 if (u->reload_requested && u->reload_begin > 0 && streq(line, "RELOADING") && streq(eq, "1")) {
                         const char *t = find_line_startswith(buf, "MONOTONIC_USEC=");
                         if (t) {
@@ -330,17 +330,33 @@ void unit_resume_triggers(Unit *u) {
 /* Evaluate the supported condition kinds. Trigger ("|") conditions never
  * fail the start on their own; at least one trigger must be met when any
  * trigger is present (systemd.unit(5) semantics). */
-static bool unit_conditions_met(Unit *u) {
+static bool unit_conditions_met(Unit *u, bool assertion) {
         bool has_trigger = false, trigger_met = false;
 
         for (UnitCondition *c = u->conditions; c; c = c->next) {
+                const char *kind = startswith(c->kind, assertion ? "Assert" : "Condition");
+                struct stat st;
                 bool met;
-                if (streq(c->kind, "ConditionPathExists")) {
+
+                if (!kind)
+                        continue;
+                if (streq(kind, "PathExists"))
                         met = access(c->argument, F_OK) >= 0;
-                        if (c->negate)
-                                met = !met;
-                } else
-                        met = true; /* unsupported kinds are non-goals: treat as met */
+                else if (streq(kind, "PathExistsGlob"))
+                        met = glob_exists(c->argument) > 0;
+                else if (streq(kind, "PathIsSymbolicLink"))
+                        met = lstat(c->argument, &st) >= 0 && S_ISLNK(st.st_mode);
+                else if (stat(c->argument, &st) < 0)
+                        met = false;
+                else if (streq(kind, "PathIsDirectory"))
+                        met = S_ISDIR(st.st_mode);
+                else if (streq(kind, "FileNotEmpty"))
+                        met = S_ISREG(st.st_mode) && st.st_size > 0;
+                else
+                        met = S_ISREG(st.st_mode) && (st.st_mode & 0111);
+                if (c->negate)
+                        met = !met;
+                c->result = met ? 1 : -1;
                 if (c->trigger) {
                         has_trigger = true;
                         trigger_met = trigger_met || met;
@@ -374,12 +390,22 @@ int unit_start_now(Unit *u) {
          * inactive); ExecCondition= runs as a control phase before
          * ExecStartPre=. */
         u->condition_failed = false;
-        u->condition_result = unit_conditions_met(u);
+        for (UnitCondition *c = u->conditions; c; c = c->next)
+                c->result = 0;
+        u->assert_result = true;
+        u->condition_result = unit_conditions_met(u, false);
         u->conditions_checked = true;
         if (!u->condition_result) {
                 log_info("%s: starting was skipped because of an unmet condition check.", u->name);
                 unit_set_result(u, "condition");
                 unit_enter_dead(u, true);
+                return 0;
+        }
+
+        u->assert_result = unit_conditions_met(u, true);
+        if (!u->assert_result) {
+                manager_finish_job(u->manager, u, "assert");
+                unit_resume_triggers(u);
                 return 0;
         }
 
@@ -573,7 +599,8 @@ static bool unit_may_gc(Unit *u) {
                 if (other == u || (!other->job && !unit_is_busy(other) &&
                                    IN_SET(other->active_state, UNIT_INACTIVE, UNIT_FAILED)))
                         continue;
-                if (streq_ptr(other->timer_unit, u->name))
+                if (streq_ptr(other->timer_unit, u->name) || streq_ptr(other->path_unit, u->name) ||
+                    streq_ptr(other->socket_service, u->name))
                         return false;
                 for (Dependency *d = other->dependencies; d; d = d->next)
                         if (IN_SET(d->kind, DEP_REQUIRES, DEP_REQUISITE, DEP_WANTS, DEP_BINDS_TO, DEP_PART_OF) &&
@@ -952,6 +979,17 @@ int manager_reload(Manager *m) {
                         visiting = set_free(visiting);
                 }
         }
+        /* Rebuild requirements only for starts still waiting on ordering.
+         * Do not replay hooks or replace the client's job. */
+        for (Unit *u = m->units; u; u = u->next)
+                if (u->start_requested && u->phase == PHASE_IDLE && u->job &&
+                    u->job->kind == JOB_START && request_start_closure(u) < 0) {
+                        u->start_requested = false;
+                        u->start_dependency_failed = true;
+                        manager_finish_job(m, u, "dependency");
+                        unit_resume_triggers(u);
+                }
+
         return 0;
 }
 

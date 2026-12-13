@@ -192,7 +192,8 @@ int path_arm_full(Unit *u, bool check_level) {
         r = sd_event_add_io(m->event, &u->path_source, u->path_inotify_fd, EPOLLIN, path_dispatch_io, u);
         if (r < 0)
                 return r;
-        (void) sd_event_source_set_ratelimit(u->path_source, 2 * USEC_PER_SEC, 15);
+        if (u->trigger_interval > 0 && u->trigger_burst > 0)
+                (void) sd_event_source_set_ratelimit(u->path_source, u->trigger_interval, u->trigger_burst);
         unit_set_state(u, UNIT_ACTIVE, "waiting");
         return 0;
 }

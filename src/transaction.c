@@ -171,17 +171,23 @@ static int collect_stop_closure(Unit *u, Set **closure) {
 void unit_propagate_state(Unit *u) {
         Manager *m = u->manager;
 
-        if (u->active_state == UNIT_FAILED)
+        bool failed = u->active_state == UNIT_FAILED;
+        const char *mode = (failed ? u->failure_mode : u->success_mode) ?: "replace";
+
+        if (failed || (u->active_state == UNIT_INACTIVE && streq_ptr(u->result, "success")))
                 for (Dependency *d = u->dependencies; d; d = d->next) {
-                        if (d->kind != DEP_ON_FAILURE)
+                        if (d->kind != (failed ? DEP_ON_FAILURE : DEP_ON_SUCCESS))
                                 continue;
                         Unit *other = manager_load_unit(m, d->name);
-                        if (!other || other == u || other->load_state != UNIT_LOADED || other->job ||
+                        if (!other || other == u || other->load_state != UNIT_LOADED ||
+                            (other->job && (other->job->kind == JOB_START || other->job->irreversible || streq(mode, "fail"))) ||
                             streq_ptr(other->result, "start-limit-hit"))
                                 continue;
                         Job *j = manager_enqueue_job(m, other, JOB_START);
-                        if (j)
+                        if (j) {
+                                job_set_mode(j, mode);
                                 manager_queue_job(m, j);
+                        }
                 }
         for (Unit *other = m->units; other; other = other->next)
                 if (!other->deferred_stop && !other->restart_after_stop &&
@@ -431,7 +437,7 @@ int manager_apply_job(Manager *m, Unit *u, JobKind kind) {
                         if (u->main_pid <= 0)
                                 return -ESRCH;
                         u->reload_begin = now(CLOCK_MONOTONIC);
-                        if (kill(u->main_pid, SIGHUP) < 0)
+                        if (kill(u->main_pid, u->reload_signal) < 0)
                                 return -errno;
                         u->reload_requested = true;
                         u->reload_acknowledged = false;
@@ -592,6 +598,18 @@ static bool unit_ordering_ready(Unit *u) {
         return true;
 }
 
+static bool stop_unneeded(Unit *u) {
+        if (!u->stop_when_unneeded || u->active_state != UNIT_ACTIVE || u->job ||
+            u->deferred_stop || u->manager->shutting_down)
+                return false;
+        for (Unit *other = u->manager->units; other; other = other->next)
+                if (other != u && (unit_has_activation(other) || (other->job && other->job->kind == JOB_START)) &&
+                    (unit_depends_on(other, DEP_REQUIRES, u) || unit_depends_on(other, DEP_WANTS, u) ||
+                     unit_depends_on(other, DEP_BINDS_TO, u) || unit_depends_on(other, DEP_REQUISITE, u)))
+                        return false;
+        return manager_stop_unit(u->manager, u, false) >= 0;
+}
+
 static bool unit_stop_pending(Unit *u) {
         if (!u->deferred_stop)
                 return false;
@@ -661,6 +679,7 @@ static int manager_pump(Manager *m, bool wait) {
                 manager_dispatch_jobs(m);
 
                 for (Unit *u = m->units; u; u = u->next) {
+                        progressed |= stop_unneeded(u);
                         progressed |= unit_stop_pending(u);
                         progressed |= unit_start_pending(u);
                 }
@@ -689,6 +708,7 @@ int manager_run_pending(Manager *m) {
 
                 manager_dispatch_jobs(m);
                 for (Unit *u = m->units; u; u = u->next) {
+                        progressed |= stop_unneeded(u);
                         progressed |= unit_stop_pending(u);
                         progressed |= unit_start_pending(u);
                 }

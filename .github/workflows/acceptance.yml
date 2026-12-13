@@ -21,6 +21,10 @@ jobs:
         run: ninja -C build
       - name: Run container acceptance suite
         run: bash tests/container-all.sh
+      - name: Check resource growth across 6000 service cycles
+        env:
+          SL_SOAK_ROUNDS: '30'
+        run: bash tests/container-test.sh build/src/systemd-lite m31-soak localhost/systemd-lite-test:debian-13
       - name: Exercise seven packaged services together on Debian 13
         run: bash tests/real-services/run.sh
       - name: Build and boot the standalone multi-service example
