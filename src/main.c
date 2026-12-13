@@ -307,6 +307,7 @@ int main(int argc, char *argv[]) {
                 { "test-mode", no_argument,       NULL, 't' },
                 { "unit-path", required_argument, NULL, 'P' },
                 { "property",  required_argument, NULL, 'p' },
+                { "version",   no_argument,       NULL, 'V' },
                 { "help",      no_argument,       NULL, 'h' },
                 {}
         };
@@ -330,6 +331,9 @@ int main(int argc, char *argv[]) {
                         if (strv_extend(&properties, optarg) < 0)
                                 return log_oom();
                         break;
+                case 'V':
+                        puts("systemd-lite " SYSTEMD_LITE_VERSION);
+                        return 0;
                 case 'h':
                         printf("Usage: systemd-lite [--user] [--test-mode] [--unit-path=DIR] "
                                "COMMAND [UNIT...] [-p PROPERTY...]\n");

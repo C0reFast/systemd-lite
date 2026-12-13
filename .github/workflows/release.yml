@@ -1,0 +1,70 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build static binary
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y meson ninja-build gcc gperf gawk libc6-dev
+          meson setup build --buildtype=release
+          ninja -C build
+      - name: Check native build inside disposable containers
+        run: |
+          image=$(bash tests/prepare-container-image.sh debian:13)
+          for test in static-check m1-cli m32-reliability m36-config m39-trigger m42-batch; do
+            bash tests/container-test.sh build/src/systemd-lite "$test" "$image"
+          done
+      - name: Package and boot Debian image
+        env:
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: bash tools/package.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-${{ matrix.runner }}
+          path: dist/*.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: packages-*
+          merge-multiple: true
+          path: dist
+      - name: Publish verified archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          for arch in amd64 arm64; do
+            for suffix in .tar.gz -debian13.docker.tar.gz; do
+              tar -tzf "systemd-lite-$TAG-linux-$arch$suffix" >/dev/null
+            done
+          done
+          sha256sum *.tar.gz >SHA256SUMS
+          gh release create "$TAG" --verify-tag --title "systemd-lite $TAG" \
+            --notes-file ../docs/RELEASE.md *.tar.gz SHA256SUMS

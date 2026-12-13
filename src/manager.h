@@ -13,6 +13,7 @@
 
 #include "calendarspec.h"
 #include "macro.h"
+#include "ratelimit.h"
 #include "time-util.h"
 #include "unit-def.h"
 
@@ -299,6 +300,7 @@ struct Unit {
         sd_bus_slot *bus_name_slot, *owner_query;
         sd_bus_track *refs;          /* Ref()/Unref()/AddRef clients (bus only) */
         char *standard_input, *standard_output, *standard_error;
+        bool preserve_runtime, preserve_on_restart;
         char **runtime_directories, **created_directories;
         mode_t runtime_directory_mode;
         char **state_directories, **cache_directories, **logs_directories;
@@ -360,6 +362,7 @@ struct Unit {
         unsigned n_accepted;
         unsigned max_connections, max_connections_per_source, trigger_burst;
         usec_t trigger_interval;
+        RateLimit trigger_limit;
         unsigned n_refused;
 
         TimerSpec *timers;
@@ -384,6 +387,7 @@ struct Unit {
         PathSpec *paths;
         char *path_unit;
         bool path_make_directory;
+        bool path_recheck;
         mode_t path_directory_mode;
 
         Unit *next;

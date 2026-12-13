@@ -20,11 +20,11 @@ systemd 257 及 `vendor/systemd` 固定版本源码（版本记录见
 | `$USER/$LOGNAME/$HOME/$SHELL` | 按运行用户 passwd 生成（含 `User=` 切换后），管理器环境块优先 | 已对齐：unit 赋值 > 管理器环境 > passwd 生成；`User=` 时按目标用户生成并覆盖继承值（service-exec.c `unit_build_environment`） | — |
 | `$JOURNAL_STREAM` | stdout 接 journal 时给出 dev:ino | 未生成（无 journald 集成） | 非目标 |
 | `$WATCHDOG_PID/$WATCHDOG_USEC` | `WatchdogSec=` 启用时 | 未生成（watchdog 非目标） | 非目标 |
-| `RuntimeDirectory=` | 多层目录、生命周期和保留策略 | 支持多层相对目录和模式。仅清理当次新建的空目录。系统模式支持 State、Cache、Logs 目录，不实现自动递归清理和保留策略 | 简化 |
+| `RuntimeDirectory=` | 多层目录、生命周期和保留策略 | 支持多层相对目录和模式。仅清理当次新建的空目录。系统模式支持 State、Cache、Logs 目录，支持 RuntimeDirectoryPreserve=yes/no/restart，不递归删除目录内容 | 简化 |
 | `$TERM` | `TTYPath=` 等场景 | 未生成 | 非目标 |
 | `DefaultEnvironment=` | 管理器配置的全局环境块 | Manager `SetEnvironment`/`UnsetEnvironment`/`UnsetAndSetEnvironment` 与 `systemctl set-environment/show-environment` 已实现（dbus-manager.c `method_set_environment`、manager.c `manager_environment_modify`）；`DefaultEnvironment=` 配置文件键仍警告忽略 | 简化 |
 | `%h/%U/%G` 说明符 | 按运行用户解析 | 按本地账户解析，`%G` 优先采用显式 `Group=`（unit.c `unit_specifier_printf`） | — |
-| 说明符集合 | 完整集（`%a %b %m %H %l %s %v %T %V %C %L %S %E %y %f` 等） | 仅 `%n %p %N %i %I %j %t %h %U %G %S %C %L %%`；未知说明符按设置警告忽略 | 简化 |
+| 说明符集合 | 完整集（`%a %b %m %H %l %s %v %T %V %C %L %S %E %y %f` 等） | 仅 `%n %p %N %i %I %j %t %h %U %G %S %C %L %b %m %H %v %%`；未知说明符按设置警告忽略 | 简化 |
 
 已对齐（不再列为差异）：`Environment=` 加载时展开说明符、`$VAR` 字面
 量、Exec* 参数 `$VAR` 展开、`:`/`@`/`-`/`;` 前缀与多命令串行、
@@ -88,16 +88,16 @@ systemd 257 及 `vendor/systemd` 固定版本源码（版本记录见
 | `BindIPv6Only=/FreeBind=/ReusePort=/PassCredentials=/PassSecurity=` 及各类 sockopt | 支持 | 警告忽略 | 非目标 |
 | `FlushPending=/DeferAcceptSec=/KeepAlive*=/Priority=/Mark=/IPTOS=` 等 | 支持 | 未知键忽略 | 非目标 |
 | `MaxConnections=/MaxConnectionsPerSource=` | 连接上限 | 按实例统计，来源按 IP 地址或 Unix 对端 UID 区分 | 简化 |
-| `TriggerLimitIntervalSec=/TriggerLimitBurst=` | 触发限流可配 | 调整 socket 和 path 的事件源限流。未分别实现轮询和触发两层计数，也不模拟超限失败状态 | 简化 |
+| `TriggerLimitIntervalSec=/TriggerLimitBurst=` | 触发限流可配 | 按单元累计实际触发请求，超限失败。底层事件轮询上限固定 | 简化 |
 | Timer `WakeSystem=/OnClockChange=/OnTimezoneChange=` | 支持 | `WakeSystem=` 警告忽略，其余未知键忽略 | 非目标 |
 | Path `PathExistsGlob=` | glob 匹配 | 已实现（inotify + glob） | — |
-| Path 触发语义 | `DirectoryNotEmpty=` 等电平/边沿区分 | 五类触发条件及可配置的 inotify 事件限流。直接检查路径状态不计入事件源限流 | 简化 |
+| Path 触发语义 | `DirectoryNotEmpty=` 等电平/边沿区分 | 五类触发条件共用单元的触发限流，inotify 事件轮询上限固定 | 简化 |
 
 ## 5. Unit 加载与安装
 
 | 项 | 标准 systemd | systemd-lite | 类别 |
 | --- | --- | --- | --- |
-| 条件/断言（`ConditionPathExists=`、`AssertPathExists=` 等） | 不满足则跳过（condition）或失败（assert） | 支持六种文件条件和对应断言，其他类型仍警告忽略 | 简化 |
+| 条件/断言（`ConditionPathExists=`、`AssertPathExists=` 等） | 不满足则跳过（condition）或失败（assert） | 支持七种文件条件和对应断言，其他类型仍警告忽略 | 简化 |
 | unit 搜索路径 | 完整优先级表（/etc、/run、/usr、user 各层） | 系统：/etc/systemd/system、/run/systemd/system、/usr/lib/systemd/system；用户：$XDG_CONFIG_HOME/systemd/user、/etc/systemd/user、/usr/lib/systemd/user（manager.c `default_unit_paths`）。缺 /usr/local/lib、/lib 别名层与 `$XDG_RUNTIME_DIR/systemd/user` 等 | 简化 |
 | drop-in | `foo.service.d/*.conf` 与类型级 `service.d/` | 支持实例级和类型级。别名查找限制见下文 | 简化 |
 | `.wants/.requires` 目录 | 加载时并入依赖 | 已实现（config.c `unit_load`） | — |
@@ -116,13 +116,13 @@ systemd 257 及 `vendor/systemd` 固定版本源码（版本记录见
 | Manager 方法集 | 全集 | 已实现 COMPATIBILITY.md 所列最小集 + ReloadOrRestart/TryRestart、ResetFailed(Unit)、GetJob/CancelJob/ClearJobs、ListJobs、ListUnitsFiltered/ByNames、ListUnitFilesByPatterns、GetDefaultTarget | 简化 |
 | `StartTransientUnit` | 服务、定时器、监听端点等 | 支持 service、timer 及 socket 的 Listen、path 的 Paths。未覆盖完整的瞬态资源与端点属性 | 简化 |
 | `StartAuxiliaryScope/EnqueueUnitJob` | 辅助 scope / 入队 job | 未实现 | 缺失 |
-| `SetUnitProperties` | 运行时改属性 | 支持文件服务的 RestartUSec、TimeoutStartUSec、TimeoutStopUSec。其他属性拒绝写入 | 简化 |
+| `SetUnitProperties` | 运行时改属性 | 支持文件服务的 RestartUSec、TimeoutStartUSec、TimeoutStopUSec、RemainAfterExit。其他属性拒绝写入 | 简化 |
 | `KillUnit` | whom=main/control/all + cgroup | 已实现 main/control/all 与 `*-fail` 变体（`NoSuchProcess`）、空 whom=all、非法 whom/信号的 `InvalidArgs`（dbus-unit.c `unit_method_kill`、dbus-manager.c `method_kill_unit`、service-kill.c `unit_kill`）；all 经进程组 + 后代遍历近似 cgroup（同上逃逸缺口）；`QueueSignalUnit`（SI_QUEUE 实时信号）未实现 | 简化 |
 | `FreezeUnit/ThawUnit/CleanUnit` | 支持 | 未实现 | 非目标 |
 | `RefUnit/UnrefUnit`（Manager） | 按名引用 | 与 Unit 的 Ref/Unref 共享客户端引用跟踪 | — |
 | `SetEnvironment/UnsetEnvironment`（Manager） | 全局环境块 | 已实现（含 `UnsetAndSetEnvironment`）；`SetActivationEnvironment(a{ss})` 作为非上游键接受并丢弃（dbus-manager.c `method_set_activation_environment`），broker 的 `UpdateActivationEnvironment` 转发走上游 `SetEnvironment` | — |
 | `Halt/PowerOff/Reboot/KExec/Exit/SwitchRoot/SoftReboot` | 系统生命周期 | 未实现；PID 1 关机语义为停止服务后退出，不调用 reboot(2)（见 AGENTS.md） | 非目标 |
-| `LinkUnitFiles/PresetUnitFiles` | 安装扩展 | 支持链接外部文件和按首条匹配的规则处理指定 unit。未展开模板 preset 的实例列表 | 简化 |
+| `LinkUnitFiles/PresetUnitFiles` | 安装扩展 | 支持链接外部文件和按首条匹配的规则处理指定 unit。显式 enable 模板规则可列出实例，未实现 preset-all | 简化 |
 | `Subscribe` 信号 | 订阅后收 PropertiesChanged 等 | 已实现订阅跟踪；被总线客户端引用的 unit（`AddRef`/`Ref`）无需 Subscribe 也向 API 总线发 PropertiesChanged（dbus.c `bus_unit_send_change`，对应上游 `bus_foreach_bus`）；信号覆盖面为已实现属性 | 简化 |
 | Manager 属性 | 真实值 | `Version="257 (systemd-lite)"`、`Features="-CGROUP -NAMESPACES"`、`SystemState` 支持 starting/running/degraded/stopping，未细分 initializing 等状态。`Virtualization/Tainted` 为空、时间戳部分合成（dbus-manager.c `mgr_prop_s`） | 简化 |
 | accounting 属性 | cgroup 真实数据 | UINT64_MAX 哨兵；`ControlGroup` 合成标识；`GetUnitProcesses` 只报管理器跟踪的 PID，非 cgroup 枚举 | 非目标 |

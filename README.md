@@ -9,6 +9,21 @@ systemd 进程管理子集；它不是完整的 systemd 替代品。
 历史提交与本轮修复见 [变更记录](CHANGELOG.md)。
 各发行版（Alma、Rocky、Debian）的 Dockerfile 示例见 `examples/`。
 
+## 下载发行版
+
+[GitHub Releases](https://github.com/C0reFast/systemd-lite/releases) 提供 Linux amd64 和 arm64
+的静态程序、Debian 13 基础镜像归档和 SHA256SUMS。下面以 arm64 为例，先下载对应文件与校验清单。
+
+```sh
+sha256sum --ignore-missing -c SHA256SUMS
+tar -xzf systemd-lite-v0.1.0-linux-arm64.tar.gz
+./systemd-lite-v0.1.0-linux-arm64/systemd-lite --version
+docker load -i systemd-lite-v0.1.0-linux-arm64-debian13.docker.tar.gz
+```
+
+加载后的镜像名为 `systemd-lite:v0.1.0-debian13-arm64`。如需在同一容器运行七项应用，
+可将解压出的程序放到源码树的 `build/src/systemd-lite`，再按 [示例说明](examples/README.md) 构建。
+
 ## 构建
 
 ```sh
@@ -258,6 +273,9 @@ Apache 的启动器退出后，管理器无法仅凭进程组确定主进程。�
   目录生命周期、成功和失败处理器以及不再需要时自动停止。
 - `m28-transient`、`m29-management`、`m30-limits` 覆盖瞬态 path 和 socket、
   单元管理、连接限制及定时器固定延迟。范围见[兼容性契约](docs/COMPATIBILITY.md)。
+- `m32-reliability`、`m36-config`、`m39-trigger` 检查隔离、关机、限额恢复、目录保留、模板安装和触发限流。
+- `bash tests/real-services/rpm.sh` 在 AlmaLinux 9 和 Rocky Linux 9 中分别验证 Nginx、Apache 和 D-Bus 共存。
+- `m42-batch` 单独运行。8 个客户端启动 256 个实例，强制终止其中 16 个，验证自动恢复、重载和停止，打印启停耗时和常驻内存。
 - `m31-soak` 单独运行。每轮启动 200 个实例，随机终止一个并检查恢复，
   重新加载配置后停止全部实例。检查子进程、作业、文件描述符及常驻内存。
   默认 100 轮，CI 跑 30 轮。相对首轮的常驻内存增量超过 16 MiB 或描述符增量超过 2 时失败。

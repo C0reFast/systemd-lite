@@ -325,6 +325,27 @@ static int transient_set_property(
         ServiceKind kind;
         int r;
 
+        if ((u->type == UNIT_SOCKET && STR_IN_SET(name, "MaxConnections", "MaxConnectionsPerSource")) ||
+            (IN_SET(u->type, UNIT_SOCKET, UNIT_PATH) && streq(name, "TriggerLimitBurst"))) {
+                r = sd_bus_message_read(message, "u", &u32);
+                if (r <= 0)
+                        return r;
+                if (apply) {
+                        if (streq(name, "MaxConnections"))
+                                u->max_connections = u32;
+                        else if (streq(name, "MaxConnectionsPerSource"))
+                                u->max_connections_per_source = u32;
+                        else
+                                u->trigger_burst = u32;
+                }
+                return 1;
+        }
+        if (IN_SET(u->type, UNIT_SOCKET, UNIT_PATH) && streq(name, "TriggerLimitIntervalUSec")) {
+                r = sd_bus_message_read(message, "t", &t);
+                if (r > 0 && apply)
+                        u->trigger_interval = t;
+                return r;
+        }
         if ((u->type == UNIT_SOCKET && streq(name, "Listen")) ||
             (u->type == UNIT_PATH && streq(name, "Paths")))
                 return transient_set_trigger(u, message, apply);

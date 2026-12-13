@@ -27,6 +27,8 @@ int service_prop_execution(
                 return append_strv(reply, u->logs_directories);
         if (streq(property, "LogsDirectoryMode"))
                 return sd_bus_message_append(reply, "u", (uint32_t) u->logs_directory_mode);
+        if (streq(property, "RuntimeDirectoryPreserve"))
+                return sd_bus_message_append(reply, "s", u->preserve_runtime ? "yes" : u->preserve_on_restart ? "restart" : "no");
         if (streq(property, "RuntimeDirectory"))
                 return append_strv(reply, u->runtime_directories);
         if (streq(property, "RuntimeDirectoryMode"))

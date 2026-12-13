@@ -32,6 +32,9 @@ static bool pid_is_descendant(pid_t pid, pid_t root) {
                         return false;
                 if (ppid == root)
                         return true;
+                /* Sibling services share the manager as an ancestor. */
+                if (ppid == getpid_cached())
+                        return false;
                 pid = ppid;
         }
         return false;
@@ -66,6 +69,10 @@ int unit_kill_group(Unit *u, int sig, Set *except) {
                 if (!IN_SET(sig, SIGKILL, SIGCONT, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU))
                         (void) kill(-pgid, SIGCONT);
         }
+
+        /* With no live roots the group signal above covers all known survivors. */
+        if (main_pid <= 0 && control_pid <= 0)
+                return ret;
 
         d = opendir("/proc");
         if (!d)

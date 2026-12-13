@@ -107,11 +107,18 @@ static int parse_boolean_setting(
 
         if (!data) /* accepted but not modelled */
                 return 0;
+        if (streq(lvalue, "RuntimeDirectoryPreserve") && streq(rvalue, "restart")) {
+                ((Unit*) userdata)->preserve_on_restart = true;
+                *(bool*) data = false;
+                return 0;
+        }
         r = parse_boolean(rvalue);
         if (r < 0) {
                 log_syntax(unit, LOG_WARNING, filename, line, r, "Invalid boolean for %s, ignoring: %s", lvalue, rvalue);
                 return 0;
         }
+        if (streq(lvalue, "RuntimeDirectoryPreserve"))
+                ((Unit*) userdata)->preserve_on_restart = false;
         *(bool*) data = r;
         return 0;
 }
@@ -1035,12 +1042,14 @@ static const ConfigTableItem config_items[] = {
         { "Unit", "StartLimitBurst", parse_unsigned_setting, 0, UNIT_OFFSET(restart_burst) },
         { "Unit", "StartLimitIntervalSec", parse_usec_setting, 0, UNIT_OFFSET(restart_interval_usec) },
         { "Unit", "ConditionPathExists", parse_condition, 0, 0 },
+        { "Unit", "ConditionDirectoryNotEmpty", parse_condition, 0, 0 },
         { "Unit", "ConditionPathIsDirectory", parse_condition, 0, 0 },
         { "Unit", "ConditionPathIsSymbolicLink", parse_condition, 0, 0 },
         { "Unit", "ConditionFileNotEmpty", parse_condition, 0, 0 },
         { "Unit", "ConditionFileIsExecutable", parse_condition, 0, 0 },
         { "Unit", "ConditionPathExistsGlob", parse_condition, 0, 0 },
         { "Unit", "AssertPathExists", parse_condition, 0, 0 },
+        { "Unit", "AssertDirectoryNotEmpty", parse_condition, 0, 0 },
         { "Unit", "AssertPathIsDirectory", parse_condition, 0, 0 },
         { "Unit", "AssertPathIsSymbolicLink", parse_condition, 0, 0 },
         { "Unit", "AssertFileNotEmpty", parse_condition, 0, 0 },
@@ -1116,6 +1125,7 @@ static const ConfigTableItem config_items[] = {
         { "Service", "LogsDirectory", parse_strv_setting, 0, UNIT_OFFSET(logs_directories) },
         { "Service", "LogsDirectoryMode", parse_mode_setting, 0, UNIT_OFFSET(logs_directory_mode) },
         { "Service", "RuntimeDirectory", parse_strv_setting, 0, UNIT_OFFSET(runtime_directories) },
+        { "Service", "RuntimeDirectoryPreserve", parse_boolean_setting, 0, UNIT_OFFSET(preserve_runtime) },
         { "Service", "RuntimeDirectoryMode", parse_mode_setting, 0, UNIT_OFFSET(runtime_directory_mode) },
         { "Service", "SyslogIdentifier", ignore_setting, 0, 0 },
         { "Service", "UMask", ignore_setting, 0, 0 },

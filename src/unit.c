@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 
 #include <errno.h>
+#include <sys/utsname.h>
 #include <limits.h>
 #include <fnmatch.h>
 #include <fcntl.h>
@@ -265,6 +266,7 @@ void unit_reset_config(Unit *u) {
         u->cache_directories = strv_free(u->cache_directories);
         u->logs_directories = strv_free(u->logs_directories);
         u->state_directory_mode = u->cache_directory_mode = u->logs_directory_mode = 0755;
+        u->preserve_runtime = u->preserve_on_restart = false;
         u->runtime_directory_mode = 0755;
         u->socket_user = mfree(u->socket_user);
         u->socket_group = mfree(u->socket_group);
@@ -569,6 +571,31 @@ int unit_specifier_printf(Unit *u, const char *format, size_t max_length, char *
                         if (unit_name_to_instance(u->name, &instance) < 0 ||
                             unit_name_unescape(strempty(instance), &value) < 0)
                                 return -EINVAL;
+                        replacement = value;
+                        break;
+                }
+                case 'b':
+                case 'm': {
+                        sd_id128_t id;
+
+                        r = *p == 'b' ? sd_id128_get_boot(&id) : sd_id128_get_machine(&id);
+                        if (r < 0)
+                                return r;
+                        value = strdup(SD_ID128_TO_STRING(id));
+                        if (!value)
+                                return -ENOMEM;
+                        replacement = value;
+                        break;
+                }
+                case 'H':
+                case 'v': {
+                        struct utsname uts;
+
+                        if (uname(&uts) < 0)
+                                return -errno;
+                        value = strdup(*p == 'H' ? uts.nodename : uts.release);
+                        if (!value)
+                                return -ENOMEM;
                         replacement = value;
                         break;
                 }
@@ -1013,7 +1040,7 @@ static int preset_files(Manager *m, char ***ret) {
 }
 
 /* The first matching preset wins. Only named units are processed. */
-static int preset_action(char **presets, const char *name) {
+static int preset_action(char **presets, const char *name, char ***instances) {
         STRV_FOREACH(path, presets) {
                 _cleanup_fclose_ FILE *f = fopen(*path, "re");
                 if (!f)
@@ -1029,8 +1056,22 @@ static int preset_action(char **presets, const char *name) {
                         char *pattern = strtok_r(NULL, WHITESPACE, &rest);
                         if (!action || !pattern || fnmatch(pattern, name, FNM_NOESCAPE) != 0)
                                 continue;
-                        if (streq(action, "enable"))
+                        if (streq(action, "enable")) {
+                                if (streq(pattern, name) && unit_name_is_valid(name, UNIT_NAME_TEMPLATE))
+                                        for (char *id; (id = strtok_r(NULL, WHITESPACE, &rest)); ) {
+                                                _cleanup_free_ char *instance = NULL;
+
+                                                if (IN_SET(*id, '#', ';'))
+                                                        break;
+                                                r = unit_name_replace_instance(name, id, &instance);
+                                                if (r < 0)
+                                                        return r;
+                                                r = strv_consume(instances, TAKE_PTR(instance));
+                                                if (r < 0)
+                                                        return r;
+                                        }
                                 return 1;
+                        }
                         if (streq(action, "disable"))
                                 return 0;
                         if (streq(action, "ignore"))
@@ -1148,12 +1189,23 @@ int manager_install_unit_files(
                                 r = -EINVAL;
                                 goto fail;
                         }
-                        r = preset_action(presets, *file);
+                        _cleanup_strv_free_ char **instances = NULL;
+                        r = preset_action(presets, *file, &instances);
                         if (r < 0)
                                 goto fail;
                         if (r == 2 || (r == 0 && streq(method, "PresetUnitFilesEnable")) ||
                             (r == 1 && streq(method, "PresetUnitFilesDisable")))
                                 continue;
+                        if (!strv_isempty(instances)) {
+                                STRV_FOREACH(instance, instances) {
+                                        Unit *target = manager_load_unit(m, *instance);
+                                        r = target ? enable_one_unit(m, target, config, force, &visited,
+                                                                     &install_info, &changes, &n) : -EINVAL;
+                                        if (r < 0)
+                                                goto fail;
+                                }
+                                continue;
+                        }
                         if (r == 0) {
                                 Unit *target = manager_load_unit(m, *file);
                                 r = target ? disable_one_unit(m, target, config, &visited, &install_info, &changes, &n) : -EINVAL;

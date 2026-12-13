@@ -55,6 +55,7 @@ static bool path_spec_good(Unit *u _unused_, PathSpec *p, bool initial) {
 }
 
 void path_disarm(Unit *u) {
+        u->path_recheck = false;
         u->path_source = sd_event_source_disable_unref(u->path_source);
         u->path_inotify_fd = safe_close(u->path_inotify_fd);
 }
@@ -68,6 +69,16 @@ static void path_trigger(Unit *u) {
                 return;
         }
         if (service->active_state != UNIT_ACTIVE && service->phase == PHASE_IDLE && !service->start_requested) {
+                /* A oneshot can exit while its start job is still being completed.
+                 * Recheck after dispatch instead of merging into that job. */
+                if (service->job) {
+                        path_disarm(u);
+                        u->path_recheck = true;
+                        unit_set_state(u, UNIT_ACTIVE, "running");
+                        return;
+                }
+                if (!unit_trigger_allowed(u))
+                        return;
                 j = manager_enqueue_job(u->manager, service, JOB_START);
                 if (j)
                         manager_queue_job(u->manager, j);
@@ -127,7 +138,7 @@ int path_arm_full(Unit *u, bool check_level) {
         for (PathSpec *p = u->paths; p; p = p->next)
                 if (path_spec_good(u, p, /* initial= */ true) && check_level) {
                         path_trigger(u);
-                        if (streq_ptr(u->substate, "running"))
+                        if (u->active_state == UNIT_FAILED || streq_ptr(u->substate, "running"))
                                 return 0;
                         check_level = false;
                 }
@@ -192,8 +203,7 @@ int path_arm_full(Unit *u, bool check_level) {
         r = sd_event_add_io(m->event, &u->path_source, u->path_inotify_fd, EPOLLIN, path_dispatch_io, u);
         if (r < 0)
                 return r;
-        if (u->trigger_interval > 0 && u->trigger_burst > 0)
-                (void) sd_event_source_set_ratelimit(u->path_source, u->trigger_interval, u->trigger_burst);
+        (void) sd_event_source_set_ratelimit(u->path_source, 2 * USEC_PER_SEC, 150);
         unit_set_state(u, UNIT_ACTIVE, "waiting");
         return 0;
 }

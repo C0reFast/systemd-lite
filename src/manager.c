@@ -344,6 +344,8 @@ static bool unit_conditions_met(Unit *u, bool assertion) {
                         met = access(c->argument, F_OK) >= 0;
                 else if (streq(kind, "PathExistsGlob"))
                         met = glob_exists(c->argument) > 0;
+                else if (streq(kind, "DirectoryNotEmpty"))
+                        met = dir_is_empty_at(AT_FDCWD, c->argument, true) == 0;
                 else if (streq(kind, "PathIsSymbolicLink"))
                         met = lstat(c->argument, &st) >= 0 && S_ISLNK(st.st_mode);
                 else if (stat(c->argument, &st) < 0)
@@ -364,6 +366,20 @@ static bool unit_conditions_met(Unit *u, bool assertion) {
                         return false;
         }
         return !has_trigger || trigger_met;
+}
+
+bool unit_trigger_allowed(Unit *u) {
+        u->trigger_limit.interval = u->trigger_interval;
+        u->trigger_limit.burst = u->trigger_burst;
+        if (ratelimit_below(&u->trigger_limit))
+                return true;
+
+        if (u->type == UNIT_SOCKET)
+                socket_close_fds(u);
+        else
+                path_disarm(u);
+        unit_mark_failed(u, "trigger-limit-hit");
+        return false;
 }
 
 int unit_start_now(Unit *u) {
@@ -1001,8 +1017,19 @@ void manager_request_shutdown(Manager *m) {
                 u->restart_after_stop = false;
                 if (u->job && u->job->kind != JOB_STOP)
                         manager_finish_job(m, u, "canceled");
-                if (!IN_SET(u->active_state, UNIT_INACTIVE, UNIT_FAILED) || u->main_pid > 0)
-                        (void) unit_stop_now(u);
+                u->deferred_stop = !IN_SET(u->active_state, UNIT_INACTIVE, UNIT_FAILED) ||
+                                   u->main_pid > 0 || u->control_pid > 0 || u->phase != PHASE_IDLE;
+        }
+
+        /* A reload may have introduced an ordering cycle among active units.
+         * Break only the cyclic wait so PID 1 can still exit. */
+        _cleanup_set_free_ Set *visiting = NULL, *done = NULL;
+        for (Unit *u = m->units; u; u = u->next) {
+                if (!u->deferred_stop || visit_order(u, NULL, true, &visiting, &done) >= 0)
+                        continue;
+                visiting = set_free(visiting);
+                u->deferred_stop = false;
+                (void) unit_stop_now(u);
         }
         /* The daemon loop keeps pumping until all stop jobs settle; do not
          * run the event loop re-entrantly from a signal callback here. */

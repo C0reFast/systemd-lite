@@ -313,7 +313,7 @@ static int plan_start(Unit *root, const Job *request, Set *restarting, bool comm
         if (request && request->isolate)
                 for (Unit *other = root->manager->units; other; other = other->next)
                         if (!set_contains(closure, other) && !other->ignore_on_isolate &&
-                            !IN_SET(other->active_state, UNIT_INACTIVE, UNIT_FAILED)) {
+                            (other->start_requested || !IN_SET(other->active_state, UNIT_INACTIVE, UNIT_FAILED))) {
                                 r = set_ensure_put(&conflicts, NULL, other);
                                 if (r < 0)
                                         return r;
@@ -712,6 +712,15 @@ int manager_run_pending(Manager *m) {
                         progressed |= unit_stop_pending(u);
                         progressed |= unit_start_pending(u);
                 }
+                for (Unit *u = m->units; u; u = u->next)
+                        if (u->path_recheck && u->active_state == UNIT_ACTIVE && !m->shutting_down) {
+                                Unit *target = trigger_unit(u);
+                                if (!target || target->job)
+                                        continue;
+                                if (path_arm(u) < 0)
+                                        unit_mark_failed(u, "resources");
+                                progressed = true;
+                        }
                 if (!progressed)
                         break;
         }

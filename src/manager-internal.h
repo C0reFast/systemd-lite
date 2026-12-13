@@ -28,6 +28,7 @@ int unit_watch_external_pid(Unit *u);
 void unit_adopt_daemon(Unit *u, pid_t pid);
 void unit_exec_ready(Unit *u, pid_t pid);
 void unit_notify(Unit *u, const char *key, const char *value);
+bool unit_trigger_allowed(Unit *u);
 Unit* trigger_unit(Unit *u);
 void trigger_service_notify(Unit *service);
 void timer_consume_elapsed(Unit *u);

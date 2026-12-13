@@ -1165,6 +1165,7 @@ void unit_reset_failed(Unit *u) {
         u->n_restarts = 0;
         u->restart_window_start = 0;
         u->n_starts = 0;
+        ratelimit_reset(&u->trigger_limit);
         (void) unit_save_state(u);
         if (u->active_state == UNIT_FAILED) {
                 unit_set_result(u, "success");
@@ -1472,6 +1473,7 @@ static const sd_bus_vtable bus_service_vtable[] = {
         UNIT_PROP("CacheDirectoryMode", "u", service_prop_execution, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("LogsDirectory", "as", service_prop_execution, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("LogsDirectoryMode", "u", service_prop_execution, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("RuntimeDirectoryPreserve", "s", service_prop_execution, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("RuntimeDirectory", "as", service_prop_execution, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("RuntimeDirectoryMode", "u", service_prop_execution, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("EnvironmentFiles", "a(sb)", unit_prop_environment_files, SD_BUS_VTABLE_PROPERTY_CONST),

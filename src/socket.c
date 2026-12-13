@@ -155,8 +155,7 @@ int socket_open_fds(Unit *u, Unit *adopted) {
                 /* Upstream socket_watch_fds(): bound level-triggered polling
                  * so a service that has not drained its queue yet cannot
                  * monopolize the event loop. Accept=no defaults: 15/2s. */
-                if (u->trigger_interval > 0 && u->trigger_burst > 0)
-                        (void) sd_event_source_set_ratelimit(s->source, u->trigger_interval, u->trigger_burst);
+                (void) sd_event_source_set_ratelimit(s->source, 2 * USEC_PER_SEC, u->accept ? 150 : 15);
         }
         return 0;
 }
@@ -296,6 +295,8 @@ static int socket_dispatch_io(
                         u->n_refused++;
                         return 0;
                 }
+                if (!unit_trigger_allowed(u))
+                        return 0;
                 xsprintf(id, "%" PRIu64, ++u->manager->next_connection_id);
                 if (unit_name_replace_instance(u->socket_service, id, &name) < 0)
                         return 0;
@@ -322,6 +323,8 @@ static int socket_dispatch_io(
             service->phase != PHASE_IDLE)
                 return 0;
 
+        if (!unit_trigger_allowed(u))
+                return 0;
         j = manager_enqueue_job(u->manager, service, JOB_START);
         if (!j)
                 return -ENOMEM;

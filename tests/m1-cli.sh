@@ -3,6 +3,7 @@ set -euo pipefail
 source "$(dirname "$0")/require-test-container.sh"
 
 binary=$(realpath "${1:?}")
+[[ $("$binary" --version) == "systemd-lite "* ]]
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 export SYSTEMD_LITE_RUNTIME="$root/run"

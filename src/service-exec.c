@@ -112,6 +112,8 @@ int unit_prepare_directories(Unit *u) {
 }
 
 void unit_release_directories(Unit *u) {
+        if (u->preserve_runtime || (u->preserve_on_restart && u->restart_after_stop))
+                return;
         STRV_FOREACH(path, u->created_directories) {
                 _cleanup_free_ char *name = NULL;
                 _cleanup_close_ int parent = chase_and_open_parent(*path, NULL, CHASE_PROHIBIT_SYMLINKS, &name);

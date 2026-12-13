@@ -73,7 +73,7 @@ int unit_save_state(Unit *u) {
                      "activated=%" PRIu64 "\ntrigger_real=%" PRIu64 "\ntrigger_mono=%" PRIu64 "\n"
                      "code=%d\nexit_status=%d\nstart_mono=%" PRIu64 "\nexit_mono=%" PRIu64 "\n"
                      "active_mono=%" PRIu64 "\ninactive_mono=%" PRIu64 "\n"
-                     "n_restarts=%u\nstatus=%s\n",
+                     "start_window=%" PRIu64 "\nstarts=%u\nn_restarts=%u\nstatus=%s\n",
                      sd_id128_get_boot(&boot) >= 0 ? SD_ID128_TO_STRING(boot) : "",
                      SD_ID128_TO_STRING(u->invocation_id),
                      unit_active_state_to_string(u->active_state),
@@ -87,7 +87,7 @@ int unit_save_state(Unit *u) {
                      u->activated_monotonic, u->last_trigger_real, u->last_trigger_monotonic,
                      u->exit_code, u->exit_status, u->start_timestamp_monotonic, u->exit_timestamp_monotonic,
                      u->active_enter.monotonic, u->inactive_enter.monotonic,
-                     u->n_restarts,
+                     u->restart_window_start, u->n_starts, u->n_restarts,
                      u->status_text ?: "") < 0)
                 return -ENOMEM;
         r = write_string_file(fn, content, WRITE_STRING_FILE_CREATE|WRITE_STRING_FILE_ATOMIC);
@@ -306,6 +306,10 @@ static void unit_deserialize_state(Unit *u, const char *content) {
                         (void) safe_atou64(eq, &u->active_enter.monotonic);
                 else if (streq(line, "inactive_mono"))
                         (void) safe_atou64(eq, &u->inactive_enter.monotonic);
+                else if (streq(line, "start_window"))
+                        (void) safe_atou64(eq, &u->restart_window_start);
+                else if (streq(line, "starts"))
+                        (void) safe_atou(eq, &u->n_starts);
                 else if (streq(line, "n_restarts"))
                         (void) safe_atou(eq, &u->n_restarts);
                 else if (streq(line, "status") && !isempty(eq))

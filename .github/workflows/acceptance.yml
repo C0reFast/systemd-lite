@@ -1,6 +1,9 @@
 name: Container acceptance
 
-on: [push, pull_request]
+on:
+  push:
+    branches: ["**"]
+  pull_request:
 
 permissions:
   contents: read
@@ -25,6 +28,10 @@ jobs:
         env:
           SL_SOAK_ROUNDS: '30'
         run: bash tests/container-test.sh build/src/systemd-lite m31-soak localhost/systemd-lite-test:debian-13
+      - name: Exercise concurrent recovery and RPM services
+        run: |
+          bash tests/container-test.sh build/src/systemd-lite m42-batch localhost/systemd-lite-test:debian-13
+          bash tests/real-services/rpm.sh
       - name: Exercise seven packaged services together on Debian 13
         run: bash tests/real-services/run.sh
       - name: Build and boot the standalone multi-service example

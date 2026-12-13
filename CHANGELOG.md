@@ -2,7 +2,15 @@
 
 按 Git 提交日期倒序归档。括号内为可用 `git show` 查阅的短提交号，同一问题的连续修改合并叙述。
 
-## 未发布 · 2026-12-13
+## 0.1.0 · 2026-12-13
+
+### 首次发布
+
+- M32～M34 修复 isolate 后排队服务仍会启动的问题。快照保留启动限额，关机时按反向依赖顺序等待清理钩子，减少进程归属查询。
+- M35 增加 AlmaLinux 9 和 Rocky Linux 9 的 Nginx、Apache、D-Bus 共存测试，保留 Debian 13 七服务示例。
+- M36～M38 新增非空目录条件和断言、四个说明符、RuntimeDirectoryPreserve、模板 preset 实例列表以及 RemainAfterExit 属性写入。
+- M39～M40 瞬态 socket 和 path 支持触发限额，瞬态 socket 支持连接限额。修复一次性任务结束时路径再次触发丢失的问题。超限后进入 failed，可用 reset-failed 清除。
+- M41～M44 增加 256 实例并发故障恢复与计时测试、`--version`、amd64 和 arm64 原生发布构建、镜像启动检查、压缩包和 SHA256SUMS。
 
 ### M22～M31 服务监督、激活和稳定性
 

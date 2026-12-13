@@ -512,12 +512,22 @@ static int method_set_unit_properties(sd_bus_message *message, void *userdata, s
         r = sd_bus_message_enter_container(message, 'a', "(sv)");
         if (r < 0)
                 return r;
+        int remain = -1;
         bool changed[3] = {};
         while ((r = sd_bus_message_enter_container(message, 'r', "sv")) > 0) {
                 const char *key;
                 r = sd_bus_message_read(message, "s", &key);
                 if (r < 0)
                         return r;
+                if (streq(key, "RemainAfterExit")) {
+                        r = sd_bus_message_read(message, "v", "b", &remain);
+                        if (r <= 0)
+                                return r < 0 ? r : -EINVAL;
+                        r = sd_bus_message_exit_container(message);
+                        if (r < 0)
+                                return r;
+                        continue;
+                }
                 usec_t *value = streq(key, "RestartUSec") ? &restart :
                                 streq(key, "TimeoutStartUSec") ? &start :
                                 streq(key, "TimeoutStopUSec") ? &stop : NULL;
@@ -536,7 +546,7 @@ static int method_set_unit_properties(sd_bus_message *message, void *userdata, s
         r = sd_bus_message_exit_container(message);
         if (r < 0)
                 return r;
-        if (!changed[0] && !changed[1] && !changed[2])
+        if (remain < 0 && !changed[0] && !changed[1] && !changed[2])
                 return sd_bus_reply_method_return(message, NULL);
 
         base = manager_unit_config_path(m, runtime);
@@ -586,6 +596,11 @@ static int method_set_unit_properties(sd_bus_message *message, void *userdata, s
                 if (strv_extendf(&settings, "%s%" PRIu64 "us", keys[i], values[i]) < 0)
                         return -ENOMEM;
         }
+        if (remain >= 0 || (previous && find_line_startswith(previous, "RemainAfterExit="))) {
+                bool value = remain >= 0 ? remain : u->remain_after_exit;
+                if (strv_extendf(&settings, "RemainAfterExit=%s", value ? "yes" : "no") < 0)
+                        return -ENOMEM;
+        }
         _cleanup_free_ char *body = strv_join(settings, "\n");
         if (!body)
                 return -ENOMEM;
@@ -595,6 +610,8 @@ static int method_set_unit_properties(sd_bus_message *message, void *userdata, s
         r = write_string_file_at(fd, SL_PROPERTIES_FILE, content, WRITE_STRING_FILE_CREATE|WRITE_STRING_FILE_ATOMIC);
         if (r < 0)
                 return r;
+        if (remain >= 0)
+                u->remain_after_exit = remain;
         u->restart_usec = restart;
         u->timeout_start_usec = start;
         u->timeout_stop_usec = stop;

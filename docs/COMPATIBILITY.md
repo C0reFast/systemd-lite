@@ -58,8 +58,21 @@
   StopWhenUnneeded 在最后一个活跃或等待启动的使用方退出后停止服务。
 - [M30](../tests/m30-limits.sh) Accept=yes 支持 MaxConnections 与
   MaxConnectionsPerSource，来源为 IP 地址或 Unix 对端 UID。socket 和 path
-  的事件源支持 TriggerLimitIntervalSec 和 TriggerLimitBurst。FixedRandomDelay
+  的触发请求支持 TriggerLimitIntervalSec 和 TriggerLimitBurst。FixedRandomDelay
   用机器 ID 和单元名生成固定延迟。机器 ID 不可用时使用全零密钥。
+
+## 0.1.0 新增行为
+
+- [M32～M34](../tests/m32-reliability.sh) 隔离目标会取消目标之外仍在等待的启动。
+  同一 boot ID 的快照保留启动限额窗口及计数。管理器收到退出信号后按启动排序的反序停止服务，
+  等待停止钩子结束。遇到排序环时打破等待，继续关机。
+- [M36～M38](../tests/m36-config.sh) 支持 ConditionDirectoryNotEmpty、AssertDirectoryNotEmpty，
+  以及启动 ID、机器 ID、主机名和内核版本说明符 `%b %m %H %v`。
+  RuntimeDirectoryPreserve=yes 保留运行目录，restart 在重启时保留。
+  指定模板的 preset 支持 `enable worker@.service red blue` 形式的实例列表。
+- [M39～M40](../tests/m39-trigger.sh) 瞬态 socket 接受 MaxConnections、MaxConnectionsPerSource。
+  瞬态 socket 和 path 都接受 TriggerLimitIntervalUSec、TriggerLimitBurst。实际触发超过限额时
+  停止监听并报告 `trigger-limit-hit`，reset-failed 清空计数。
 
 ## 范围
 
@@ -196,7 +209,7 @@ GAPS.md，对齐后从该清单移除并在此增补。
 
 - GetUnit、LoadUnit、RefUnit、UnrefUnit
 - LinkUnitFiles、PresetUnitFiles、PresetUnitFilesWithMode、RevertUnitFiles
-- SetUnitProperties（文件服务的 RestartUSec、TimeoutStartUSec、TimeoutStopUSec）
+- SetUnitProperties（文件服务的 RestartUSec、TimeoutStartUSec、TimeoutStopUSec、RemainAfterExit）
 - StartUnit、StopUnit、RestartUnit、ReloadUnit、TryRestartUnit
 - KillUnit（含 Unit 对象上的 `Kill`）
 - StartTransientUnit
