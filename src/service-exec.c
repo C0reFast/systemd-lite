@@ -1,0 +1,450 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+
+#include <errno.h>
+#include <fcntl.h>
+#include <grp.h>
+#include <pwd.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "sd-daemon.h"
+
+#include "alloc-util.h"
+#include "env-file.h"
+#include "env-util.h"
+#include "extract-word.h"
+#include "fd-util.h"
+#include "fileio.h"
+#include "fs-util.h"
+#include "io-util.h"
+#include "log.h"
+#include "mkdir.h"
+#include "parse-util.h"
+#include "path-util.h"
+#include "process-util.h"
+#include "signal-util.h"
+#include "string-util.h"
+#include "strv.h"
+#include "user-util-lite.h"
+#include "user-util.h"
+
+extern char **environ;
+#include "manager-internal.h"
+
+static int unit_exec_ready_handler(sd_event_source *s _unused_, int fd, uint32_t revents, void *userdata);
+
+/* --- process supervision -------------------------------------------------- */
+
+static int unit_build_environment(Unit *u, char ***ret) {
+        _cleanup_strv_free_ char **env = NULL;
+
+        STRV_FOREACH(name, u->pass_environment) {
+                const char *v = secure_getenv(*name);
+                if (v && strv_extendf(&env, "%s=%s", *name, v) < 0)
+                        return -ENOMEM;
+        }
+        char **configured = strv_env_merge(env, u->manager->environment, u->environment);
+        if (!configured)
+                return -ENOMEM;
+        strv_free(env);
+        env = configured;
+        STRV_FOREACH(fn, u->environment_files) {
+                _cleanup_strv_free_ char **file_env = NULL;
+                const char *path = *fn;
+                bool optional = path[0] == '-';
+                int r;
+
+                if (optional)
+                        path++;
+                r = load_env_file(NULL, path, &file_env);
+                if (r < 0 && !optional)
+                        return log_error_errno(r, "%s: cannot read EnvironmentFile %s: %m", u->name, path);
+                STRV_FOREACH(e, file_env)
+                        if (strv_env_replace_strdup(&env, *e) < 0)
+                                return -ENOMEM;
+        }
+
+        /* systemd.exec(5) "Environment Variables Set or Propagated by the
+         * Service Manager": identity variables are generated from the passwd
+         * entry of the user the process runs as (User=, else the manager's
+         * euid), but the manager's own environment block takes precedence
+         * over generated values (source order in systemd.exec(5)), and unit
+         * Environment=/EnvironmentFile= assignments take precedence over
+         * both. */
+        /* /etc/passwd only: glibc getpwnam/getpwuid (also the _r variants)
+         * dlopen NSS modules, which a static binary must not do; distro
+         * nsswitch lists sss, whose module is absent in minimal images and
+         * crashes glibc with SIGFPE. */
+        _cleanup_free_ struct passwd *pw_storage = NULL;
+        struct passwd *pw = NULL;
+        if (u->user)
+                (void) lite_getpwnam(u->user, &pw_storage);
+        else
+                (void) lite_getpwuid(geteuid(), &pw_storage);
+        pw = pw_storage;
+        if (u->user && !pw)
+                log_warning("Cannot resolve passwd entry for user '%s', not setting $USER/$LOGNAME/$HOME/$SHELL.", u->user);
+        if (pw) {
+                /* With User= the generated identity describes the target
+                 * user and wins over the manager's inherited environment;
+                 * without User= the inherited value (if any) wins. */
+                if ((pw->pw_name && !strv_env_get(env, "USER") &&
+                     (u->user || !secure_getenv("USER")) &&
+                     strv_extendf(&env, "USER=%s", pw->pw_name) < 0) ||
+                    (pw->pw_name && !strv_env_get(env, "LOGNAME") &&
+                     (u->user || !secure_getenv("LOGNAME")) &&
+                     strv_extendf(&env, "LOGNAME=%s", pw->pw_name) < 0) ||
+                    (pw->pw_dir && !strv_env_get(env, "HOME") &&
+                     (u->user || !secure_getenv("HOME")) &&
+                     strv_extendf(&env, "HOME=%s", pw->pw_dir) < 0) ||
+                    (pw->pw_shell && !strv_env_get(env, "SHELL") &&
+                     (u->user || !secure_getenv("SHELL")) &&
+                     strv_extendf(&env, "SHELL=%s", pw->pw_shell) < 0))
+                        return -ENOMEM;
+        }
+        if (u->manager->user_mode) {
+                if (!strv_env_get(env, "XDG_RUNTIME_DIR")) {
+                        const char *xrd = secure_getenv("XDG_RUNTIME_DIR");
+                        if (xrd && strv_extendf(&env, "XDG_RUNTIME_DIR=%s", xrd) < 0)
+                                return -ENOMEM;
+                }
+                /* The user manager's session bus address, so clients inside
+                 * the service (and shells it spawns) reach the right bus. */
+                if (!strv_env_get(env, "DBUS_SESSION_BUS_ADDRESS")) {
+                        const char *xrd = secure_getenv("XDG_RUNTIME_DIR");
+                        _cleanup_free_ char *address = NULL;
+                        if (xrd) {
+                                address = path_join(xrd, "bus");
+                                if (!address)
+                                        return -ENOMEM;
+                                if (strv_extendf(&env, "DBUS_SESSION_BUS_ADDRESS=unix:path=%s", address) < 0)
+                                        return -ENOMEM;
+                        }
+                }
+        }
+
+        /* systemd.exec(5): assignments keep $VAR literal; expansion happens
+         * only on Exec* command lines (replace_env_argv at spawn). */
+        if (!env) {
+                env = new0(char*, 1);
+                if (!env)
+                        return -ENOMEM;
+        }
+        *ret = TAKE_PTR(env);
+        return 0;
+}
+
+int unit_child_handler(sd_event_source *s, const siginfo_t *si, void *userdata) {
+        Unit *u = ASSERT_PTR(userdata);
+
+        if (s == u->main_child_source)
+                u->main_child_source = sd_event_source_disable_unref(u->main_child_source);
+        else if (s == u->child_source)
+                u->child_source = sd_event_source_disable_unref(u->child_source);
+        else {
+                sd_event_source_disable_unref(s);
+                if (si->si_pid != u->main_pid && si->si_pid != u->running_pid)
+                        return 0;
+        }
+        unit_child_exited(u, si->si_pid, si->si_code, si->si_status);
+        return 0;
+}
+
+static void child_fail(int fd) {
+        uint8_t b = 0;
+        if (fd >= 0)
+                (void) loop_write(fd, &b, sizeof b);
+        _exit(203); /* EXIT_EXEC */
+}
+
+int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process) {
+        _cleanup_strv_free_ char **env = NULL, **argv = NULL;
+        _cleanup_free_ char *executable = NULL;
+        _cleanup_free_ int *except_fds = NULL;
+        _cleanup_strv_free_ char **socket_names = NULL;
+        size_t n_socket_fds = 0;
+        int exec_pipe[2] = EBADF_PAIR, r;
+        pid_t pid;
+
+        assert(command);
+        assert(command->argv && command->argv[0]);
+
+        bool simple_start = main_process && u->service_kind == SERVICE_SIMPLE;
+        bool exec_start = main_process && u->service_kind == SERVICE_EXEC;
+        bool lookup_in_child = simple_start || exec_start || command->ignore_failure;
+
+        if (!lookup_in_child) {
+                r = find_executable_full(command->path, NULL, u->exec_search_path, true, &executable, NULL);
+                if (r < 0) {
+                        log_error_errno(r, "%s: cannot find executable %s: %m", u->name, command->path);
+                        return r;
+                }
+        }
+
+        r = unit_build_environment(u, &env);
+        if (r < 0)
+                return r;
+
+        if (pipe2(exec_pipe, O_CLOEXEC) < 0)
+                return -errno;
+        if (exec_start) {
+                r = fd_nonblock(exec_pipe[0], true);
+                if (r < 0) {
+                        safe_close_pair(exec_pipe);
+                        return r;
+                }
+        }
+
+        if (main_process && phase == PHASE_START && u->type == UNIT_SERVICE) {
+                r = unit_collect_socket_fds(u, &except_fds, &socket_names, &n_socket_fds);
+                if (r < 0) {
+                        safe_close_pair(exec_pipe);
+                        return r;
+                }
+        }
+
+        /* Mirror upstream exec-invoke: the child keeps only stdio, the
+         * listening fds and the exec status pipe; everything else the
+         * manager holds must not leak into the service. Listening fds come
+         * first so FORK_PACK_FDS places them at SD_LISTEN_FDS_START; the
+         * exec pipe follows and keeps CLOEXEC so its closure signals
+         * execve() success to the manager. */
+        if (!GREEDY_REALLOC(except_fds, n_socket_fds + 1)) {
+                safe_close_pair(exec_pipe);
+                return -ENOMEM;
+        }
+        except_fds[n_socket_fds] = exec_pipe[1];
+        /* StandardInput/Output/ErrorFileDescriptor: connect the client's
+         * descriptors to the child's stdio (exec-invoke setup_input/output).
+         * rearrange_stdio() consumes them, so they must not be packed. */
+        int stdio_fds[3] = { u->stdin_fd, u->stdout_fd, u->stderr_fd };
+        bool have_stdio_fds = u->stdin_fd >= 0 || u->stdout_fd >= 0 || u->stderr_fd >= 0;
+        ForkFlags fork_flags = FORK_RESET_SIGNALS|FORK_CLOSE_ALL_FDS|FORK_PACK_FDS;
+        if (have_stdio_fds)
+                fork_flags |= FORK_REARRANGE_STDIO;
+        r = safe_fork_full(u->name, have_stdio_fds ? stdio_fds : NULL, except_fds, n_socket_fds + 1,
+                           fork_flags, &pid);
+        if (r < 0) {
+                safe_close_pair(exec_pipe);
+                return r;
+        }
+        if (r == 0) {
+                /* Child. */
+                _cleanup_strv_free_ char **merged = NULL;
+                size_t n_listen = n_socket_fds;
+                /* pack_fds() rewrote except_fds[] in place with the new
+                 * numbers; the exec write end is not necessarily
+                 * SD_LISTEN_FDS_START+n_listen if a target slot was busy. */
+                int exec_write_fd = except_fds[n_listen];
+
+                /* exec-invoke.c: unless SameProcessGroup=yes the service gets
+                 * its own session/process group, so KillMode=control-group /
+                 * mixed can signal the whole group with kill(-pid). */
+                if (!u->same_pgrp && setsid() < 0)
+                        child_fail(exec_write_fd);
+
+                /* F_DUPFD in pack_fds() does not carry O_CLOEXEC over to the
+                 * new descriptor; restore it so execve() closes the write
+                 * end and the parent sees EOF (upstream exec-invoke keeps
+                 * exec_fd CLOEXEC for exactly this reason). */
+                if (fd_cloexec(exec_write_fd, true) < 0)
+                        child_fail(exec_write_fd);
+
+                /* exec_pipe[0] was already closed by FORK_CLOSE_ALL_FDS. */
+                /* Listening fds must survive execve(); the exec pipe must not. */
+                for (size_t i = 0; i < n_listen; i++) {
+                        if (fd_cloexec(except_fds[i], false) < 0)
+                                child_fail(exec_write_fd);
+                        /* Upstream flag_fds(): passed sockets are blocking
+                         * unless NonBlocking=yes (not supported here). */
+                        if (fd_nonblock(except_fds[i], false) < 0)
+                                child_fail(exec_write_fd);
+                }
+
+                /* Resolve credentials before chdir: WorkingDirectory=~ is
+                 * the home of the user the process will run as, taken from
+                 * passwd (systemd.exec(5)), never from the manager's own
+                 * inherited $HOME. */
+                _cleanup_free_ struct passwd *pw = NULL;
+                if (u->user || u->group) {
+                        gid_t gid = getgid();
+                        uid_t uid = getuid();
+                        if (u->group) {
+                                _cleanup_free_ struct group *gr = NULL;
+                                (void) lite_getgrnam(u->group, &gr);
+                                if (!gr)
+                                        child_fail(exec_write_fd);
+                                gid = gr->gr_gid;
+                        }
+                        if (u->user) {
+                                (void) lite_getpwnam(u->user, &pw);
+                                if (!pw)
+                                        child_fail(exec_write_fd);
+                                uid = pw->pw_uid;
+                                if (!u->group)
+                                        gid = pw->pw_gid;
+                        }
+                        if (maybe_setgroups(0, NULL) < 0 || setgid(gid) < 0 || setuid(uid) < 0)
+                                child_fail(exec_write_fd);
+                }
+
+                if (u->working_directory) {
+                        const char *wd = u->working_directory;
+                        if (streq(wd, "~")) {
+                                if (!pw)
+                                        (void) lite_getpwuid(geteuid(), &pw);
+                                wd = pw && !isempty(pw->pw_dir) ? pw->pw_dir : "/";
+                        }
+                        if (chdir(wd) < 0 && !(u->working_directory_missing_ok && IN_SET(errno, ENOENT, EACCES)))
+                                child_fail(exec_write_fd);
+                }
+
+                /* StandardError=null: discard stderr (systemd.exec(5)). */
+                if (u->standard_error && streq(u->standard_error, "null")) {
+                        int null_fd = open("/dev/null", O_WRONLY|O_CLOEXEC);
+                        if (null_fd < 0)
+                                child_fail(exec_write_fd);
+                        if (dup2(null_fd, STDERR_FILENO) < 0)
+                                child_fail(exec_write_fd);
+                        safe_close(null_fd);
+                }
+
+                /* Merge the configured environment into the inherited one. */
+                merged = strv_env_merge(environ, env);
+                if (!merged)
+                        child_fail(exec_write_fd);
+
+                if (u->type == UNIT_SERVICE && (main_process || IN_SET(u->notify_access, NOTIFY_EXEC, NOTIFY_ALL))) {
+                        _cleanup_free_ char *notify_path = path_join(u->manager->runtime_root, "systemd/notify");
+                        if (!notify_path || strv_env_assign(&merged, "NOTIFY_SOCKET", notify_path) < 0)
+                                child_fail(exec_write_fd);
+                }
+
+                if (n_listen > 0) {
+                        _cleanup_free_ char *names = strv_join(socket_names, ":");
+                        if (!names || strv_env_assignf(&merged, "LISTEN_PID", PID_FMT, getpid_cached()) < 0 ||
+                            strv_env_assignf(&merged, "LISTEN_FDS", "%zu", n_listen) < 0 ||
+                            strv_env_assign(&merged, "LISTEN_FDNAMES", names) < 0)
+                                child_fail(exec_write_fd);
+                }
+
+                STRV_FOREACH(name, u->unset_environment)
+                        strv_env_unset(merged, *name);
+
+                if (lookup_in_child &&
+                    find_executable_full(command->path, NULL, u->exec_search_path, true, &executable, NULL) < 0)
+                        child_fail(exec_write_fd);
+
+                if (exec_start) {
+                        const uint8_t marker = 1;
+                        if (loop_write(exec_write_fd, &marker, sizeof marker) < 0)
+                                child_fail(exec_write_fd);
+                }
+                if (!command->no_env_expand &&
+                    replace_env_argv(command->argv, merged, &argv, NULL, NULL) < 0)
+                        child_fail(exec_write_fd);
+
+                execve(executable, argv ?: command->argv, merged);
+                child_fail(exec_write_fd);
+        }
+
+        safe_close(exec_pipe[1]);
+
+        if (!main_process && u->main_pid > 0 && u->running_pid == u->main_pid && u->child_source) {
+                /* A control command has its own watcher. Keep the main
+                 * child registered even after that command has exited. */
+                u->main_child_source = TAKE_PTR(u->child_source);
+                u->main_exec_fd = TAKE_FD(u->exec_fd);
+                u->exec_source = sd_event_source_disable_unref(u->exec_source);
+        }
+
+        command->pid = pid;
+        dual_timestamp_now(&command->started);
+        command->exited = (dual_timestamp) {};
+        command->code = command->status = 0;
+        u->running_command = command;
+        u->running_phase = phase;
+        u->running_pid = pid;
+        if (main_process) {
+                if (phase == PHASE_START)
+                        u->main_ignore_failure = command->ignore_failure;
+                u->main_pid = u->exec_main_pid = pid;
+                u->exit_timestamp = u->exit_timestamp_monotonic = 0;
+                u->exit_code = u->exit_status = 0;
+                u->main_pid_external = false;
+                u->main_pid_starttime = pid_starttime(pid);
+                u->main_pgid = u->same_pgrp ? 0 : pid;
+                u->start_timestamp = now(CLOCK_REALTIME);
+                u->start_timestamp_monotonic = now(CLOCK_MONOTONIC);
+                /* Type=dbus: readiness is the bus name appearing, not the
+                 * exec itself; watch it from spawn so a fast owner is not
+                 * missed. */
+                if (phase == PHASE_START && u->service_kind == SERVICE_DBUS)
+                        (void) bus_unit_watch_name(u);
+        } else {
+                u->control_pid = pid;
+                u->control_starttime = pid_starttime(pid);
+        }
+
+        r = sd_event_add_child(u->manager->event, &u->child_source, pid, WEXITED, unit_child_handler, u);
+        if (r < 0) {
+                safe_close(exec_pipe[0]);
+                return r;
+        }
+        u->exec_fd = exec_pipe[0];
+        u->exec_handoff = false;
+        /* For Type=exec, handle the exec handshake before a fast main
+         * process's exit. Other commands retain their normal event priority. */
+        if (!simple_start) {
+                r = sd_event_add_io(u->manager->event, &u->exec_source, exec_pipe[0], EPOLLIN|EPOLLHUP,
+                                    unit_exec_ready_handler, u);
+                if (r < 0)
+                        return r;
+                if (exec_start) {
+                        r = sd_event_source_set_priority(u->exec_source, SD_EVENT_PRIORITY_NORMAL - 1);
+                        if (r < 0)
+                                return r;
+                }
+        }
+        (void) unit_save_state(u);
+        return 0;
+}
+
+static int unit_exec_ready_handler(sd_event_source *s _unused_, int fd, uint32_t revents, void *userdata) {
+        Unit *u = ASSERT_PTR(userdata);
+
+        if (u->running_pid <= 0)
+                return 0;
+
+        if (u->running_phase == PHASE_START && u->service_kind == SERVICE_EXEC) {
+                /* As in upstream service_dispatch_exec_io(), EOF only
+                 * confirms exec after the child announces the handoff.
+                 * Setup failure or a failed execve() writes a zero byte. */
+                for (;;) {
+                        uint8_t marker;
+                        ssize_t n = read(fd, &marker, sizeof marker);
+
+                        if (n < 0) {
+                                if (errno == EINTR)
+                                        continue;
+                                return errno == EAGAIN ? 0 : -errno;
+                        }
+                        if (n == 0)
+                                break;
+                        u->exec_handoff = marker != 0;
+                }
+                u->exec_source = sd_event_source_disable_unref(u->exec_source);
+                if (u->exec_handoff)
+                        unit_exec_ready(u, u->running_pid);
+                return 0;
+        }
+
+        u->exec_source = sd_event_source_disable_unref(u->exec_source);
+        if (!(revents & EPOLLIN))
+                unit_exec_ready(u, u->running_pid);
+        return 0;
+}
