@@ -62,6 +62,48 @@ sc start pre
 sc stop pre
 gone /tmp/pre
 
+# A synchronous stop hook may have work left after it terminates the main process.
+unit drain.service '[Service]' 'ExecStart=/bin/sh -c "sleep 40 & echo $! >/tmp/drain-child; exec sleep 40"' \
+    'ExecStartPost=/bin/sh -c "while ! test -s /tmp/drain-child; do sleep .02; done"' TimeoutStartSec=3s \
+    'ExecStop=/bin/sh -c "kill $(cat /tmp/drain-pid); sleep .3; touch /tmp/drained"' \
+    'ExecStopPost=/bin/test -f /tmp/drained'
+sc start drain
+prop drain MainPID >/tmp/drain-pid
+sc stop drain
+test -f /tmp/drained
+test "$(prop drain Result)" = success
+gone /tmp/drain-child
+
+# A signal that kills the stop hook itself must fail the command chain.
+unit interrupted.service '[Service]' 'ExecStart=/bin/sleep 40' \
+    'ExecStop=/bin/sh -c "kill -TERM $$$$"' 'ExecStop=/bin/touch /tmp/unexpected-stop'
+sc start interrupted
+fails sc stop interrupted
+test "$(prop interrupted Result)" = signal
+test ! -e /tmp/unexpected-stop
+
+# A hook timeout still requires the initial termination signal.
+unit slowstop.service '[Service]' 'ExecStart=/bin/sleep 40' 'ExecStop=/bin/sleep 40' \
+    TimeoutStopSec=300ms SendSIGKILL=no 'ExecStopPost=/bin/touch /tmp/slowstop-post'
+sc start slowstop
+prop slowstop MainPID >/tmp/slowstop-pid
+fails sc stop slowstop
+test "$(prop slowstop Result)" = timeout
+test -f /tmp/slowstop-post
+gone /tmp/slowstop-pid
+
+# A timed-out reload owns a separate process group. Only the service should survive.
+unit reloadtree.service '[Service]' 'ExecStart=/bin/sleep 40' TimeoutStartSec=400ms \
+    'ExecReload=/bin/sh -c "sleep 40 & echo $! >/tmp/reload-child; wait"'
+sc start reloadtree
+original=$(prop reloadtree MainPID)
+fails sc reload reloadtree
+test "$(prop reloadtree ReloadResult)" = timeout
+test "$(prop reloadtree MainPID)" = "$original"
+kill -0 "$original"
+gone /tmp/reload-child
+sc stop reloadtree
+
 unit port.socket '[Socket]' ListenStream=/tmp/port RemoveOnStop=yes 'ExecStartPost=/bin/sleep 1' 'ExecStopPre=/bin/sleep .6'
 unit port.service '[Service]' Sockets=port.socket 'ExecStart=/bin/sleep 40'
 sc start --no-block port.socket

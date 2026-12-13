@@ -684,6 +684,11 @@ int unit_kill(Unit *u, KillWhom whom, int signo, sd_bus_error *error) {
         return 0;
 }
 
+/* running_phase still identifies ExecStop after its deadline has elapsed. */
+static bool unit_in_stop_command(Unit *u) {
+        return u->running_phase == PHASE_STOP && streq_ptr(u->substate, "stop");
+}
+
 static int unit_timeout_handler(sd_event_source *s _unused_, uint64_t usec _unused_, void *userdata) {
         Unit *u = ASSERT_PTR(userdata);
         pid_t pid = u->control_pid > 0 ? u->control_pid : u->main_pid;
@@ -698,14 +703,19 @@ static int unit_timeout_handler(sd_event_source *s _unused_, uint64_t usec _unus
                 return 0;
         }
 
-        log_warning("%s: operation timed out, %s.", u->name,
-                    stopping && !u->send_sigkill ? "skipping SIGKILL" : "killing");
+        log_warning("%s: operation timed out in %s.", u->name, strna(u->substate));
         if (!stopping && u->running_phase == PHASE_RELOAD && u->control_pid > 0) {
                 u->reload_result = "timeout";
                 (void) kill(u->control_pid, SIGKILL);
                 return 0;
         }
         unit_set_result(u, "timeout");
+        /* ExecStop has its own deadline. Only the subsequent signal phase
+         * may skip escalation when SendSIGKILL=no. */
+        if (unit_in_stop_command(u)) {
+                unit_enter_stop_signal(u, u->restart_after_stop ? KILL_RESTART : KILL_TERMINATE, false);
+                return 0;
+        }
         if (!stopping) {
                 u->phase = PHASE_STOPPING;
                 unit_enter_stop_signal(u, KILL_TERMINATE, false);
@@ -1232,9 +1242,10 @@ static void unit_stop_settle(Unit *u, bool success) {
         u->running_pid = 0;
         u->main_pid_external = false;
         u->timeout_source = sd_event_source_disable_unref(u->timeout_source);
-        /* A launcher or a short-lived main may leave its group behind before
-         * reaching running, including while waiting for a PID file. */
-        if ((u->natural_stop || (!u->stop_requested && u->phase != PHASE_STOPPING && u->main_pgid > 0)) &&
+        /* The main process may exit before startup completes or while ExecStop
+         * is still running. Sweep its remaining group once the hook is done. */
+        if ((u->natural_stop || unit_in_stop_command(u) ||
+             (!u->stop_requested && u->phase != PHASE_STOPPING && u->main_pgid > 0)) &&
             IN_SET(u->kill_mode, KILL_CONTROL_GROUP, KILL_MIXED)) {
                 if (u->kill_mode == KILL_CONTROL_GROUP)
                         (void) unit_kill_group(u, u->kill_signal, NULL);
@@ -1525,7 +1536,7 @@ void unit_child_exited(Unit *u, pid_t pid, int code, int status) {
         /* A canceled control hook may exit before a stubborn main process.
          * The stop deadline still belongs to the outstanding main process. */
         bool wait_for_main = !main && u->phase == PHASE_STOPPING && u->main_pid > 0 &&
-                             !IN_SET(phase, PHASE_STOP, PHASE_STOP_POST, PHASE_RELOAD) &&
+                             !IN_SET(phase, PHASE_STOP_POST, PHASE_RELOAD) && !unit_in_stop_command(u) &&
                              u->kill_mode != KILL_NONE;
         if (!separate_main && !wait_for_main &&
             !(main && u->phase == PHASE_MAIN && u->service_kind == SERVICE_FORKING && u->pid_file))
@@ -1546,9 +1557,10 @@ void unit_child_exited(Unit *u, pid_t pid, int code, int status) {
         }
         *exec_fd = safe_close(*exec_fd);
 
-        /* Control hooks have their own session. A background process left
-         * by ExecStartPre must not survive into the main command. */
-        if (!main && (phase == PHASE_START_PRE || (phase == PHASE_RELOAD && u->stop_requested)) &&
+        /* Control hooks have their own session. Clean up background processes
+         * from startup preparation and canceled or timed-out reloads. */
+        if (!main && (phase == PHASE_START_PRE ||
+                      (phase == PHASE_RELOAD && (u->stop_requested || streq_ptr(u->reload_result, "timeout")))) &&
             !u->same_pgrp &&
             IN_SET(u->kill_mode, KILL_CONTROL_GROUP, KILL_MIXED)) {
                 if (u->kill_mode == KILL_CONTROL_GROUP)
@@ -1585,7 +1597,8 @@ void unit_child_exited(Unit *u, pid_t pid, int code, int status) {
                 success = true;
         /* On an explicit stop (or STOPPING=1), death by our SIGTERM/SIGKILL
          * is the expected outcome, not a failure (upstream service_sigchld_event). */
-        if (!success && (u->stop_requested || u->notified_stop) && !streq_ptr(u->result, "timeout") && code == CLD_KILLED &&
+        if (!success && !IN_SET(phase, PHASE_STOP, PHASE_STOP_POST) &&
+            (u->stop_requested || u->notified_stop) && !streq_ptr(u->result, "timeout") && code == CLD_KILLED &&
             (IN_SET(status, SIGTERM, SIGKILL) || status == u->kill_signal || status == u->final_kill_signal ||
              (u->restart_kill_signal > 0 && status == u->restart_kill_signal)))
                 success = true;
@@ -1608,7 +1621,7 @@ void unit_child_exited(Unit *u, pid_t pid, int code, int status) {
          * SERVICE_STOP_SIGKILL). control-group: reap leftovers that survived
          * the initial group SIGTERM. Done before main_pid is cleared so the
          * process group id is still known. */
-        if (main && u->phase == PHASE_STOPPING &&
+        if (main && u->phase == PHASE_STOPPING && !unit_in_stop_command(u) &&
             IN_SET(u->kill_mode, KILL_MIXED, KILL_CONTROL_GROUP))
                 (void) unit_kill_context(u, KILL_KILL);
 

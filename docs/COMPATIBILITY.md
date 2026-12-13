@@ -97,6 +97,11 @@ exec_child 的 unset_env 语义一致。
 - 启动前置命令失败、条件命令跳过启动、主进程自然退出时都会执行
   `ExecStopPost=`。停止命令未忽略的失败会中断当前阶段的命令链，
   `ExecStop=` 失败后仍进入停止后清理。钩子的退出状态与主进程分开记录。
+- 主进程在 `ExecStop=` 执行期间退出时，管理器等待停止命令完成或超时，
+  再清理主进程组。`ExecStop=` 超时后仍按 `KillMode=` 发送初始终止信号，
+  `SendSIGKILL=no` 仅跳过最终信号。即使主进程随后退出，结果仍为 `timeout`。
+- `ExecReload=` 超时后保留仍在运行的主进程，记录 `ReloadResult=timeout`。
+  默认配置下，管理器同时清理重载命令独立进程组内的后台进程。
 - 重启父 unit 时递归重启活跃的 `PartOf=` 成员。socket 激活遇到有序依赖
   失败后恢复监听。定时器不会为仍在运行的目标重复更新触发时间。
   `DirectoryNotEmpty=` 配合 `MakeDirectory=yes` 会创建监视目录。
@@ -174,7 +179,7 @@ dbus-broker 收到 `org.freedesktop.DBus.UpdateActivationEnvironment`
 与 `SameProcessGroup=` 按 systemd.kill(5) 实现（config.c、manager.c
 `unit_kill_context`）。停止链对齐上游 `service_enter_signal()`：
 SIGTERM 阶段无进程可等时立即升级到最终 SIGKILL；`SendSIGKILL=no`
-超时后跳过 SIGKILL，unit 以 `Result=timeout` 失败但进程存活；
+超时后跳过 SIGKILL，unit 以 `Result=timeout` 失败，忽略初始信号的进程可能存活；
 `KillMode=none` 不发任何信号、unit 直接落定。mixed 模式在主进程
 退出后向其余进程补发 SIGKILL。
 
