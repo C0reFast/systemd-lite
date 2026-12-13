@@ -2388,10 +2388,21 @@ static int path_arm(Unit *u) {
 
 void unit_resume_triggers(Unit *u) {
         socket_service_notify(u);
-        for (Unit *p = u->manager->units; p; p = p->next)
-                if (p->type == UNIT_PATH && p->active_state == UNIT_ACTIVE && p->path_unit &&
+        for (Unit *p = u->manager->units; p; p = p->next) {
+                if (p->active_state != UNIT_ACTIVE)
+                        continue;
+                if (p->type == UNIT_PATH && p->path_unit &&
                     manager_get_unit(u->manager, p->path_unit) == u && !p->path_source)
                         (void) path_arm_full(p, false);
+                /* A timer that elapsed during a queued start is disarmed until
+                 * the target settles. Cancellation has no state transition. */
+                if (p->type == UNIT_TIMER && p->timer_unit && streq_ptr(p->substate, "running") &&
+                    IN_SET(u->active_state, UNIT_INACTIVE, UNIT_FAILED) && u->phase == PHASE_IDLE &&
+                    manager_get_unit(u->manager, p->timer_unit) == u) {
+                        timer_consume_elapsed(p);
+                        (void) timer_arm(p);
+                }
+        }
 }
 
 /* --- transactions ---------------------------------------------------------- */

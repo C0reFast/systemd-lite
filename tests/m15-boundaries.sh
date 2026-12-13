@@ -97,6 +97,24 @@ touch /tmp/permit
 await_state queued active
 sc stop queued barrier
 
+# A timer suspended by a queued start must still honor later deadlines after cancellation.
+rm /tmp/permit
+unit delayed.service '[Unit]' Requires=barrier.service After=barrier.service '[Service]' 'ExecStart=/bin/sleep 40'
+ln -s delayed.service alias-delay.service
+unit delayed.timer '[Timer]' Unit=alias-delay.service OnActiveSec=100ms OnActiveSec=1500ms AccuracySec=1ms
+sc start --no-block delayed.service
+await_state barrier activating
+sc start delayed.timer
+for _ in {1..60}; do [[ $(prop delayed.timer SubState) == running ]] && break; sleep .02; done
+test "$(prop delayed.timer SubState)" = running
+bc CancelJob u "$(prop delayed Job)"
+test "$(prop delayed.timer SubState)" = waiting
+touch /tmp/permit
+await_state delayed active
+test "$(prop delayed TriggeredBy)" = delayed.timer
+test "$(prop delayed.timer Triggers)" = delayed.service
+sc stop delayed.timer delayed.service barrier
+
 # ClearJobs must leave an executing hook alone and cancel the ordered stop behind it.
 unit hold.service '[Service]' 'ExecStart=/bin/sleep 40'
 unit firststop.service '[Unit]' PartOf=hold.service After=hold.service '[Service]' 'ExecStart=/bin/sleep 40' \

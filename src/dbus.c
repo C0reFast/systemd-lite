@@ -498,6 +498,27 @@ static DependencyKind dependency_kind_from_property(const char *property) {
         return _DEP_INVALID;
 }
 
+static const char* unit_trigger_name(Unit *u) {
+        const char *name;
+
+        switch (u->type) {
+        case UNIT_SOCKET:
+                name = u->socket_service;
+                break;
+        case UNIT_TIMER:
+                name = u->timer_unit;
+                break;
+        case UNIT_PATH:
+                name = u->path_unit;
+                break;
+        default:
+                return NULL;
+        }
+
+        Unit *target = name ? manager_get_unit(u->manager, name) : NULL;
+        return target ? target->name : name;
+}
+
 static int unit_prop_dependencies(
                 sd_bus *bus _unused_,
                 const char *path _unused_,
@@ -545,21 +566,13 @@ static int unit_prop_dependencies(
                                 break;
                         }
         } else if (streq(property, "Triggers")) {
-                if (u->type == UNIT_SOCKET && u->socket_service)
-                        (void) strv_extend(&deps, u->socket_service);
-                else if (u->type == UNIT_TIMER && u->timer_unit)
-                        (void) strv_extend(&deps, u->timer_unit);
-                else if (u->type == UNIT_PATH && u->path_unit)
-                        (void) strv_extend(&deps, u->path_unit);
+                const char *name = unit_trigger_name(u);
+                if (name && strv_extend(&deps, name) < 0)
+                        return -ENOMEM;
         } else if (streq(property, "TriggeredBy")) {
-                for (Unit *other = u->manager->units; other; other = other->next) {
-                        if (other->type == UNIT_SOCKET && streq_ptr(other->socket_service, u->name))
-                                (void) strv_extend(&deps, other->name);
-                        else if (other->type == UNIT_TIMER && streq_ptr(other->timer_unit, u->name))
-                                (void) strv_extend(&deps, other->name);
-                        else if (other->type == UNIT_PATH && streq_ptr(other->path_unit, u->name))
-                                (void) strv_extend(&deps, other->name);
-                }
+                for (Unit *other = u->manager->units; other; other = other->next)
+                        if (streq_ptr(unit_trigger_name(other), u->name) && strv_extend(&deps, other->name) < 0)
+                                return -ENOMEM;
         }
 
         r = append_strv(reply, deps);
