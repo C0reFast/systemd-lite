@@ -14,6 +14,7 @@ cat >"$inner" <<'INNER'
 set -euo pipefail
 mkdir -p /etc/systemd/system
 printf '%s\n' '[Unit]' 'Description=pid1 boot demo' '[Service]' 'Type=oneshot' 'RemainAfterExit=yes' \
+  'ExecStart=/bin/test "${SL_BOOT_ENV}" = from-container' \
   'ExecStart=/bin/sh -c "printf booted >/tmp/booted"' >/etc/systemd/system/boot.service
 printf '%s\n' '[Unit]' 'Wants=boot.service' >/etc/systemd/system/multi-user.target
 ln -sf multi-user.target /etc/systemd/system/default.target
@@ -43,10 +44,10 @@ ln -sf multi-user.target /etc/systemd/system/default.target
   echo PID1-CHECKS-OK
   kill -TERM 1
 ) &
-exec /sl
+exec /sl --unit-path=/etc/systemd/system
 INNER
 chmod +x "$inner"
-"${SL_CTR[@]}" -d --name "$name" --pull=never --network=none -v "$binary:/sl:ro" -v "$inner:/init:ro" "$image" /init >/dev/null
+"${SL_CTR[@]}" -d --name "$name" --pull=never --network=none -e SL_BOOT_ENV=from-container -v "$binary:/sl:ro" -v "$inner:/init:ro" "$image" /init >/dev/null
 rc=$(timeout 30 "$SL_CTR_NAME" wait "$name") || { "$SL_CTR_NAME" logs "$name" >&2; exit 1; }
 test "$rc" = 0
 "$SL_CTR_NAME" logs "$name" 2>&1 | grep 'PID1-CHECKS-OK'

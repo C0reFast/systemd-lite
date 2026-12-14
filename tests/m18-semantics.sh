@@ -11,7 +11,7 @@ unit() { local name=$1; shift; printf '%s\n' "$@" >"$name"; }
 sc() { timeout 8 systemctl --no-pager --no-ask-password "$@"; }
 bc() { busctl --address=unix:path=/run/systemd/private call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager "$@"; }
 boot() {
-    "$binary" --test-mode --unit-path="$PWD" >>"$root/log" 2>&1 &
+    "$binary" "$@" --test-mode --unit-path="$PWD" >>"$root/log" 2>&1 &
     mgr=$!
     for _ in {1..100}; do bc ListJobs >/dev/null 2>&1 && return 0; sleep .05; done
     return 1
@@ -35,7 +35,11 @@ fails() {
     (( rc != 124 ))
 }
 
-export SL_PRIVATE=hidden SL_PUBLIC=visible
+export SL_PRIVATE=hidden SL_PUBLIC=visible SL_UNIT=container SL_FILE=container SL_DROP=container SL_MANAGER=container
+echo SL_FILE=file >"$root/env"
+unit container.service '[Service]' Type=oneshot 'Environment=SL_UNIT=unit SL_FILE=unit' \
+    "EnvironmentFile=$root/env" UnsetEnvironment=SL_DROP \
+    'ExecStart=/bin/test "${SL_PRIVATE}" = hidden' 'ExecStart=/bin/sh -c "env >/tmp/container-env"'
 unit bad.service '[Service]' Type=oneshot ExecStart=/bin/false
 unit good.service '[Service]' Type=oneshot RemainAfterExit=yes SuccessExitStatus=9 \
     PassEnvironment=SL_PUBLIC 'ExecStart=/bin/sh -c "env >/tmp/vars; exit 9"' \
@@ -69,20 +73,37 @@ s.send(b"READY=1")
 while True:
     signal.pause()
 PY
+boot --strict-environment
+trap cleanup EXIT
+sc start good.service
+grep -qx SL_PUBLIC=visible /tmp/vars
+! grep -q '^SL_PRIVATE=' /tmp/vars || exit 1
+sc stop good.service
+kill -TERM "$mgr"
+wait "$mgr"
+
 unit multi-user.target '[Unit]' Wants=initial.service
 unit initial.service '[Service]' Type=oneshot 'ExecStart=/bin/sh -c "until test -f /tmp/ready; do sleep .05; done"'
 boot
-trap cleanup EXIT
 [[ $(sc show -p SystemState --value) == starting ]]
 touch /tmp/ready
 await_state initial.service inactive
+sc set-environment SL_MANAGER=manager
+sc start container.service
+grep -qx SL_MANAGER=manager /tmp/container-env
+grep -qx SL_PRIVATE=hidden /tmp/container-env
+grep -qx SL_UNIT=unit /tmp/container-env
+grep -qx SL_FILE=file /tmp/container-env
+! grep -q '^SL_DROP=' /tmp/container-env || exit 1
+sc unset-environment SL_MANAGER
 fails sc start bad.service
 [[ $(sc show -p SystemState --value) == degraded ]]
 sc reset-failed
 [[ $(sc show -p SystemState --value) == running ]]
 sc start good.service
 grep -qx SL_PUBLIC=visible /tmp/vars
-! grep -q SL_PRIVATE /tmp/vars || exit 1
+grep -qx SL_PRIVATE=hidden /tmp/vars
+grep -qx SL_MANAGER=container /tmp/vars
 grep -Ex 'SYSTEMD_EXEC_PID=[1-9][0-9]*' /tmp/vars
 grep -qx "INVOCATION_ID=$(prop good.service InvocationID)" /tmp/vars
 sc stop good.service

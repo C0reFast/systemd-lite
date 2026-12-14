@@ -298,11 +298,16 @@ static int run_cli(Manager *m, const char *verb, char **units, char **properties
 int main(int argc, char *argv[]) {
         _cleanup_(manager_freep) Manager *m = NULL;
         _cleanup_strv_free_ char **unit_paths = NULL, **properties = NULL, **units = NULL;
-        bool user_mode = false, test_mode = false;
+        bool user_mode = false, test_mode = false, strict_environment = false;
         const char *verb = NULL;
         int r, c;
 
+        enum {
+                ARG_STRICT_ENVIRONMENT = 0x100,
+        };
+
         static const struct option options[] = {
+                { "strict-environment", no_argument, NULL, ARG_STRICT_ENVIRONMENT },
                 { "user",      no_argument,       NULL, 'u' },
                 { "test-mode", no_argument,       NULL, 't' },
                 { "unit-path", required_argument, NULL, 'P' },
@@ -317,6 +322,9 @@ int main(int argc, char *argv[]) {
 
         while ((c = getopt_long(argc, argv, "p:h", options, NULL)) >= 0)
                 switch (c) {
+                case ARG_STRICT_ENVIRONMENT:
+                        strict_environment = true;
+                        break;
                 case 'u':
                         user_mode = true;
                         break;
@@ -335,7 +343,7 @@ int main(int argc, char *argv[]) {
                         puts("systemd-lite " SYSTEMD_LITE_VERSION);
                         return 0;
                 case 'h':
-                        printf("Usage: systemd-lite [--user] [--test-mode] [--unit-path=DIR] "
+                        printf("Usage: systemd-lite [--user] [--strict-environment] [--test-mode] [--unit-path=DIR] "
                                "COMMAND [UNIT...] [-p PROPERTY...]\n");
                         return 0;
                 default:
@@ -397,6 +405,8 @@ int main(int argc, char *argv[]) {
         r = manager_new(user_mode, test_mode, unit_paths, &m);
         if (r < 0)
                 return log_error_errno(r, "Failed to allocate manager: %m");
+
+        m->strict_environment = strict_environment && !user_mode;
 
         if (!verb) {
                 if (getpid() == 1 || test_mode || user_mode) {

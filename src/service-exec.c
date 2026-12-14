@@ -188,16 +188,16 @@ static int unit_build_environment(Unit *u, char ***ret) {
                  * user and wins over the manager's inherited environment;
                  * without User= the inherited value (if any) wins. */
                 if ((pw->pw_name && !strv_env_get(env, "USER") &&
-                     (!u->manager->user_mode || u->user || !secure_getenv("USER")) &&
+                     (u->manager->strict_environment || u->user || !secure_getenv("USER")) &&
                      strv_extendf(&env, "USER=%s", pw->pw_name) < 0) ||
                     (pw->pw_name && !strv_env_get(env, "LOGNAME") &&
-                     (!u->manager->user_mode || u->user || !secure_getenv("LOGNAME")) &&
+                     (u->manager->strict_environment || u->user || !secure_getenv("LOGNAME")) &&
                      strv_extendf(&env, "LOGNAME=%s", pw->pw_name) < 0) ||
                     (pw->pw_dir && !strv_env_get(env, "HOME") &&
-                     (!u->manager->user_mode || u->user || !secure_getenv("HOME")) &&
+                     (u->manager->strict_environment || u->user || !secure_getenv("HOME")) &&
                      strv_extendf(&env, "HOME=%s", pw->pw_dir) < 0) ||
                     (pw->pw_shell && !strv_env_get(env, "SHELL") &&
-                     (!u->manager->user_mode || u->user || !secure_getenv("SHELL")) &&
+                     (u->manager->strict_environment || u->user || !secure_getenv("SHELL")) &&
                      strv_extendf(&env, "SHELL=%s", pw->pw_shell) < 0))
                         return -ENOMEM;
         }
@@ -429,8 +429,8 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
                         n_listen = 0;
                 }
 
-                /* Only user managers propagate the complete process environment. */
-                merged = u->manager->user_mode ? strv_env_merge(environ, env) : TAKE_PTR(env);
+                /* Container defaults have lower priority than manager and unit settings. */
+                merged = u->manager->strict_environment ? TAKE_PTR(env) : strv_env_merge(environ, env);
                 if (!merged ||
                     (!strv_env_get(merged, "PATH") &&
                      strv_env_assign(&merged, "PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin") < 0) ||

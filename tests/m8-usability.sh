@@ -113,7 +113,6 @@ printf '%s\n' '[Service]' 'Type=oneshot' 'RemainAfterExit=yes' 'StandardError=nu
 # (see daemon launch below); services without User= must see those values,
 # matching upstream's manager-environment precedence.
 printf '%s\n' '[Service]' 'Type=oneshot' 'RemainAfterExit=yes' \
-    'PassEnvironment=USER HOME LOGNAME SHELL' \
     "ExecStart=/bin/sh -c 'printf \"USER=[%%s] HOME=[%%s] LOGNAME=[%%s] SHELL=[%%s]\\n\" \"\$USER\" \"\$HOME\" \"\$LOGNAME\" \"\$SHELL\" >$root/inherit.out'" \
     >"$units/inherit.service"
 

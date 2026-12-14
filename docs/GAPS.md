@@ -16,7 +16,7 @@ systemd 257 及 `vendor/systemd` 固定版本源码（版本记录见
 
 | 项 | 标准 systemd | systemd-lite | 类别 |
 | --- | --- | --- | --- |
-| `$LANG` 及 locale | 管理器配置生成 | 系统 scope 需显式传递或配置，用户 scope 继承 | 简化 |
+| `$LANG` 及 locale | 管理器配置生成 | 默认继承，系统 scope 启用 `--strict-environment` 时需显式传递或配置 | 简化 |
 | `$USER/$LOGNAME/$HOME/$SHELL` | 按运行用户 passwd 生成（含 `User=` 切换后），管理器环境块优先 | 已对齐：unit 赋值 > 管理器环境 > passwd 生成；`User=` 时按目标用户生成并覆盖继承值（service-exec.c `unit_build_environment`） | — |
 | `$JOURNAL_STREAM` | stdout 接 journal 时给出 dev:ino | 未生成（无 journald 集成） | 非目标 |
 | `$WATCHDOG_PID/$WATCHDOG_USEC` | `WatchdogSec=` 启用时 | 未生成（watchdog 非目标） | 非目标 |

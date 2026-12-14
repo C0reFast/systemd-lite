@@ -101,9 +101,10 @@ Exec* 命令行参数上；可执行路径的 `:` 前缀禁用整条命令行的
 赋空值，会清空该单元此前配置的同类列表，包含其他指令名添加的条目。
 后续赋值会建立新列表，drop-in 也可据此替换主文件的配置。
 
-系统 scope 仅传递 `PassEnvironment=` 选中的管理器进程环境变量。
-用户 scope 继承进程环境。两者都合入管理器环境块、unit 的 `Environment=`
-和 `EnvironmentFile=`，同名时后者优先。系统服务默认 PATH 为
+系统和用户 scope 默认继承管理器进程环境，方便使用容器注入的变量。
+这与上游系统管理器不同。系统 scope 可用 `--strict-environment` 恢复仅传递
+`PassEnvironment=` 指定的进程变量。两者都合入管理器环境块、unit 的 `Environment=`
+和 `EnvironmentFile=`，同名时后者优先。未设置 PATH 时回退到
 `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin`。
 `UnsetEnvironment=` 在参数展开前最后生效。
 

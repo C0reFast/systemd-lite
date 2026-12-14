@@ -403,6 +403,7 @@ struct Manager {
         char *default_target;
         bool user_mode;
         bool test_mode;
+        bool strict_environment;
         bool starting;
         bool shutting_down;
         bool dispatching;

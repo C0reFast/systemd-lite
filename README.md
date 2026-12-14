@@ -16,12 +16,12 @@ systemd 进程管理子集；它不是完整的 systemd 替代品。
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS
-tar -xzf systemd-lite-v0.1.0-linux-arm64.tar.gz
-./systemd-lite-v0.1.0-linux-arm64/systemd-lite --version
-docker load -i systemd-lite-v0.1.0-linux-arm64-debian13.docker.tar.gz
+tar -xzf systemd-lite-v0.2.0-linux-arm64.tar.gz
+./systemd-lite-v0.2.0-linux-arm64/systemd-lite --version
+docker load -i systemd-lite-v0.2.0-linux-arm64-debian13.docker.tar.gz
 ```
 
-加载后的镜像名为 `systemd-lite:v0.1.0-debian13-arm64`。如需在同一容器运行七项应用，
+加载后的镜像名为 `systemd-lite:v0.2.0-debian13-arm64`。如需在同一容器运行七项应用，
 可将解压出的程序放到源码树的 `build/src/systemd-lite`，再按 [示例说明](examples/README.md) 构建。
 
 ## 构建
@@ -161,10 +161,16 @@ scope，供测试与嵌入场景使用。
 
 ## 从旧版升级
 
-系统管理器现在只把 `PassEnvironment=` 指定的进程环境变量传入服务。
-例如容器用 `docker run -e APP_PORT=8080` 配置端口时，请在服务的
-`[Service]` 中加入 `PassEnvironment=APP_PORT`。也可使用 `Environment=`、
-`EnvironmentFile=` 或 `systemctl set-environment`。用户管理器继续继承进程环境。
+系统服务默认继承管理器进程的环境。用 `docker run -e APP_PORT=8080`
+启动容器后，服务可以直接读取 `APP_PORT`，无需配置 `PassEnvironment=`。
+同名变量的优先级从低到高依次为容器环境、`systemctl set-environment`、
+`Environment=` 和 `EnvironmentFile=`。
+`UnsetEnvironment=` 在命令参数展开前删除指定变量。
+
+**升级时请检查敏感变量。** 默认情况下，容器环境中的密码和令牌也会传给所有服务。
+要恢复旧版的按需传递行为，请用 `systemd-lite --strict-environment` 启动系统管理器，
+并在需要该变量的服务中通过 `[Service]` 设置 `PassEnvironment=APP_PORT`。
+该选项不改变 `--user` 模式的继承行为。
 
 显式停止或重启被依赖的服务会传播给已运行的 `Requires=` 依赖方。
 如果仅需尝试拉起另一个服务，可使用 `Wants=`，按需另加 `After=`。
