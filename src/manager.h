@@ -393,6 +393,8 @@ struct Unit {
         Unit *next;
 };
 
+#define JOURNAL_SOCKET_PATH "/run/systemd/journal/socket"
+
 struct Manager {
         sd_event *event;
         Unit *units;
@@ -414,6 +416,7 @@ struct Manager {
         char **environment;          /* manager environment block (SetEnvironment) */
         usec_t startup_timestamp;
         usec_t startup_monotonic;
+        sd_event_source *journal_drain;
         int notify_fd;
         sd_event_source *notify_source;
         struct BusContext *bus;

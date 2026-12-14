@@ -913,6 +913,7 @@ Manager* manager_free(Manager *m) {
         free(m->default_target);
         sd_event_source_disable_unref(m->notify_source);
         safe_close(m->notify_fd);
+        sd_event_source_disable_unref(m->journal_drain);
         sd_event_unref(m->event);
         return mfree(m);
 }

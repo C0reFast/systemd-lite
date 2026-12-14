@@ -128,6 +128,11 @@ int socket_open_fds(Unit *u, Unit *adopted) {
                         r = sockaddr_listen_parse(&a, s->address);
                         if (r < 0)
                                 return log_error_errno(r, "%s: failed to parse listen address %s: %m", u->name, s->address);
+                        /* Close only our fallback. The normal stale-socket check below
+                         * protects a live listener that has replaced it in the meantime. */
+                        if (path_equal(s->address, JOURNAL_SOCKET_PATH))
+                                u->manager->journal_drain = sd_event_source_disable_unref(u->manager->journal_drain);
+
                         a.type = type;
                         s->fd = sockaddr_listen_open(&a, SOCK_CLOEXEC|SOCK_NONBLOCK,
                                                      u->backlog ?: SOMAXCONN, 0755, u->socket_mode);

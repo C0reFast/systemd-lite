@@ -73,19 +73,14 @@ static int on_journal_drain(
 }
 
 static int manager_setup_journal_drain(Manager *m) {
-        static const char path[] = "/run/systemd/journal/socket";
+        static const char path[] = JOURNAL_SOCKET_PATH;
         _cleanup_close_ int fd = -EBADF;
         sd_event_source *source = NULL;
         SocketAddress address;
         int r;
 
-        /* dbus-broker-launch hardcodes /run/systemd/journal/socket as its log
-         * target and exits with ENOENT when it is absent. Without journald
-         * (non-root container, or boot before journald starts), bind a drain
-         * socket so the broker can come up. journald re-binds the path when
-         * it starts; the stale inode then simply goes unused. When /run is
-         * not writable (plain USER image), the broker cannot log there at
-         * all; that environment needs a writable /run (tmpfs) for a bus. */
+        /* dbus-broker-launch needs this endpoint even in images without journald.
+         * A managed listener takes precedence, including after daemon-reload. */
         r = sockaddr_listen_parse(&address, path);
         if (r < 0)
                 return r;
@@ -100,7 +95,12 @@ static int manager_setup_journal_drain(Manager *m) {
                 (void) unlink(path);
                 return r;
         }
-        (void) sd_event_source_set_floating(source, true);
+        r = sd_event_source_set_io_fd_own(source, true);
+        if (r < 0) {
+                sd_event_source_disable_unref(source);
+                return r;
+        }
+        m->journal_drain = source;
         /* The event source owns the fd from here on. */
         TAKE_FD(fd);
         return 0;
@@ -214,7 +214,9 @@ int manager_run_daemon(Manager *m) {
                         log_warning_errno(r, "Failed to initialize machine ID: %m");
         }
 
-        (void) manager_setup_journal_drain(m);
+        /* Standalone USER images may run their own broker as PID 1. */
+        if (!m->user_mode || getpid() == 1)
+                (void) manager_setup_journal_drain(m);
 
         r = bus_context_new(m);
         if (r < 0)
