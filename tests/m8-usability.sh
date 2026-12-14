@@ -2,7 +2,7 @@
 # M8 black-box: usability parity items driven through real systemctl/busctl.
 # - ConditionPathExists= (negated): unmet condition skips the start (inactive,
 #   ConditionResult=no); ExecCondition= 1..255 skips, other failures fail.
-# - %h/%U/%G resolve against User= (passwd), not the manager's own identity.
+# - %h/%U/%G use the manager identity.
 # - User= generates HOME/USER/LOGNAME/SHELL from passwd in system scope too.
 # - StandardError=null silences the child's stderr.
 # - Type=dbus + BusName=: readiness is the bus name appearing; After= on the
@@ -89,8 +89,8 @@ printf '%s\n' '[Service]' 'Type=oneshot' 'RemainAfterExit=yes' \
     >"$units/execcond-ok.service"
 
 # --- User= identity: specifiers and generated environment --------------------
-# The passwd entry of the target user drives %h/%U/%G and HOME/USER/LOGNAME/
-# SHELL, independent of the manager's inherited environment.
+# The manager and the service share the same account in this fixture.
+# Explicit User= generates the service environment from passwd.
 pw_name=$(getent passwd "$(id -u)" | cut -d: -f1)
 pw_home=$(getent passwd "$(id -u)" | cut -d: -f6)
 pw_shell=$(getent passwd "$(id -u)" | cut -d: -f7)
@@ -117,8 +117,7 @@ printf '%s\n' '[Service]' 'Type=oneshot' 'RemainAfterExit=yes' \
     >"$units/inherit.service"
 
 # --- Exec* specifiers resolve after drop-ins ---------------------------------
-# fragment has no User=; the drop-in supplies it. %h in ExecStart must expand
-# to the drop-in user's home, not the manager's.
+# A drop-in User= must not change the manager home used for %h.
 printf '%s\n' '[Service]' 'Type=oneshot' 'RemainAfterExit=yes' \
     "ExecStart=/bin/sh -c 'printf \"H=[%%s]\\n\" \"\$1\" >$root/dropin.out' sh %h" \
     >"$units/dropin-user.service"

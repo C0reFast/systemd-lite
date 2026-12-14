@@ -23,8 +23,8 @@ systemd 257 及 `vendor/systemd` 固定版本源码（版本记录见
 | `RuntimeDirectory=` | 多层目录、生命周期和保留策略 | 支持多层相对目录和模式。仅清理当次新建的空目录。系统模式支持 State、Cache、Logs 目录，支持 RuntimeDirectoryPreserve=yes/no/restart，不递归删除目录内容 | 简化 |
 | `$TERM` | `TTYPath=` 等场景 | 未生成 | 非目标 |
 | `DefaultEnvironment=` | 管理器配置的全局环境块 | Manager `SetEnvironment`/`UnsetEnvironment`/`UnsetAndSetEnvironment` 与 `systemctl set-environment/show-environment` 已实现（dbus-manager.c `method_set_environment`、manager.c `manager_environment_modify`）；`DefaultEnvironment=` 配置文件键仍警告忽略 | 简化 |
-| `%h/%U/%G` 说明符 | 按运行用户解析 | 按本地账户解析，`%G` 优先采用显式 `Group=`（unit.c `unit_specifier_printf`） | — |
-| 说明符集合 | 完整集（`%a %b %m %H %l %s %v %T %V %C %L %S %E %y %f` 等） | 仅 `%n %p %N %i %I %j %t %h %U %G %S %C %L %b %m %H %v %%`；未知说明符按设置警告忽略 | 简化 |
+| `%h/%U/%G` 说明符 | 按管理器身份解析 | 按管理器的本地账户解析（unit.c `unit_specifier_printf`） | — |
+| 说明符集合 | 完整集（`%a %b %m %H %l %s %v %T %V %C %L %S %E %y %f` 等） | 复用上游系统及临时目录说明符，支持身份、实例、路径和目录展开。未实现凭据目录和已弃用的 cgroup 说明符 | 简化 |
 
 已对齐（不再列为差异）：`Environment=` 加载时展开说明符、`$VAR` 字面
 量、Exec* 参数 `$VAR` 展开、`:`/`@`/`-`/`;` 前缀与多命令串行、

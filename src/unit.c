@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 
 #include <errno.h>
-#include <sys/utsname.h>
 #include <limits.h>
 #include <fnmatch.h>
 #include <fcntl.h>
@@ -26,6 +25,7 @@
 #include "mkdir.h"
 #include "path-util.h"
 #include "set.h"
+#include "specifier.h"
 #include "stat-util.h"
 #include "string-util.h"
 #include "strv.h"
@@ -526,175 +526,167 @@ KillWhom kill_whom_from_string(const char *s) {
         return _KILL_WHOM_INVALID;
 }
 
-int unit_specifier_printf(Unit *u, const char *format, size_t max_length, char **ret) {
-        _cleanup_free_ char *result = NULL;
-        size_t n = 0;
+static int specifier_unit_part(
+                char specifier,
+                const void *data _unused_,
+                const char *root _unused_,
+                const void *userdata,
+                char **ret) {
 
-        if (!GREEDY_REALLOC(result, strlen(format) + 1))
-                return -ENOMEM;
-        for (const char *p = format; *p; p++) {
-                _cleanup_free_ char *value = NULL;
-                const char *replacement = NULL;
-                int r;
+        const Unit *u = ASSERT_PTR(userdata);
+        _cleanup_free_ char *part = NULL;
+        int r;
 
-                if (*p != '%') {
-                        result[n++] = *p;
-                        continue;
-                }
-                p++;
-                if (!*p) {
-                        result[n++] = '%';
-                        break;
-                }
-                if (*p == '%') {
-                        result[n++] = '%';
-                        continue;
-                }
-                switch (*p) {
-                case 'n':
-                        replacement = u->name;
-                        break;
-                case 'p':
-                        r = unit_name_to_prefix(u->name, &value);
-                        if (r < 0)
-                                return r;
-                        replacement = value;
-                        break;
-                case 'N':
-                        r = unit_name_to_prefix_and_instance(u->name, &value);
-                        if (r < 0)
-                                return r;
-                        replacement = value;
-                        break;
-                case 'I': {
-                        _cleanup_free_ char *instance = NULL;
-                        if (unit_name_to_instance(u->name, &instance) < 0 ||
-                            unit_name_unescape(strempty(instance), &value) < 0)
-                                return -EINVAL;
-                        replacement = value;
-                        break;
-                }
-                case 'b':
-                case 'm': {
-                        sd_id128_t id;
-
-                        r = *p == 'b' ? sd_id128_get_boot(&id) : sd_id128_get_machine(&id);
-                        if (r < 0)
-                                return r;
-                        value = strdup(SD_ID128_TO_STRING(id));
-                        if (!value)
-                                return -ENOMEM;
-                        replacement = value;
-                        break;
-                }
-                case 'H':
-                case 'v': {
-                        struct utsname uts;
-
-                        if (uname(&uts) < 0)
-                                return -errno;
-                        value = strdup(*p == 'H' ? uts.nodename : uts.release);
-                        if (!value)
-                                return -ENOMEM;
-                        replacement = value;
-                        break;
-                }
-                case 'S':
-                        replacement = "/var/lib";
-                        break;
-                case 'C':
-                        replacement = "/var/cache";
-                        break;
-                case 'L':
-                        replacement = "/var/log";
-                        break;
-                case 'i':
-                        if (unit_name_to_instance(u->name, &value) < 0)
-                                return -EINVAL;
-                        replacement = strempty(value);
-                        break;
-                case 'j': {
-                        _cleanup_free_ char *prefix = NULL;
-                        r = unit_name_to_prefix(u->name, &prefix);
-                        if (r < 0)
-                                return r;
-                        const char *dash = strrchr(prefix, '-');
-                        replacement = dash ? dash + 1 : prefix;
-                        value = strdup(replacement);
-                        if (!value)
-                                return -ENOMEM;
-                        replacement = value;
-                        break;
-                }
-                case 't':
-                        replacement = u->manager->runtime_root;
-                        break;
-                case 'h': {
-                        /* systemd.unit(5): %h/%U/%G resolve against the user
-                         * the unit runs as (User=), not the manager itself. */
-                        _cleanup_free_ struct passwd *pw = NULL;
-                        if (u->user)
-                                (void) lite_getpwnam(u->user, &pw);
-                        else
-                                (void) lite_getpwuid(geteuid(), &pw);
-                        if (u->user && !pw)
-                                return -ENOENT;
-                        value = strdup(pw && pw->pw_dir ? pw->pw_dir : "/root");
-                        if (!value)
-                                return -ENOMEM;
-                        replacement = value;
-                        break;
-                }
-                case 'U': {
-                        uid_t uid = geteuid();
-                        if (u->user) {
-                                _cleanup_free_ struct passwd *pw = NULL;
-                                (void) lite_getpwnam(u->user, &pw);
-                                if (!pw)
-                                        return -ENOENT;
-                                uid = pw->pw_uid;
-                        }
-                        if (asprintf(&value, UID_FMT, uid) < 0)
-                                return -ENOMEM;
-                        replacement = value;
-                        break;
-                }
-                case 'G': {
-                        gid_t gid = getegid();
-                        if (u->group) {
-                                _cleanup_free_ struct group *gr = NULL;
-
-                                if (lite_getgrnam(u->group, &gr) < 0)
-                                        return -ENOENT;
-                                gid = gr->gr_gid;
-                        } else if (u->user) {
-                                _cleanup_free_ struct passwd *pw = NULL;
-                                (void) lite_getpwnam(u->user, &pw);
-                                if (!pw)
-                                        return -ENOENT;
-                                gid = pw->pw_gid;
-                        }
-                        if (asprintf(&value, GID_FMT, gid) < 0)
-                                return -ENOMEM;
-                        replacement = value;
-                        break;
-                }
-                default:
-                        return -EBADSLT;
-                }
-                /* Reserve the remaining literal suffix too. */
-                if (!GREEDY_REALLOC(result, n + strlen(replacement) + strlen(p + 1) + 1))
-                        return -ENOMEM;
-                stpcpy(result + n, replacement);
-                n += strlen(replacement);
-                if (n > max_length)
-                        return -ENAMETOOLONG;
+        if (specifier == 'N')
+                return unit_name_to_prefix_and_instance(u->name, ret);
+        if (IN_SET(specifier, 'i', 'I', 'f')) {
+                r = unit_name_to_instance(u->name, &part);
+                if (r < 0)
+                        return r;
+                if (specifier == 'f')
+                        return part ? unit_name_path_unescape(part, ret) : unit_name_to_path(u->name, ret);
+                if (specifier == 'I')
+                        return unit_name_unescape(strempty(part), ret);
+                return strdup_to(ret, strempty(part));
         }
-        if (n > max_length)
-                return -ENAMETOOLONG;
-        result[n] = 0;
-        *ret = TAKE_PTR(result);
-        return 0;
+
+        r = unit_name_to_prefix(u->name, &part);
+        if (r < 0)
+                return r;
+        const char *dash = IN_SET(specifier, 'j', 'J') ? strrchr(part, '-') : NULL;
+        const char *value = dash ? dash + 1 : part;
+        if (IN_SET(specifier, 'P', 'J'))
+                return unit_name_unescape(value, ret);
+        return strdup_to(ret, value);
+}
+
+/* The manager's identity is independent of User=/Group=. Avoid NSS even for user managers. */
+static int specifier_identity(
+                char specifier,
+                const void *data _unused_,
+                const char *root _unused_,
+                const void *userdata,
+                char **ret) {
+
+        const Unit *u = ASSERT_PTR(userdata);
+        uid_t uid = u->manager->user_mode ? getuid() : 0;
+        gid_t gid = u->manager->user_mode ? getgid() : 0;
+        _cleanup_free_ struct passwd *pw = NULL;
+        _cleanup_free_ struct group *gr = NULL;
+        int r;
+
+        if (specifier == 'U')
+                return asprintf(ret, UID_FMT, uid) < 0 ? -ENOMEM : 0;
+        if (specifier == 'G')
+                return asprintf(ret, GID_FMT, gid) < 0 ? -ENOMEM : 0;
+        if (specifier == 'g') {
+                if (gid == 0)
+                        return strdup_to(ret, "root");
+                char id[DECIMAL_STR_MAX(gid_t)];
+                xsprintf(id, GID_FMT, gid);
+                return strdup_to(ret, lite_getgrnam(id, &gr) < 0 ? id : gr->gr_name);
+        }
+        if (specifier == 'u' && uid == 0)
+                return strdup_to(ret, "root");
+        r = lite_getpwuid(uid, &pw);
+        if (r < 0) {
+                if (specifier == 'u')
+                        return asprintf(ret, UID_FMT, uid) < 0 ? -ENOMEM : 0;
+                if (uid == 0)
+                        return strdup_to(ret, specifier == 'h' ? "/root" : "/bin/sh");
+                return r;
+        }
+        return strdup_to(ret, specifier == 'h' ? pw->pw_dir : specifier == 's' ? pw->pw_shell : pw->pw_name);
+}
+
+static int specifier_directory(
+                char specifier,
+                const void *data,
+                const char *root _unused_,
+                const void *userdata,
+                char **ret) {
+
+        const Unit *u = ASSERT_PTR(userdata);
+        _cleanup_free_ char *home = NULL;
+        const char *variable, *suffix;
+        int r;
+
+        if (!u->manager->user_mode)
+                return strdup_to(ret, data);
+
+        switch (specifier) {
+        case 'C':
+                variable = "XDG_CACHE_HOME";
+                suffix = ".cache";
+                break;
+        case 'D':
+                variable = "XDG_DATA_HOME";
+                suffix = ".local/share";
+                break;
+        case 'E':
+                variable = "XDG_CONFIG_HOME";
+                suffix = ".config";
+                break;
+        default:
+                variable = "XDG_STATE_HOME";
+                suffix = ".local/state";
+        }
+
+        const char *base = secure_getenv(variable);
+        if (isempty(base) || !path_is_absolute(base)) {
+                r = specifier_identity('h', NULL, NULL, u, &home);
+                if (r < 0)
+                        return r;
+                base = home;
+        }
+        *ret = path_join(base, home ? suffix : NULL, specifier == 'L' ? "log" : NULL);
+        return *ret ? 0 : -ENOMEM;
+}
+
+static int unit_printf_internal(Unit *u, const char *format, size_t max_length, bool name_only, char **ret) {
+        const Specifier table[] = {
+                { 'I', specifier_unit_part, NULL },
+                { 'P', specifier_unit_part, NULL },
+                { 'J', specifier_unit_part, NULL },
+                { 'f', specifier_unit_part, NULL },
+                { 'y', specifier_real_path, u->fragment_path },
+                { 'Y', specifier_real_directory, u->fragment_path },
+                { 'h', specifier_identity, NULL },
+                { 's', specifier_identity, NULL },
+                { 'C', specifier_directory, "/var/cache" },
+                { 'D', specifier_directory, "/usr/share" },
+                { 'E', specifier_directory, "/etc" },
+                { 'L', specifier_directory, "/var/log" },
+                { 'S', specifier_directory, "/var/lib" },
+                { 't', specifier_string, u->manager->runtime_root },
+                COMMON_TMP_SPECIFIERS,
+
+                /* Only the following specifiers are valid in unit references. */
+                { 'n', specifier_string, u->name },
+                { 'N', specifier_unit_part, NULL },
+                { 'i', specifier_unit_part, NULL },
+                { 'p', specifier_unit_part, NULL },
+                { 'j', specifier_unit_part, NULL },
+                { 'u', specifier_identity, NULL },
+                { 'U', specifier_identity, NULL },
+                { 'g', specifier_identity, NULL },
+                { 'G', specifier_identity, NULL },
+                COMMON_SYSTEM_SPECIFIERS,
+                {}
+        };
+        const Specifier *start = table;
+        if (name_only)
+                while (start->specifier != 'n')
+                        start++;
+        return specifier_printf(format, max_length, start, NULL, u, ret);
+}
+
+int unit_name_printf(Unit *u, const char *format, char **ret) {
+        return unit_printf_internal(u, format, UNIT_NAME_MAX-1, true, ret);
+}
+
+int unit_specifier_printf(Unit *u, const char *format, size_t max_length, char **ret) {
+        return unit_printf_internal(u, format, max_length, false, ret);
 }
 
 static bool unit_has_install_info(Unit *u) {

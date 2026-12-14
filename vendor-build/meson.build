@@ -174,6 +174,7 @@ shared_sources = files(
         '../vendor/systemd/src/shared/exit-status.c',
         '../vendor/systemd/src/shared/in-addr-prefix-util.c',
         '../vendor/systemd/src/shared/ip-protocol-list.c',
+        '../vendor/systemd/src/shared/specifier.c',
         '../vendor/systemd/src/shared/parse-helpers.c')
 ip_list = custom_target('ip-protocol-list.txt',
         output: 'ip-protocol-list.txt',
@@ -201,7 +202,7 @@ ip_headers = [
 ]
 libunit = static_library('systemd-lite-unit',
         shared_sources, ip_headers,
-        include_directories: vendor_includes,
+        include_directories: [vendor_includes, include_directories('.')],
         implicit_include_directories: false,
         c_args: vendor_c_args,
         link_with: [libprotocol, libbasic],

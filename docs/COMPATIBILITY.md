@@ -115,9 +115,10 @@ Exec* 命令行参数上；可执行路径的 `:` 前缀禁用整条命令行的
 `EXIT_CODE` 和 `EXIT_STATUS`。通知和 socket 激活仍注入 `NOTIFY_SOCKET`
 及 `LISTEN_FDS`、`LISTEN_PID`、`LISTEN_FDNAMES`。
 
-身份变量（`USER`/`LOGNAME`/`HOME`/`SHELL`）与 `%h`/`%U`/`%G` 说明符按
-进程实际运行用户解析。配置 `User=` 时取该用户的 passwd 条目，否则取
-管理器 euid 的条目。显式 `Group=` 优先决定 `%G`。两种 scope 一致。
+服务的身份变量（`USER`/`LOGNAME`/`HOME`/`SHELL`）按实际运行用户生成。
+`%u/%U/%g/%G/%h/%s` 说明符按管理器身份展开，系统实例使用 root。
+`User=`、`Group=`、`SocketUser=`、`SocketGroup=` 支持实例说明符，
+展开失败或身份格式无效时拒绝加载。模板中的 `User=%i` 可使用数字 UID。
 数字 UID 和 GID 需在对应的本地账户文件中存在。用户 scope 另注入
 `DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus`（unit 显式
 赋值优先）。
@@ -129,7 +130,7 @@ passwd/group 查询只读 `/etc/passwd` 与 `/etc/group`
 等 NSS 后端用户因此不可解析，属已记录差距（docs/GAPS.md）。
 
 Exec* 命令行的 `%` 说明符在整个 unit（fragment 与全部 drop-in）加载
-完成后展开，drop-in 提供的 `User=` 对 `%h`/`%U`/`%G` 可见；`$VAR`
+完成后按参数展开一次，`$VAR`
 展开仍发生在 spawn 时。
 
 `Type=dbus` 与 `BusName=` 已实现：服务就绪以总线名出现为准（监听

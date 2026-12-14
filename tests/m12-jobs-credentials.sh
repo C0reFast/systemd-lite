@@ -211,7 +211,7 @@ if ! sc start zero-group.service || [[ $(cat "$root/home/named-gid") != 1001 ]];
 fi
 printf '%s\n' '[Service]' Type=oneshot User=1000 Group=1001 'WorkingDirectory=~' \
     "ExecStart=/bin/sh -c 'id -u >$root/home/actual-uid; id -g >$root/home/actual-gid'" \
-    'ExecStart=/bin/test %U = 1000' 'ExecStart=/bin/test %G = 1001' >"$units/numeric.service"
+    'ExecStart=/bin/test %U = 0' 'ExecStart=/bin/test %G = 0' >"$units/numeric.service"
 sc start numeric.service
 test "$(cat "$root/home/actual-uid")" = 1000
 test "$(cat "$root/home/actual-gid")" = 1001

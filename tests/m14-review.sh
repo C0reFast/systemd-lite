@@ -73,7 +73,7 @@ test "$(prop single ConsistsOf)" = member.service
 sc start conflict
 test "$(state single)" = inactive
 test "$(state member)" = inactive
-test "$(prop identity Environment)" = "ID=$(id -u nobody)"
+test "$(prop identity Environment)" = "ID=0"
 test "$(prop dup LoadState)" = bad-setting
 fails sc start bad
 sc start socket

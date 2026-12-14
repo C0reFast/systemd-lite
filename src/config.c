@@ -24,6 +24,7 @@
 #include "string-util.h"
 #include "strv.h"
 #include "unit-name.h"
+#include "user-util.h"
 
 static const char unit_sections[] = "Unit\0Service\0Target\0Socket\0Timer\0Path\0Install\0-X-Unit\0-X-Service\0";
 
@@ -53,6 +54,14 @@ static int unit_item_table_lookup(
         return 0;
 }
 
+typedef enum StringSetting {
+        STRING_FULL,
+        STRING_NAME,
+        STRING_PATH,
+        STRING_IDENTITY,
+        STRING_JOB_MODE,
+} StringSetting;
+
 static int parse_string(
                 const char *unit,
                 const char *filename,
@@ -60,7 +69,7 @@ static int parse_string(
                 const char *section _unused_,
                 unsigned section_line _unused_,
                 const char *lvalue,
-                int ltype _unused_,
+                int ltype,
                 const char *rvalue,
                 void *data,
                 void *userdata) {
@@ -72,21 +81,27 @@ static int parse_string(
                 *s = mfree(*s);
                 return 0;
         }
-        if (STR_IN_SET(lvalue, "OnSuccessJobMode", "OnFailureJobMode") &&
-            !STR_IN_SET(rvalue, "fail", "replace", "replace-irreversibly", "ignore-dependencies", "ignore-requirements")) {
-                log_syntax(unit, LOG_WARNING, filename, line, 0, "Ignoring unsupported %s=%s", lvalue, rvalue);
-                return 0;
-        }
-        if (STR_IN_SET(lvalue, "Description", "Service", "Unit", "PIDFile", "BusName")) {
-                int r = unit_specifier_printf(userdata, rvalue, PATH_MAX, &copy);
-                if (r < 0) {
-                        log_syntax(unit, LOG_WARNING, filename, line, r, "Invalid %s= specifier, ignoring: %s", lvalue, rvalue);
+        if (ltype == STRING_JOB_MODE) {
+                if (!STR_IN_SET(rvalue, "fail", "replace", "replace-irreversibly", "ignore-dependencies", "ignore-requirements")) {
+                        log_syntax(unit, LOG_WARNING, filename, line, 0, "Ignoring unsupported %s=%s", lvalue, rvalue);
                         return 0;
                 }
-        } else
-                copy = strdup(rvalue);
-        if (!copy)
-                return -ENOMEM;
+                return free_and_strdup(s, rvalue);
+        }
+
+        int r = ltype == STRING_NAME ? unit_name_printf(userdata, rvalue, &copy) :
+                unit_specifier_printf(userdata, rvalue, ltype == STRING_PATH ? PATH_MAX-1 : SIZE_MAX, &copy);
+        if (r == -ENOMEM)
+                return r;
+        if (ltype == STRING_IDENTITY &&
+            (r < 0 || !valid_user_group_name(copy, VALID_USER_ALLOW_NUMERIC|VALID_USER_RELAX))) {
+                log_syntax(unit, LOG_ERR, filename, line, r, "Invalid identity in %s=%s", lvalue, rvalue);
+                return -ENOEXEC;
+        }
+        if (r < 0) {
+                log_syntax(unit, LOG_WARNING, filename, line, r, "Invalid %s= specifier, ignoring: %s", lvalue, rvalue);
+                return 0;
+        }
         free_and_replace(*s, copy);
         return 0;
 }
@@ -235,7 +250,7 @@ static int parse_dependencies(
                 }
                 _cleanup_free_ char *expanded = NULL;
 
-                r = unit_specifier_printf(u, word, UNIT_NAME_MAX, &expanded);
+                r = unit_name_printf(u, word, &expanded);
                 if (r >= 0)
                         r = unit_add_dependency(u, ltype, expanded);
                 if (r < 0)
@@ -318,28 +333,31 @@ static int parse_strv_setting(
                 log_syntax(unit, LOG_WARNING, filename, line, 0, "Ignoring %s= in user mode.", lvalue);
                 return 0;
         }
-        if (streq(lvalue, "ExecSearchPath"))
-                return strv_split_and_extend(list, rvalue, ":", true);
-
-        r = strv_split_full(&items, rvalue, NULL, EXTRACT_UNQUOTE|EXTRACT_CUNESCAPE);
+        bool search = streq(lvalue, "ExecSearchPath");
+        bool path = search || streq(lvalue, "EnvironmentFile") || endswith(lvalue, "Directory");
+        r = strv_split_full(&items, rvalue, search ? ":" : NULL, EXTRACT_UNQUOTE|EXTRACT_CUNESCAPE);
         if (r < 0)
-                return 0;
-        if (streq(lvalue, "EnvironmentFile") || endswith(lvalue, "Directory")) {
-                STRV_FOREACH(item, items) {
-                        _cleanup_free_ char *expanded = NULL;
+                return r == -ENOMEM ? r : 0;
 
-                        r = unit_specifier_printf(userdata, *item, PATH_MAX, &expanded);
-                        if (r < 0) {
-                                log_syntax(unit, LOG_WARNING, filename, line, r, "Invalid %s= specifier, ignoring: %s", lvalue, *item);
-                                continue;
-                        }
-                        r = strv_consume(list, TAKE_PTR(expanded));
-                        if (r < 0)
-                                return r;
+        STRV_FOREACH(item, items) {
+                _cleanup_free_ char *expanded = NULL;
+
+                r = unit_specifier_printf(userdata, *item, path ? PATH_MAX-1 : SIZE_MAX, &expanded);
+                if (r == -ENOMEM)
+                        return r;
+                if (r < 0 || (search && !path_is_absolute(expanded)) ||
+                    (streq(lvalue, "PassEnvironment") && !env_name_is_valid(expanded)) ||
+                    (streq(lvalue, "UnsetEnvironment") && !env_name_is_valid(expanded) && !env_assignment_is_valid(expanded))) {
+                        log_syntax(unit, LOG_WARNING, filename, line, r, "Invalid %s= entry, ignoring: %s", lvalue, *item);
+                        continue;
                 }
-                return 0;
+                if (search && strv_contains(*list, expanded))
+                        continue;
+                r = strv_consume(list, TAKE_PTR(expanded));
+                if (r < 0)
+                        return r;
         }
-        return strv_extend_strv(list, items, false);
+        return 0;
 }
 
 static int parse_install_strv(
@@ -394,7 +412,7 @@ static int parse_service_sockets(
                 return 0;
         STRV_FOREACH(item, items) {
                 _cleanup_free_ char *name = NULL;
-                r = unit_specifier_printf(u, *item, UNIT_NAME_MAX, &name);
+                r = unit_name_printf(u, *item, &name);
                 if (r < 0 || !endswith(name, ".socket")) {
                         log_syntax(unit, LOG_WARNING, filename, line, r,
                                    "Invalid Sockets= unit, ignoring: %s", *item);
@@ -815,6 +833,13 @@ static int parse_timer_setting(
                 u->timers = timer_spec_free(u->timers);
                 return 0;
         }
+        _cleanup_free_ char *expanded = NULL;
+        r = unit_specifier_printf(u, rvalue, SIZE_MAX, &expanded);
+        if (r < 0) {
+                log_syntax(unit, LOG_WARNING, filename, line, r, "Invalid %s= specifier, ignoring: %s", lvalue, rvalue);
+                return r == -ENOMEM ? r : 0;
+        }
+        rvalue = expanded;
         if (!streq(lvalue, "OnCalendar") && parse_sec(rvalue, &usec) < 0) {
                 log_syntax(unit, LOG_WARNING, filename, line, 0, "Invalid timer value, ignoring: %s", rvalue);
                 return 0;
@@ -1024,7 +1049,7 @@ static int ignore_setting(
 }
 
 static const ConfigTableItem config_items[] = {
-        { "Unit", "Description", parse_string, 0, UNIT_OFFSET(description) },
+        { "Unit", "Description", parse_string, STRING_FULL, UNIT_OFFSET(description) },
         { "Unit", "Documentation", parse_strv_setting, 0, UNIT_OFFSET(documentation) },
         { "Unit", "Requires", parse_dependencies, DEP_REQUIRES, 0 },
         { "Unit", "Wants", parse_dependencies, DEP_WANTS, 0 },
@@ -1057,8 +1082,8 @@ static const ConfigTableItem config_items[] = {
         { "Unit", "AssertPathExistsGlob", parse_condition, 0, 0 },
         { "Unit", "OnFailure", parse_dependencies, DEP_ON_FAILURE, 0 },
         { "Unit", "OnSuccess", parse_dependencies, DEP_ON_SUCCESS, 0 },
-        { "Unit", "OnFailureJobMode", parse_string, 0, UNIT_OFFSET(failure_mode) },
-        { "Unit", "OnSuccessJobMode", parse_string, 0, UNIT_OFFSET(success_mode) },
+        { "Unit", "OnFailureJobMode", parse_string, STRING_JOB_MODE, UNIT_OFFSET(failure_mode) },
+        { "Unit", "OnSuccessJobMode", parse_string, STRING_JOB_MODE, UNIT_OFFSET(success_mode) },
         { "Unit", "PropagatesReloadTo", ignore_setting, 0, 0 },
         { "Unit", "ReloadPropagatedFrom", ignore_setting, 0, 0 },
         { "Unit", "JoinsNamespaceOf", ignore_setting, 0, 0 },
@@ -1091,14 +1116,13 @@ static const ConfigTableItem config_items[] = {
         { "Service", "PassEnvironment", parse_strv_setting, 0, UNIT_OFFSET(pass_environment) },
         { "Service", "UnsetEnvironment", parse_strv_setting, 0, UNIT_OFFSET(unset_environment) },
         { "Service", "WorkingDirectory", parse_working_directory, 0, 0 },
-        { "Service", "PIDFile", parse_string, 0, UNIT_OFFSET(pid_file) },
-        /* Already read by parse_identity(). */
-        { "Service", "User", NULL, 0, 0 },
-        { "Service", "Group", NULL, 0, 0 },
+        { "Service", "PIDFile", parse_string, STRING_PATH, UNIT_OFFSET(pid_file) },
+        { "Service", "User", parse_string, STRING_IDENTITY, UNIT_OFFSET(user) },
+        { "Service", "Group", parse_string, STRING_IDENTITY, UNIT_OFFSET(group) },
         { "Service", "ExecSearchPath", parse_strv_setting, 0, UNIT_OFFSET(exec_search_path) },
         { "Service", "Sockets", parse_service_sockets, 0, 0 },
         { "Service", "NotifyAccess", parse_notify_access, 0, 0 },
-        { "Service", "BusName", parse_string, 0, UNIT_OFFSET(bus_name) },
+        { "Service", "BusName", parse_string, STRING_FULL, UNIT_OFFSET(bus_name) },
         { "Service", "WatchdogSec", ignore_setting, 0, 0 },
         { "Service", "RuntimeMaxSec", ignore_setting, 0, 0 },
         { "Service", "RestartMode", ignore_setting, 0, 0 },
@@ -1177,7 +1201,7 @@ static const ConfigTableItem config_items[] = {
         { "Socket", "ListenDatagram", parse_socket_listen, 0, 0 },
         { "Socket", "ListenSequentialPacket", parse_socket_listen, 0, 0 },
         { "Socket", "ListenFIFO", parse_socket_listen, 0, 0 },
-        { "Socket", "Service", parse_string, 0, UNIT_OFFSET(socket_service) },
+        { "Socket", "Service", parse_string, STRING_NAME, UNIT_OFFSET(socket_service) },
         { "Socket", "Accept", parse_boolean_setting, 0, UNIT_OFFSET(accept) },
         { "Socket", "SocketMode", parse_mode_setting, 0, UNIT_OFFSET(socket_mode) },
         { "Socket", "MaxConnectionsPerSource", parse_unsigned_setting, 0, UNIT_OFFSET(max_connections_per_source) },
@@ -1195,8 +1219,8 @@ static const ConfigTableItem config_items[] = {
         { "Socket", "ReusePort", ignore_setting, 0, 0 },
         { "Socket", "PassCredentials", ignore_setting, 0, 0 },
         { "Socket", "PassSecurity", ignore_setting, 0, 0 },
-        { "Socket", "SocketUser", parse_string, 0, UNIT_OFFSET(socket_user) },
-        { "Socket", "SocketGroup", parse_string, 0, UNIT_OFFSET(socket_group) },
+        { "Socket", "SocketUser", parse_string, STRING_IDENTITY, UNIT_OFFSET(socket_user) },
+        { "Socket", "SocketGroup", parse_string, STRING_IDENTITY, UNIT_OFFSET(socket_group) },
 
         { "Timer", "OnCalendar", parse_timer_setting, 0, 0 },
         { "Timer", "OnActiveSec", parse_timer_setting, 0, 0 },
@@ -1204,7 +1228,7 @@ static const ConfigTableItem config_items[] = {
         { "Timer", "OnStartupSec", parse_timer_setting, 0, 0 },
         { "Timer", "OnUnitActiveSec", parse_timer_setting, 0, 0 },
         { "Timer", "OnUnitInactiveSec", parse_timer_setting, 0, 0 },
-        { "Timer", "Unit", parse_string, 0, UNIT_OFFSET(timer_unit) },
+        { "Timer", "Unit", parse_string, STRING_NAME, UNIT_OFFSET(timer_unit) },
         { "Timer", "Persistent", parse_boolean_setting, 0, UNIT_OFFSET(timer_persistent) },
         { "Timer", "RemainAfterElapse", parse_boolean_setting, 0, UNIT_OFFSET(timer_remain_after_elapse) },
         { "Timer", "AccuracySec", parse_usec_setting, 0, UNIT_OFFSET(timer_accuracy_usec) },
@@ -1217,7 +1241,7 @@ static const ConfigTableItem config_items[] = {
         { "Path", "PathChanged", parse_path_setting, 0, 0 },
         { "Path", "PathModified", parse_path_setting, 0, 0 },
         { "Path", "DirectoryNotEmpty", parse_path_setting, 0, 0 },
-        { "Path", "Unit", parse_string, 0, UNIT_OFFSET(path_unit) },
+        { "Path", "Unit", parse_string, STRING_NAME, UNIT_OFFSET(path_unit) },
         { "Path", "MakeDirectory", parse_boolean_setting, 0, UNIT_OFFSET(path_make_directory) },
         { "Path", "TriggerLimitIntervalSec", parse_usec_setting, 0, UNIT_OFFSET(trigger_interval) },
         { "Path", "TriggerLimitBurst", parse_unsigned_setting, 0, UNIT_OFFSET(trigger_burst) },
@@ -1227,22 +1251,10 @@ static const ConfigTableItem config_items[] = {
         { "Install", "WantedBy", parse_install_strv, 0, UNIT_OFFSET(wanted_by) },
         { "Install", "RequiredBy", parse_install_strv, 0, UNIT_OFFSET(required_by) },
         { "Install", "Also", parse_install_strv, 0, UNIT_OFFSET(also) },
-        { "Install", "DefaultInstance", parse_string, 0, UNIT_OFFSET(default_instance) },
+        { "Install", "DefaultInstance", parse_string, STRING_FULL, UNIT_OFFSET(default_instance) },
         { "Install", "UpheldBy", ignore_setting, 0, 0 },
         {}
 };
-
-/* Resolve identity before expanding settings, including earlier fragments.
- * The normal pass must not overwrite the final identity with an earlier one. */
-static int parse_identity(Unit *u, const char *path) {
-        static const ConfigTableItem items[] = {
-                { "Service", "User", parse_string, 0, UNIT_OFFSET(user) },
-                { "Service", "Group", parse_string, 0, UNIT_OFFSET(group) },
-                {}
-        };
-
-        return config_parse(u->name, path, NULL, "Service\0", unit_item_table_lookup, items, CONFIG_PARSE_RELAXED, u, NULL);
-}
 
 static int parse_one_file(Unit *u, const char *path) {
         return config_parse(u->name, path, NULL, unit_sections,
@@ -1250,10 +1262,7 @@ static int parse_one_file(Unit *u, const char *path) {
                             CONFIG_PARSE_WARN, u, NULL);
 }
 
-/* Resolve % specifiers in Exec* command lines after the whole unit
- * (fragment + drop-ins) is loaded: User= from a drop-in must be visible to
- * %h/%U/%G, matching upstream's post-load expansion. $VAR expansion stays
- * deferred to spawn. */
+/* Expand individual tokens once, leaving $VAR expansion to spawn. */
 static void unit_expand_commands(Unit *u) {
         for (CommandPhase p = 0; p < _PHASE_MAX; p++)
                 for (Command **link = &u->commands[p]; *link;) {
@@ -1351,16 +1360,6 @@ int unit_load_path(Unit *u, const char *path) {
                                         ".d", ".conf", u->name, NULL, &dropins);
         if (r < 0)
                 goto bad;
-        if (u->type == UNIT_SERVICE) {
-                r = parse_identity(u, u->fragment_path);
-                if (r < 0)
-                        goto bad;
-                STRV_FOREACH(path, dropins) {
-                        r = parse_identity(u, *path);
-                        if (r < 0)
-                                goto bad;
-                }
-        }
         r = parse_one_file(u, u->fragment_path);
         if (r < 0)
                 goto bad;
