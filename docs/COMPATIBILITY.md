@@ -428,8 +428,13 @@ unit 文件中的 `%t` 展开为该值。系统 scope 下管理器在启动时�
 
 没有 journald 时（非 root 容器，或 journald 尚未启动），管理器在
 `/run/systemd/journal/socket` 绑定一个丢弃日志的排水 socket，因为
-dbus-broker-launch 在该路径缺失时直接以 ENOENT 退出；journald 启动后
-会重新绑定该路径。
+dbus-broker-launch 在该路径缺失时会退出。正式监听该路径的 socket 单元启动时，
+管理器关闭自己的临时监听器，并检查路径上是否有其他活动监听器。
+
+`PassCredentials=yes` 在 Unix socket 绑定前启用凭据传递。
+`Symlinks=` 要求恰好一个文件系统监听节点，允许设置多个绝对路径并展开说明符。
+已有无关文件保留，创建失败会记录警告。`RemoveOnStop=yes` 时仅删除仍指向原节点、
+且设备号和 inode 未变的链接。
 
 ## 验收
 

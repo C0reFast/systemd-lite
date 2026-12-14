@@ -158,7 +158,15 @@ typedef enum UnitPhase {
         _UNIT_PHASE_INVALID = -EINVAL,
 } UnitPhase;
 
+typedef struct SocketLink {
+        char *path;
+        dev_t device;
+        ino_t inode;
+        struct SocketLink *next;
+} SocketLink;
+
 typedef struct SocketListen {
+        SocketLink *links;
         char *kind;
         char *address;
         int fd;
@@ -359,6 +367,8 @@ struct Unit {
         mode_t socket_mode;
         unsigned backlog;
         bool remove_on_stop;
+        bool pass_credentials;
+        char **symlinks;
         unsigned n_accepted;
         unsigned max_connections, max_connections_per_source, trigger_burst;
         usec_t trigger_interval;

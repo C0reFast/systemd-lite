@@ -187,7 +187,8 @@ int sockaddr_listen_open(
                 int flags,
                 int backlog,
                 mode_t directory_mode,
-                mode_t socket_mode) {
+                mode_t socket_mode,
+                bool pass_credentials) {
 
         _cleanup_close_ int fd = -EBADF;
         const char *p;
@@ -209,6 +210,12 @@ int sockaddr_listen_open(
         r = setsockopt_int(fd, SOL_SOCKET, SO_REUSEADDR, true);
         if (r < 0)
                 return r;
+
+        if (pass_credentials && socket_address_family(a) == AF_UNIX) {
+                r = setsockopt_int(fd, SOL_SOCKET, SO_PASSCRED, true);
+                if (r < 0)
+                        return r;
+        }
 
         p = socket_address_get_path(a);
         if (p) {

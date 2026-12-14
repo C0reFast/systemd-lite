@@ -58,6 +58,12 @@ static Dependency* dependency_free(Dependency *d) {
 SocketListen* socket_listen_free(SocketListen *s) {
         while (s) {
                 SocketListen *next = s->next;
+                while (s->links) {
+                        SocketLink *link = s->links;
+                        s->links = link->next;
+                        free(link->path);
+                        free(link);
+                }
                 free(s->kind);
                 free(s->address);
                 sd_event_source_disable_unref(s->source);
@@ -138,6 +144,7 @@ Unit* unit_free(Unit *u) {
         free(u->standard_input);
         free(u->standard_output);
         free(u->standard_error);
+        strv_free(u->symlinks);
         free(u->socket_user);
         free(u->socket_group);
         free(u->failure_mode);
@@ -322,6 +329,8 @@ void unit_reset_config(Unit *u) {
         u->socket_mode = 0666;
         u->backlog = SOMAXCONN;
         u->remove_on_stop = false;
+        u->pass_credentials = false;
+        u->symlinks = strv_free(u->symlinks);
         u->socket_service = mfree(u->socket_service);
         u->activated_service = NULL;
         /* Keep the live endpoints and their accept queues until the next stop. */
@@ -383,6 +392,14 @@ int unit_validate_settings(Unit *u) {
                 u->trigger_burst = u->accept ? 150 : 15;
         if (u->type == UNIT_SOCKET && !u->listen)
                 return unit_set_bad_setting(u, "Socket has no Listen= setting");
+        if (u->type == UNIT_SOCKET && !strv_isempty(u->symlinks)) {
+                unsigned nodes = 0;
+                for (SocketListen *s = u->listen; s; s = s->next)
+                        if (path_is_absolute(s->address))
+                                nodes++;
+                if (nodes != 1)
+                        return unit_set_bad_setting(u, "Symlinks= requires exactly one filesystem listener");
+        }
         if (u->type == UNIT_SOCKET && !u->socket_service) {
                 _cleanup_free_ char *service = NULL;
                 if (u->accept) {

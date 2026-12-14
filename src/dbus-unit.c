@@ -93,6 +93,8 @@ static int unit_prop_strv(
                 l = u->pass_environment;
         else if (streq(property, "UnsetEnvironment"))
                 l = u->unset_environment;
+        else if (streq(property, "Symlinks"))
+                l = u->symlinks;
         return append_strv(reply, l);
 }
 
@@ -479,6 +481,8 @@ static int unit_prop_bool(
                 b = u->fixed_random_delay;
         else if (streq(property, "Accept"))
                 b = u->accept;
+        else if (streq(property, "PassCredentials"))
+                b = u->pass_credentials;
         else if (streq(property, "RemoveOnStop"))
                 b = u->remove_on_stop;
         else if (streq(property, "Writable"))
@@ -1578,6 +1582,7 @@ static const sd_bus_vtable bus_socket_vtable[] = {
         UNIT_PROP("FreeBind", "b", unit_prop_bool, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("Transparent", "b", unit_prop_bool, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("Broadcast", "b", unit_prop_bool, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("Symlinks", "as", unit_prop_strv, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("PassCredentials", "b", unit_prop_bool, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("PassFileDescriptorsToExec", "b", unit_prop_bool, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("PassSecurity", "b", unit_prop_bool, SD_BUS_VTABLE_PROPERTY_CONST),

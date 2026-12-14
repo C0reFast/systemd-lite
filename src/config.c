@@ -334,7 +334,8 @@ static int parse_strv_setting(
                 return 0;
         }
         bool search = streq(lvalue, "ExecSearchPath");
-        bool path = search || streq(lvalue, "EnvironmentFile") || endswith(lvalue, "Directory");
+        bool absolute = search || streq(lvalue, "Symlinks");
+        bool path = absolute || streq(lvalue, "EnvironmentFile") || endswith(lvalue, "Directory");
         r = strv_split_full(&items, rvalue, search ? ":" : NULL, EXTRACT_UNQUOTE|EXTRACT_CUNESCAPE);
         if (r < 0)
                 return r == -ENOMEM ? r : 0;
@@ -345,7 +346,7 @@ static int parse_strv_setting(
                 r = unit_specifier_printf(userdata, *item, path ? PATH_MAX-1 : SIZE_MAX, &expanded);
                 if (r == -ENOMEM)
                         return r;
-                if (r < 0 || (search && !path_is_absolute(expanded)) ||
+                if (r < 0 || (absolute && (!path_is_absolute(expanded) || !path_is_normalized(expanded))) ||
                     (streq(lvalue, "PassEnvironment") && !env_name_is_valid(expanded)) ||
                     (streq(lvalue, "UnsetEnvironment") && !env_name_is_valid(expanded) && !env_assignment_is_valid(expanded))) {
                         log_syntax(unit, LOG_WARNING, filename, line, r, "Invalid %s= entry, ignoring: %s", lvalue, *item);
@@ -1217,7 +1218,8 @@ static const ConfigTableItem config_items[] = {
         { "Socket", "BindIPv6Only", ignore_setting, 0, 0 },
         { "Socket", "FreeBind", ignore_setting, 0, 0 },
         { "Socket", "ReusePort", ignore_setting, 0, 0 },
-        { "Socket", "PassCredentials", ignore_setting, 0, 0 },
+        { "Socket", "PassCredentials", parse_boolean_setting, 0, UNIT_OFFSET(pass_credentials) },
+        { "Socket", "Symlinks", parse_strv_setting, 0, UNIT_OFFSET(symlinks) },
         { "Socket", "PassSecurity", ignore_setting, 0, 0 },
         { "Socket", "SocketUser", parse_string, STRING_IDENTITY, UNIT_OFFSET(socket_user) },
         { "Socket", "SocketGroup", parse_string, STRING_IDENTITY, UNIT_OFFSET(socket_group) },

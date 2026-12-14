@@ -85,7 +85,7 @@ systemd 257 及 `vendor/systemd` 固定版本源码（版本记录见
 | --- | --- | --- | --- |
 | `ListenNetlink=/ListenSpecial=/ListenMessageQueue=/ListenUSBFunction=` | 支持 | 未知键忽略 | 非目标 |
 | `Accept=yes` | 每连接模板实例 | 流式连接使用递增实例编号，不附加对端地址。上限按活跃和正在启动的实例统计 | 简化 |
-| `BindIPv6Only=/FreeBind=/ReusePort=/PassCredentials=/PassSecurity=` 及各类 sockopt | 支持 | 警告忽略 | 非目标 |
+| `BindIPv6Only=/FreeBind=/ReusePort=/PassSecurity=` 及各类 sockopt | 支持 | 警告忽略 | 非目标 |
 | `FlushPending=/DeferAcceptSec=/KeepAlive*=/Priority=/Mark=/IPTOS=` 等 | 支持 | 未知键忽略 | 非目标 |
 | `MaxConnections=/MaxConnectionsPerSource=` | 连接上限 | 按实例统计，来源按 IP 地址或 Unix 对端 UID 区分 | 简化 |
 | `TriggerLimitIntervalSec=/TriggerLimitBurst=` | 触发限流可配 | 按单元累计实际触发请求，超限失败。底层事件轮询上限固定 | 简化 |

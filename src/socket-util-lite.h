@@ -19,4 +19,5 @@ int sockaddr_listen_open(
                 int flags,
                 int backlog,
                 mode_t directory_mode,
-                mode_t socket_mode);
+                mode_t socket_mode,
+                bool pass_credentials);

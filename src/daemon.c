@@ -85,7 +85,7 @@ static int manager_setup_journal_drain(Manager *m) {
         if (r < 0)
                 return r;
         address.type = SOCK_DGRAM;
-        fd = sockaddr_listen_open(&address, SOCK_CLOEXEC|SOCK_NONBLOCK, 0, 0755, 0666);
+        fd = sockaddr_listen_open(&address, SOCK_CLOEXEC|SOCK_NONBLOCK, 0, 0755, 0666, false);
         if (fd == -EADDRINUSE)
                 return 0;
         if (fd < 0)

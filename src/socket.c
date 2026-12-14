@@ -101,6 +101,38 @@ static int socket_open_fifo(SocketListen *s, mode_t mode) {
         return TAKE_FD(fd);
 }
 
+/* Keep ownership with the bound listener across configuration reloads. */
+static int socket_create_links(Unit *u, SocketListen *s) {
+        STRV_FOREACH(path, u->symlinks) {
+                struct stat st;
+                int r;
+
+                (void) mkdir_parents(*path, 0755);
+                r = symlink_idempotent(s->address, *path, false);
+                if (r < 0) {
+                        log_warning_errno(r, "%s: cannot link %s to %s, ignoring: %m", u->name, *path, s->address);
+                        continue;
+                }
+                if (lstat(*path, &st) < 0 || !S_ISLNK(st.st_mode))
+                        continue;
+
+                _cleanup_free_ char *copy = strdup(*path);
+                if (!copy)
+                        return -ENOMEM;
+                SocketLink *link = new(SocketLink, 1);
+                if (!link)
+                        return -ENOMEM;
+                *link = (SocketLink) {
+                        .path = TAKE_PTR(copy),
+                        .device = st.st_dev,
+                        .inode = st.st_ino,
+                        .next = s->links,
+                };
+                s->links = link;
+        }
+        return 0;
+}
+
 int socket_open_fds(Unit *u, Unit *adopted) {
         _cleanup_free_ struct passwd *pw = NULL;
         _cleanup_free_ struct group *gr = NULL;
@@ -135,7 +167,7 @@ int socket_open_fds(Unit *u, Unit *adopted) {
 
                         a.type = type;
                         s->fd = sockaddr_listen_open(&a, SOCK_CLOEXEC|SOCK_NONBLOCK,
-                                                     u->backlog ?: SOMAXCONN, 0755, u->socket_mode);
+                                                     u->backlog ?: SOMAXCONN, 0755, u->socket_mode, u->pass_credentials);
                         if (s->fd == -EADDRINUSE && service_holds_unix_socket(adopted, s->address, type)) {
                                 u->socket_bind_deferred = true;
                                 continue;
@@ -152,6 +184,11 @@ int socket_open_fds(Unit *u, Unit *adopted) {
                         if ((pw || gr) && lchown(s->address, pw ? pw->pw_uid : (uid_t) -1,
                                                  gr ? gr->gr_gid : (gid_t) -1) < 0)
                                 return -errno;
+                }
+                if (s->address[0] == '/') {
+                        r = socket_create_links(u, s);
+                        if (r < 0)
+                                return r;
                 }
                 r = sd_event_add_io(u->manager->event, &s->source, s->fd, EPOLLIN,
                                     socket_dispatch_io, u);
@@ -201,6 +238,19 @@ void socket_close_fds(Unit *u) {
         u->socket_retry_source = sd_event_source_disable_unref(u->socket_retry_source);
         for (SocketListen *s = u->bound_before_reload ?: u->listen; s; s = s->next) {
                 s->source = sd_event_source_disable_unref(s->source);
+                while (s->links) {
+                        SocketLink *link = s->links;
+                        _cleanup_free_ char *target = NULL;
+                        struct stat st;
+
+                        s->links = link->next;
+                        if (u->remove_on_stop && lstat(link->path, &st) >= 0 && S_ISLNK(st.st_mode) &&
+                            st.st_dev == link->device && st.st_ino == link->inode &&
+                            readlink_malloc(link->path, &target) >= 0 && streq(target, s->address))
+                                (void) unlink(link->path);
+                        free(link->path);
+                        free(link);
+                }
                 if (s->fd >= 0) {
                         struct stat st;
                         if (u->remove_on_stop && s->address[0] == '/' && lstat(s->address, &st) >= 0 &&
