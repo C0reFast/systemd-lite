@@ -1,5 +1,5 @@
 project('systemd-lite', 'c',
-        version: '0.2.0',
+        version: '0.3.0',
         license: 'LGPL-2.1-or-later',
         default_options: ['c_std=gnu11', 'warning_level=2', 'werror=true'],
         meson_version: '>=0.61.0')

@@ -16,12 +16,12 @@ systemd 进程管理子集；它不是完整的 systemd 替代品。
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS
-tar -xzf systemd-lite-v0.2.0-linux-arm64.tar.gz
-./systemd-lite-v0.2.0-linux-arm64/systemd-lite --version
-docker load -i systemd-lite-v0.2.0-linux-arm64-debian13.docker.tar.gz
+tar -xzf systemd-lite-v0.3.0-linux-arm64.tar.gz
+./systemd-lite-v0.3.0-linux-arm64/systemd-lite --version
+docker load -i systemd-lite-v0.3.0-linux-arm64-debian13.docker.tar.gz
 ```
 
-加载后的镜像名为 `systemd-lite:v0.2.0-debian13-arm64`。如需在同一容器运行七项应用，
+加载后的镜像名为 `systemd-lite:v0.3.0-debian13-arm64`。如需在同一容器运行七项应用，
 可将解压出的程序放到源码树的 `build/src/systemd-lite`，再按 [示例说明](examples/README.md) 构建。
 
 ## 构建

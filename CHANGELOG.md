@@ -2,6 +2,14 @@
 
 按 Git 提交日期倒序归档。括号内为可用 `git show` 查阅的短提交号，同一问题的连续修改合并叙述。
 
+## 0.3.0 · 2026-12-14
+
+- **升级注意**　`%u`、`%U`、`%g`、`%G`、`%h` 和 `%s` 按管理器身份展开。系统管理器使用 root 的信息，即使服务指定了其他 `User=`。依赖服务用户主目录或 UID 的配置请改用明确的路径或值。
+- 模板单元的 `User=%i` 和 `Group=%i` 现在按实例展开。更多配置项使用 systemd v257 的说明符解析器。
+- 支持逻辑 slice、隐式父级、服务与 socket 归属及停止传播。不会创建 cgroup 或实施资源限制。
+- 修复管理器内部日志接收器占用 journald 监听路径的问题，增加容器重启后用真实 journald 和 logger 验证日志写入的测试。
+- 支持 socket 的 `Symlinks=`，可由 journald 的 dev-log 单元创建 `/dev/log`。停止时按 `RemoveOnStop=` 处理链接。
+
 ## 0.2.0 · 2026-12-14
 
 - 系统服务默认继承容器环境，包括 `docker run -e` 传入的变量。多服务容器若需限制敏感变量的传递，可用 `--strict-environment` 恢复按 `PassEnvironment=` 选择变量的行为。
