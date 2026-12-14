@@ -36,3 +36,11 @@ sc start identity@0.socket
 [[ -n $(prop identity@5.timer TimersCalendar) ]]
 if sc start bad.service; then exit 1; fi
 [[ $(prop bad.service LoadState) == bad-setting && ! -e /tmp/unsafe ]]
+printf '%s\n' '[Service]' 'User=%i' ExecStart=/bin/true '[Install]' 'DefaultInstance=%U' WantedBy=test.target >login@.service
+printf '%s\n' '[Unit]' Description=Test >test.target
+printf '%s\n' '[Service]' Type=oneshot 'StandardOutput=file:%t/output-%i' 'ExecStart=/bin/echo %i' >output@.service
+sc daemon-reload
+sc enable login@.service
+test -L test.target.wants/login@0.service
+sc start output@0.service
+[[ $(cat /run/output-0) == 0 ]]

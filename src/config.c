@@ -81,6 +81,12 @@ static int parse_string(
                 *s = mfree(*s);
                 return 0;
         }
+        /* Installation reads the template to find DefaultInstance=. Resolve and
+         * validate identities when the instantiated unit is loaded. */
+        if (ltype == STRING_IDENTITY && unit_name_is_valid(unit, UNIT_NAME_TEMPLATE))
+                return free_and_strdup(s, rvalue);
+        if (streq(lvalue, "DefaultInstance") && !unit_name_is_valid(unit, UNIT_NAME_TEMPLATE))
+                return 0;
         if (ltype == STRING_JOB_MODE) {
                 if (!STR_IN_SET(rvalue, "fail", "replace", "replace-irreversibly", "ignore-dependencies", "ignore-requirements")) {
                         log_syntax(unit, LOG_WARNING, filename, line, 0, "Ignoring unsupported %s=%s", lvalue, rvalue);
@@ -101,6 +107,16 @@ static int parse_string(
         if (r < 0) {
                 log_syntax(unit, LOG_WARNING, filename, line, r, "Invalid %s= specifier, ignoring: %s", lvalue, rvalue);
                 return 0;
+        }
+        if (streq(lvalue, "DefaultInstance")) {
+                if (isempty(copy)) {
+                        *s = mfree(*s);
+                        return 0;
+                }
+                if (!unit_instance_is_valid(copy)) {
+                        log_syntax(unit, LOG_WARNING, filename, line, 0, "Ignoring invalid DefaultInstance=%s", copy);
+                        return 0;
+                }
         }
         if (streq(lvalue, "Slice") && !slice_name_is_valid(copy)) {
                 log_syntax(unit, LOG_WARNING, filename, line, 0, "Ignoring invalid Slice=%s", copy);
@@ -1012,10 +1028,11 @@ static int parse_stdio(
         }
         if (STR_IN_SET(rvalue, "null", "socket"))
                 return free_and_strdup(setting, rvalue);
-        if (!input && (startswith(rvalue, "file:/") || startswith(rvalue, "append:/") ||
-                       startswith(rvalue, "truncate:/"))) {
+        if (!input && (startswith(rvalue, "file:") || startswith(rvalue, "append:") ||
+                       startswith(rvalue, "truncate:"))) {
                 _cleanup_free_ char *expanded = NULL;
-                if (unit_specifier_printf(userdata, rvalue, PATH_MAX, &expanded) >= 0) {
+                if (unit_specifier_printf(userdata, rvalue, PATH_MAX, &expanded) >= 0 &&
+                    path_is_absolute(strchr(expanded, ':') + 1)) {
                         free_and_replace(*setting, expanded);
                         return 0;
                 }

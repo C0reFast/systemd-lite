@@ -95,10 +95,11 @@ cgroup、命名空间、挂载、设备管理、网络配置、主机时钟/主�
 系统调用、polkit、SELinux、PAM 均不在范围内。解析到非目标设置时输出一条
 警告，unit 仍保持可加载。不模拟任何资源控制器或 cgroup 进程枚举。
 
-说明符与环境变量展开遵循 systemd.exec(5)/systemd.service(5)：
-`Environment=`、`WorkingDirectory=`、Exec* 命令行及依赖名、`Sockets=`、
-`Listen*=` 及 [Path] 的监视路径在加载时展开 `%` 说明符（支持 `%n %p %N %i %I %j %t %h %U %G %S %C %L`，
-`%%` 转义为 `%`）；无法解析的说明符按设置项警告并忽略。`Environment=` 与
+说明符展开使用固定版本的 systemd `specifier_printf()`。依赖和触发目标使用
+unit 名称说明符集合。身份、环境变量设置、目录、文档、定时表达式、监听地址、
+监视路径和 Exec* 参数等可使用完整集合中的已实现项，包含 `%i/%I/%n/%N/%p/%P/%j/%J/%f`。
+`%%` 转义为 `%`。身份设置展开失败会拒绝加载，普通设置中的未知说明符会产生警告。
+`Environment=` 与
 `EnvironmentFile=` 中的 `$VAR` 保持字面量，`$VAR`/`${VAR}` 展开只发生在
 Exec* 命令行参数上；可执行路径的 `:` 前缀禁用整条命令行的变量展开，
 `@` 前缀设置独立 argv[0]。`show -p Environment` 报告展开后的赋值。
@@ -136,8 +137,7 @@ passwd/group 查询只读 `/etc/passwd` 与 `/etc/group`
 等 NSS 后端用户因此不可解析，属已记录差距（docs/GAPS.md）。
 
 Exec* 命令行的 `%` 说明符在整个 unit（fragment 与全部 drop-in）加载
-完成后按参数展开一次，`$VAR`
-展开仍发生在 spawn 时。
+完成后按参数展开一次，`$VAR` 在启动进程时展开。
 
 `Type=dbus` 与 `BusName=` 已实现：服务就绪以总线名出现为准（监听
 `NameOwnerChanged` 并查询当前属主），`After=` 该服务即保证名就绪；
