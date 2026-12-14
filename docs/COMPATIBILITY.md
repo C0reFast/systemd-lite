@@ -76,7 +76,7 @@
 
 ## 范围
 
-支持的 unit 类型为 service、target、socket、timer、path。服务覆盖
+支持的 unit 类型为 service、target、socket、timer、path、slice。服务覆盖
 simple、exec、forking、notify、notify-reload、dbus、oneshot 执行方式；有序的 start/stop 钩子；
 重启策略；start/stop 超时；环境变量；工作目录。依赖覆盖 After、Before、
 Requires、Requisite、BindsTo、PartOf、Wants、Conflicts、OnFailure、OnSuccess。
@@ -84,6 +84,12 @@ Requires、Requisite、BindsTo、PartOf、Wants、Conflicts、OnFailure、OnSucc
 `Requires=` 会将依赖拉入启动事务。依赖无法加载，或依赖按排序关系
 先启动且启动失败时，本 unit 的启动 job 以 `dependency` 结束。
 `tests/m12-jobs-credentials.sh` 覆盖 `Requires=` 与 `After=` 同时配置时的场景。
+
+逻辑 slice 按名称建立父子关系，允许省略单元文件，保留 mask 和 drop-in 语义。
+service 和 socket 的 `Slice=` 会自动添加对父 slice 的 `Requires=` 和 `After=`。
+系统实例默认使用 `system.slice`，用户实例默认使用 `-.slice`。
+停止父 slice 会停止成员。D-Bus 的 `Slice`、`SliceOf`、`ControlGroup` 反映逻辑层级，
+进程查询只包括管理器跟踪的主进程。管理器不创建 cgroup、不迁移进程，也不实施资源限制。
 
 cgroup、命名空间、挂载、设备管理、网络配置、主机时钟/主机名管理、reboot
 系统调用、polkit、SELinux、PAM 均不在范围内。解析到非目标设置时输出一条

@@ -437,7 +437,7 @@ int unit_start_now(Unit *u) {
         }
         u->n_starts++;
 
-        if (u->type == UNIT_TARGET) {
+        if (IN_SET(u->type, UNIT_TARGET, UNIT_SLICE)) {
                 unit_enter_running(u);
                 return 0;
         }

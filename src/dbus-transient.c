@@ -500,12 +500,25 @@ static int transient_set_property(
         }
         if (streq(name, "Documentation"))
                 return transient_set_strv(u, name, &u->documentation, message, apply, NULL, error);
-        if (STR_IN_SET(name, "Slice", "SourcePath", "JobTimeoutUSec",
+        if (streq(name, "Slice") && IN_SET(u->type, UNIT_SERVICE, UNIT_SOCKET)) {
+                r = sd_bus_message_read(message, "s", &s);
+                if (r < 0)
+                        return r;
+                if (!isempty(s) && !slice_name_is_valid(s))
+                        return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "Invalid slice: %s", s);
+                if (apply) {
+                        r = free_and_strdup(&u->slice, empty_to_null(s));
+                        if (r < 0)
+                                return r;
+                }
+                return 1;
+        }
+        if (STR_IN_SET(name, "SourcePath", "JobTimeoutUSec",
                        "JobRunningTimeoutUSec", "JobTimeoutAction", "JobTimeoutRebootArgument", "StartLimitAction",
                        "FailureAction", "SuccessAction", "FailureActionExitStatus", "SuccessActionExitStatus",
                        "RebootArgument", "OnSuccessJobMode", "OnFailureJobMode", "SurviveFinalKillSignal",
                        "Conditions", "Asserts")) {
-                /* Non-goals: accepted so clients (systemd-run --slice=, --property=)
+                /* Non-goals: accepted so clients (systemd-run --property=)
                  * do not fail; warn once per setting. */
                 r = sd_bus_message_skip(message, NULL);
                 if (r < 0)

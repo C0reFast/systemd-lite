@@ -265,7 +265,7 @@ static void unit_enter_running_with_result(Unit *u, const char *job_result) {
         u->start_requested = false;
         u->stop_requested = false;
         unit_set_result(u, "success");
-        if (u->type == UNIT_TARGET)
+        if (IN_SET(u->type, UNIT_TARGET, UNIT_SLICE))
                 sub = "active";
         else if (u->type == UNIT_SOCKET)
                 sub = "listening";

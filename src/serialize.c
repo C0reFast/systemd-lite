@@ -483,6 +483,13 @@ int manager_coldplug(Manager *m) {
                         }
                         break;
                 }
+                case UNIT_SLICE:
+                        /* Logical slices have no kernel resources to reacquire. */
+                        if (u->active_state == UNIT_ACTIVE)
+                                break;
+                        u->active_state = UNIT_INACTIVE;
+                        (void) free_and_strdup(&u->substate, "dead");
+                        break;
                 case UNIT_TIMER:
                         if (u->active_state == UNIT_ACTIVE &&
                             (timer_setup_persistent(u) < 0 || timer_arm(u) < 0))

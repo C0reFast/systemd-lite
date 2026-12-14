@@ -14,6 +14,7 @@
 #include "bus-common-errors.h"
 #include "bus-internal.h"
 #include "bus-label.h"
+#include "cgroup-util.h"
 #include "env-file.h"
 #include "env-util.h"
 #include "fileio.h"
@@ -89,6 +90,15 @@ static int unit_prop_strv(
         Unit *u = ASSERT_PTR(userdata);
         char *const *l = NULL;
 
+        if (streq(property, "SliceOf")) {
+                _cleanup_strv_free_ char **members = NULL;
+
+                if (u->type == UNIT_SLICE)
+                        for (Unit *other = u->manager->units; other; other = other->next)
+                                if (streq_ptr(other->slice, u->name) && strv_extend(&members, other->name) < 0)
+                                        return -ENOMEM;
+                return append_strv(reply, members);
+        }
         if (streq(property, "PassEnvironment"))
                 l = u->pass_environment;
         else if (streq(property, "UnsetEnvironment"))
@@ -710,6 +720,18 @@ static int unit_prop_dropins(
         return append_strv(reply, u->dropin_paths);
 }
 
+/* Synthetic paths for clients. No cgroup is created or modified. */
+static int unit_logical_path(Unit *u, char **ret) {
+        _cleanup_free_ char *parent = NULL;
+        int r;
+
+        r = cg_slice_to_path(u->type == UNIT_SLICE ? u->name : u->slice ?: "-.slice", &parent);
+        if (r < 0)
+                return r;
+        *ret = path_join("/", parent, u->type == UNIT_SLICE ? NULL : u->name);
+        return *ret ? 0 : -ENOMEM;
+}
+
 static int unit_prop_control_group(
                 sd_bus *bus _unused_,
                 const char *path _unused_,
@@ -722,10 +744,9 @@ static int unit_prop_control_group(
         Unit *u = ASSERT_PTR(userdata);
         _cleanup_free_ char *cg = NULL;
 
-        /* Synthetic cgroup path: no real cgroup is managed. */
-        cg = strjoin("/system.slice/", u->name);
-        if (!cg)
-                return -ENOMEM;
+        int r = unit_logical_path(u, &cg);
+        if (r < 0)
+                return r;
         return sd_bus_message_append(reply, "s", cg);
 }
 
@@ -923,7 +944,7 @@ static int unit_prop_const_s(
                 Unit *u = ASSERT_PTR(userdata);
                 v = u->result ?: "success";
         } else if (streq(property, "Slice"))
-                v = "system.slice";
+                v = strempty(((Unit*) userdata)->slice);
         return sd_bus_message_append(reply, "s", v);
 }
 
@@ -989,7 +1010,7 @@ static int unit_find_service(
         return 1;
 }
 
-static int unit_find_target(
+static int unit_find_target_or_slice(
                 sd_bus *bus,
                 const char *path,
                 const char *interface,
@@ -1001,7 +1022,7 @@ static int unit_find_target(
         if (r <= 0)
                 return r;
         Unit *u = *found;
-        if (u->type != UNIT_TARGET) {
+        if (u->type != (streq(interface, "org.freedesktop.systemd1.Slice") ? UNIT_SLICE : UNIT_TARGET)) {
                 *found = NULL;
                 return 0;
         }
@@ -1240,9 +1261,23 @@ int unit_method_get_processes(sd_bus_message *message, void *userdata, sd_bus_er
         r = sd_bus_message_open_container(reply, 'a', "(sus)");
         if (r < 0)
                 return r;
-        if (u->main_pid > 0) {
-                _cleanup_free_ char *cg = strjoin("/system.slice/", u->name);
-                r = sd_bus_message_append(reply, "(sus)", cg ?: "", (uint32_t) u->main_pid, "");
+        _cleanup_free_ char *prefix = NULL;
+        if (u->type == UNIT_SLICE) {
+                r = unit_logical_path(u, &prefix);
+                if (r < 0)
+                        return r;
+        }
+        for (Unit *member = u->manager->units; member; member = member->next) {
+                _cleanup_free_ char *cg = NULL;
+
+                if (member->main_pid <= 0 || (!prefix && member != u))
+                        continue;
+                r = unit_logical_path(member, &cg);
+                if (r < 0)
+                        return r;
+                if (prefix && !path_startswith(cg, prefix))
+                        continue;
+                r = sd_bus_message_append(reply, "(sus)", cg, (uint32_t) member->main_pid, "");
                 if (r < 0)
                         return r;
         }
@@ -1309,7 +1344,7 @@ static const sd_bus_vtable bus_unit_vtable[] = {
         UNIT_PROP("PropagatesStopTo", "as", unit_prop_empty_as, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("StopPropagatedFrom", "as", unit_prop_dependencies, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("JoinsNamespaceOf", "as", unit_prop_empty_as, SD_BUS_VTABLE_PROPERTY_CONST),
-        UNIT_PROP("SliceOf", "as", unit_prop_empty_as, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("SliceOf", "as", unit_prop_strv, 0),
         UNIT_PROP("RequiresMountsFor", "as", unit_prop_empty_as, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("WantsMountsFor", "as", unit_prop_empty_as, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("Documentation", "as", unit_prop_documentation, SD_BUS_VTABLE_PROPERTY_CONST),
@@ -1516,6 +1551,14 @@ static const sd_bus_vtable bus_service_vtable[] = {
         SD_BUS_VTABLE_END
 };
 
+static const sd_bus_vtable bus_slice_vtable[] = {
+        SD_BUS_VTABLE_START(0),
+        SD_BUS_METHOD("GetProcesses", NULL, "a(sus)", unit_method_get_processes, SD_BUS_VTABLE_UNPRIVILEGED),
+        UNIT_PROP("Slice", "s", unit_prop_const_s, 0),
+        UNIT_PROP("ControlGroup", "s", unit_prop_control_group, 0),
+        SD_BUS_VTABLE_END
+};
+
 static const sd_bus_vtable bus_target_vtable[] = {
         SD_BUS_VTABLE_START(0),
         SD_BUS_VTABLE_END
@@ -1642,7 +1685,11 @@ int bus_setup_vtables(BusContext *c, sd_bus *bus) {
         if (r < 0)
                 return r;
         r = sd_bus_add_fallback_vtable(bus, NULL, "/org/freedesktop/systemd1/unit",
-                                       "org.freedesktop.systemd1.Target", bus_target_vtable, unit_find_target, m);
+                                       "org.freedesktop.systemd1.Target", bus_target_vtable, unit_find_target_or_slice, m);
+        if (r < 0)
+                return r;
+        r = sd_bus_add_fallback_vtable(bus, NULL, "/org/freedesktop/systemd1/unit",
+                                       "org.freedesktop.systemd1.Slice", bus_slice_vtable, unit_find_target_or_slice, m);
         if (r < 0)
                 return r;
         r = sd_bus_add_fallback_vtable(bus, NULL, "/org/freedesktop/systemd1/unit",

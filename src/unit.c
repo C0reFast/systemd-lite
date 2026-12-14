@@ -117,6 +117,7 @@ Unit* unit_free(Unit *u) {
         sd_bus_track_unref(u->refs);
         free(u->substate);
         free(u->description);
+        free(u->slice);
         free(u->fragment_path);
         strv_free(u->dropin_paths);
         strv_free(u->documentation);
@@ -249,6 +250,7 @@ void unit_reset_config(Unit *u) {
         if (u->transient)
                 return;
         u->description = mfree(u->description);
+        u->slice = mfree(u->slice);
         u->documentation = strv_free(u->documentation);
         u->dropin_paths = strv_free(u->dropin_paths);
         u->dependencies = dependency_free(u->dependencies);
@@ -373,6 +375,26 @@ int unit_validate_settings(Unit *u) {
                 if (r < 0)
                         return r;
                 r = unit_add_dependency(u, DEP_AFTER, *name);
+                if (r < 0)
+                        return r;
+        }
+        if (u->type == UNIT_SLICE) {
+                _cleanup_free_ char *parent = NULL;
+
+                r = slice_build_parent_slice(u->name, &parent);
+                if (r < 0)
+                        return unit_set_bad_setting(u, "Invalid slice name");
+                free_and_replace(u->slice, parent);
+        } else if (IN_SET(u->type, UNIT_SERVICE, UNIT_SOCKET) && !u->slice) {
+                u->slice = strdup(u->manager->user_mode ? "-.slice" : "system.slice");
+                if (!u->slice)
+                        return -ENOMEM;
+        }
+        if (u->slice) {
+                r = unit_add_dependency(u, DEP_REQUIRES, u->slice);
+                if (r < 0)
+                        return r;
+                r = unit_add_dependency(u, DEP_AFTER, u->slice);
                 if (r < 0)
                         return r;
         }
@@ -799,6 +821,8 @@ int unit_file_state(Unit *u, char **ret) {
                 state = "transient";
         else if (u->load_state == UNIT_MASKED)
                 state = "masked";
+        else if (u->type == UNIT_SLICE && u->load_state == UNIT_LOADED && !u->fragment_path)
+                state = "static";
         else if (u->load_state == UNIT_NOT_FOUND || !u->fragment_path)
                 state = "not-found";
         else {

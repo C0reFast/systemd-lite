@@ -229,6 +229,7 @@ struct Unit {
         UnitActiveState active_state;
         char *substate;
         char *description;
+        char *slice;
         char *fragment_path;
         char **dropin_paths;
         char **documentation;

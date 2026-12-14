@@ -26,7 +26,7 @@
 #include "unit-name.h"
 #include "user-util.h"
 
-static const char unit_sections[] = "Unit\0Service\0Target\0Socket\0Timer\0Path\0Install\0-X-Unit\0-X-Service\0";
+static const char unit_sections[] = "Unit\0Service\0Target\0Slice\0Socket\0Timer\0Path\0Install\0-X-Unit\0-X-Service\0";
 
 #define UNIT_OFFSET(field) ((void*) offsetof(Unit, field))
 
@@ -100,6 +100,10 @@ static int parse_string(
         }
         if (r < 0) {
                 log_syntax(unit, LOG_WARNING, filename, line, r, "Invalid %s= specifier, ignoring: %s", lvalue, rvalue);
+                return 0;
+        }
+        if (streq(lvalue, "Slice") && !slice_name_is_valid(copy)) {
+                log_syntax(unit, LOG_WARNING, filename, line, 0, "Ignoring invalid Slice=%s", copy);
                 return 0;
         }
         free_and_replace(*s, copy);
@@ -1182,7 +1186,7 @@ static const ConfigTableItem config_items[] = {
         { "Service", "DevicePolicy", ignore_setting, 0, 0 },
         { "Service", "DeviceAllow", ignore_setting, 0, 0 },
         { "Service", "Delegate", ignore_setting, 0, 0 },
-        { "Service", "Slice", ignore_setting, 0, 0 },
+        { "Service", "Slice", parse_string, STRING_NAME, UNIT_OFFSET(slice) },
         { "Service", "CPUAccounting", ignore_setting, 0, 0 },
         { "Service", "MemoryAccounting", ignore_setting, 0, 0 },
         { "Service", "TasksAccounting", ignore_setting, 0, 0 },
@@ -1198,6 +1202,7 @@ static const ConfigTableItem config_items[] = {
         { "Service", "AppArmorProfile", ignore_setting, 0, 0 },
         { "Service", "SmackProcessLabel", ignore_setting, 0, 0 },
 
+        { "Socket", "Slice", parse_string, STRING_NAME, UNIT_OFFSET(slice) },
         { "Socket", "ListenStream", parse_socket_listen, 0, 0 },
         { "Socket", "ListenDatagram", parse_socket_listen, 0, 0 },
         { "Socket", "ListenSequentialPacket", parse_socket_listen, 0, 0 },
@@ -1346,13 +1351,13 @@ int unit_load_path(Unit *u, const char *path) {
                 u->load_error = strdup(strerror(-r));
                 return u->load_error ? r : -ENOMEM;
         }
-        if (!u->fragment_path) {
+        if (!u->fragment_path && u->type != UNIT_SLICE) {
                 u->load_state = UNIT_NOT_FOUND;
                 return 0;
         }
         struct stat st;
         u->config_timestamp = now(CLOCK_REALTIME);
-        if (stat(u->fragment_path, &st) >= 0 &&
+        if (u->fragment_path && stat(u->fragment_path, &st) >= 0 &&
             null_or_empty(&st)) {
                 u->load_state = UNIT_MASKED;
                 return 0;
@@ -1362,9 +1367,11 @@ int unit_load_path(Unit *u, const char *path) {
                                         ".d", ".conf", u->name, NULL, &dropins);
         if (r < 0)
                 goto bad;
-        r = parse_one_file(u, u->fragment_path);
-        if (r < 0)
-                goto bad;
+        if (u->fragment_path) {
+                r = parse_one_file(u, u->fragment_path);
+                if (r < 0)
+                        goto bad;
+        }
         u->dropin_paths = strv_copy(dropins);
         STRV_FOREACH(path, dropins) {
                 r = parse_one_file(u, *path);
