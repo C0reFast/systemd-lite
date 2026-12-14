@@ -1417,12 +1417,12 @@ bool unit_needs_reload(Unit *u) {
         _cleanup_strv_free_ char **paths = NULL;
         struct stat st;
 
-        if (!u->fragment_path || u->transient)
+        if (u->transient || (!u->fragment_path && u->type != UNIT_SLICE))
                 return false;
         _cleanup_free_ char *fragment = NULL;
         if (find_fragment(u, &fragment) < 0 || !streq_ptr(fragment, u->fragment_path))
                 return true;
-        if (stat(u->fragment_path, &st) < 0 || timespec_load(&st.st_ctim) > u->config_timestamp)
+        if (u->fragment_path && (stat(u->fragment_path, &st) < 0 || timespec_load(&st.st_ctim) > u->config_timestamp))
                 return true;
         if (unit_file_find_dropin_paths(NULL, u->manager->unit_paths, NULL,
                                         ".d", ".conf", u->name, NULL, &paths) < 0 ||

@@ -929,6 +929,10 @@ static int enable_one_unit(
         _cleanup_free_ char *source = NULL;
         int r;
 
+        /* Implicit slices have loadable state but no file to install. */
+        if (!u->fragment_path)
+                return -ENOENT;
+
         if (unit_name_is_valid(u->name, UNIT_NAME_TEMPLATE) && u->default_instance) {
                 _cleanup_free_ char *instance = NULL;
 

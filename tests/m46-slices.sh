@@ -38,3 +38,5 @@ systemd-run --unit=extra --slice=team-blue.slice /bin/sleep 60
 sc is-active --quiet team.slice
 sc stop team.slice
 idle
+if bc EnableUnitFiles asbb 1 missing.slice false false; then exit 1; fi
+bc ListJobs >/dev/null
