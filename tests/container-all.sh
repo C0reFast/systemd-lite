@@ -38,6 +38,9 @@ run_suite() {
 
     echo "=== pid1 cold boot: $image ==="
     tests/pid1-container.sh "$binary" "$fixture" || fails=1
+    if [[ $image == debian:13 ]]; then
+        bash tests/container-journal.sh "$binary" "$fixture" || fails=1
+    fi
     echo "=== distro system bus boot: $image ==="
     tests/container-bus.sh "$binary" "$fixture" || fails=1
     echo "=== unprivileged user image: $image ==="
