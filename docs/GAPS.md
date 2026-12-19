@@ -19,7 +19,7 @@ systemd 257 及 `vendor/systemd` 固定版本源码（版本记录见
 | `$LANG` 及 locale | 管理器配置生成 | 默认继承，系统 scope 启用 `--strict-environment` 时需显式传递或配置 | 简化 |
 | `$USER/$LOGNAME/$HOME/$SHELL` | 按运行用户 passwd 生成（含 `User=` 切换后），管理器环境块优先 | 已对齐：unit 赋值 > 管理器环境 > passwd 生成；`User=` 时按目标用户生成并覆盖继承值（service-exec.c `unit_build_environment`） | — |
 | `$JOURNAL_STREAM` | stdout 接 journal 时给出 dev:ino | 未生成（无 journald 集成） | 非目标 |
-| `$WATCHDOG_PID/$WATCHDOG_USEC` | `WatchdogSec=` 启用时 | 未生成（watchdog 非目标） | 非目标 |
+| `$WATCHDOG_PID/$WATCHDOG_USEC` | `WatchdogSec=` 启用时 | 主命令启动时注入，交接后不改写已有进程环境 | 简化 |
 | `RuntimeDirectory=` | 多层目录、生命周期和保留策略 | 支持多层相对目录和模式。仅清理当次新建的空目录。系统模式支持 State、Cache、Logs 目录，支持 RuntimeDirectoryPreserve=yes/no/restart，不递归删除目录内容 | 简化 |
 | `$TERM` | `TTYPath=` 等场景 | 未生成 | 非目标 |
 | `DefaultEnvironment=` | 管理器配置的全局环境块 | Manager `SetEnvironment`/`UnsetEnvironment`/`UnsetAndSetEnvironment` 与 `systemctl set-environment/show-environment` 已实现（dbus-manager.c `method_set_environment`、manager.c `manager_environment_modify`）；`DefaultEnvironment=` 配置文件键仍警告忽略 | 简化 |
@@ -45,7 +45,7 @@ systemd 257 及 `vendor/systemd` 固定版本源码（版本记录见
 | `DefaultDependencies=` | 默认注入 sysinit/shutdown 等依赖 | 解析存储，但不注入任何默认依赖；无 sysinit/basic/shutdown 隐含拓扑 | 简化 |
 | Job mode | 全部作业合并规则 | 支持范围见兼容性契约。同类型请求合并后保留原模式，传播到其他单元的冲突可能通过作业结果异步报告 | 简化 |
 | 事务原子性 | 事务先验证后提交 | D-Bus 在替换根作业前检查依赖、排序和冲突。重启前联合检查活动成员的启动依赖。预检与派发之间的状态变化、分配失败以及实际停服后的启动失败仍不回滚 | 简化 |
-| `JobTimeoutSec=` 等 | job 级超时 | 警告忽略（只有 start/stop 超时） | 非目标 |
+| `JobTimeoutSec=` 等 | job 级超时 | 支持 JobTimeoutSec，未实现单独的 JobRunningTimeoutSec 和超时动作 | 简化 |
 | `CollectMode=` | GC 策略 | 瞬态 unit 经 `StartTransientUnit` 的 `CollectMode` 属性已生效（manager.c `unit_may_gc`）；unit 文件中的 `CollectMode=` 仍警告忽略（config.c 表项） | 简化 |
 | `StartLimitAction=` | 触发动作 | 警告忽略（start-limit 判定本身已实现，`Result=start-limit-hit`） | 非目标 |
 
@@ -57,19 +57,19 @@ systemd 257 及 `vendor/systemd` 固定版本源码（版本记录见
 | `Type=dbus`（`BusName=`） | 以总线名出现判定就绪 | 已实现（dbus.c `bus_unit_watch_name`）；依赖管理器已连上消息总线，无总线时启动超时 | — |
 | `Type=idle` | 延迟到其他 job 完成 | 未列入表，按未知键警告忽略后默认 simple | 缺失 |
 | `ExitType=cgroup` | 以 cgroup 空判定退出 | 无 cgroup，仅主进程 | 非目标 |
-| `Restart=on-watchdog` | watchdog 超时触发 | 策略解析，但无 watchdog，永不触发 | 非目标 |
-| `on-abnormal` vs `on-abort` | 信号集合不同（abnormal 含 timeout/watchdog/coredump；abort 仅未捕获信号） | 两者均处理信号失败，只有 on-abnormal 处理超时。无 watchdog 事件（service.c `restart_policy_matches`） | 简化 |
-| `RestartMode=debug`、`RestartSteps=/RestartMaxDelaySec=` | 指数退避等 | 警告忽略，固定 `RestartSec=` | 非目标 |
+| `Restart=on-watchdog` | watchdog 超时触发 | 已支持服务心跳超时重试 | — |
+| `on-abnormal` vs `on-abort` | 信号集合不同（abnormal 含 timeout/watchdog/coredump；abort 仅未捕获信号） | 两者均处理信号失败，只有 on-abnormal 处理操作超时和心跳超时（service.c `restart_policy_matches`） | 简化 |
+| `RestartMode=debug`、`RestartSteps=/RestartMaxDelaySec=` | 指数退避等 | 支持指数退避，未实现 debug 模式 | 简化 |
 | `TimeoutSec=` | 同时设置 start+stop 超时 | 同时设置两个期限，允许后续单项覆盖（config.c `parse_usec_setting`） | — |
 | `TimeoutAbortSec=/TimeoutStartFailureMode=/TimeoutStopFailureMode=` | 超时细节 | 未列入表，超时处理仅有固定策略，停止阶段仍受 SendSIGKILL 等设置约束 | 简化 |
-| `RuntimeMaxSec=/RuntimeRandomizedExtraSec=` | 运行时限 | 警告忽略 | 非目标 |
-| `WatchdogSec=` | 心跳监督 | 警告忽略 | 非目标 |
-| `KillMode=/KillSignal=/RestartKillSignal=/SendSIGKILL=/SendSIGHUP=/FinalKillSignal=/SameProcessGroup=` | 停止信号策略 | 已实现四种 KillMode 与全部信号开关（config.c `parse_kill_mode`/`parse_signal_setting`、service-kill.c `unit_kill_context`）。无 cgroup，control-group 语义以子进程 `setsid()` 后的进程组 + `/proc` 后代遍历近似（service-kill.c `unit_kill_group`）：既脱离进程组又被 reparent 到管理器之外的进程无法找到，该逃逸场景仍为缺口；`WatchdogSignal=` 无 watchdog，仅导出默认 SIGABRT | 简化 |
+| `RuntimeMaxSec=/RuntimeRandomizedExtraSec=` | 运行时限 | 支持 active 主进程的运行时限，未实现随机延长 | 简化 |
+| `WatchdogSec=` | 心跳监督 | 支持 WATCHDOG=1，不支持运行时更改心跳周期和 WATCHDOG=trigger | 简化 |
+| `KillMode=/KillSignal=/RestartKillSignal=/SendSIGKILL=/SendSIGHUP=/FinalKillSignal=/SameProcessGroup=` | 停止信号策略 | 已实现四种 KillMode 与全部信号开关（config.c `parse_kill_mode`/`parse_signal_setting`、service-kill.c `unit_kill_context`）。无 cgroup，control-group 语义以子进程 `setsid()` 后的进程组 + `/proc` 后代遍历近似（service-kill.c `unit_kill_group`）：既脱离进程组又被 reparent 到管理器之外的进程无法找到，该逃逸场景仍为缺口；`WatchdogSignal=` 可配置，默认 SIGABRT | 简化 |
 | 外部主进程退出状态 | 使用子进程退出通知 | 可接管的子进程使用真实退出状态。管理器重启后非子进程消失时无法取得退出码，ExecMainCode 为 0。对非主动停止且配置 on-failure 的服务按失败重试，可能对原本正常退出的进程多重试一次 | 简化 |
 | `PIDFile=` 安全校验 | 校验属主/符号链接链 | 拒绝末端符号链接、可被组或其他用户写入的文件以及其他单元的已跟踪进程。检查属主、进程组、父进程和启动时间。无 cgroup，归属仍为近似判断 | 简化 |
-| `User=/Group=` | 完整凭据切换（initgroups、PAM 可选） | `setgroups(0)+setgid+setuid`（service-exec.c），无 supplementary groups 按目标用户初始化、无 PAM；passwd/group 查询仅读 `/etc/passwd`、`/etc/group`（src/user-util-lite.c），不走 NSS（静态二进制不得 dlopen NSS 模块，发行版 nsswitch 的 sss 模块在精简镜像中缺失会令 glibc SIGFPE） | 简化 |
-| `SupplementaryGroups=/DynamicUser=` 等 | 支持 | 未知键忽略/非目标 | 非目标 |
-| `UMask=/Nice=/Limit*=/IOScheduling*=/CPUScheduling*=` | 进程属性 | 警告忽略，继承管理器值 | 非目标 |
+| `User=/Group=` | 完整凭据切换（initgroups、PAM 可选） | `setgroups+setgid+setuid`（service-exec.c），无 supplementary groups 按目标用户初始化、无 PAM；passwd/group 查询仅读 `/etc/passwd`、`/etc/group`（src/user-util-lite.c），不走 NSS（静态二进制不得 dlopen NSS 模块，发行版 nsswitch 的 sss 模块在精简镜像中缺失会令 glibc SIGFPE） | 简化 |
+| `SupplementaryGroups=/DynamicUser=` 等 | 支持 | 支持显式附加组，未实现动态用户 | 简化 |
+| `UMask=/Nice=/Limit*=/IOScheduling*=/CPUScheduling*=` | 进程属性 | 支持 UMask、Nice、LimitCORE、LimitNPROC 和 LimitNOFILE，未实现其余调度与限额设置 | 简化 |
 | `StandardOutput=/StandardError=` | journal/file/fd 等重定向 | 支持 unit 文件中的 null、file、append、truncate、socket 和瞬态服务的 stdio fd，未实现 journal 输出 | 简化 |
 | `RootDirectory=/RootImage=`、`MountAPIVFS=` | chroot/镜像 | 警告忽略 | 非目标 |
 | 沙箱设置（`PrivateTmp=`、`ProtectSystem=`、`SystemCallFilter=`、`CapabilityBoundingSet=`、`NoNewPrivileges=` 等） | 命名空间/seccomp/caps | 警告忽略，进程不受限 | 非目标 |
@@ -77,7 +77,7 @@ systemd 257 及 `vendor/systemd` 固定版本源码（版本记录见
 | `FileDescriptorStoreMax=` + `FDSTORE=1` | fd 存储 | 警告忽略；notify 附带的 fd 直接关闭（manager.c `manager_dispatch_notify_fd`） | 非目标 |
 | `ExecSearchPath=` | 可执行文件搜索 | 子进程环境有默认 PATH，但未配置 ExecSearchPath 时查找可执行文件仍可能使用管理器进程 PATH | 简化 |
 | `NotifyAccess=` 归属 | cgroup 精确归属 | PID 匹配 + 父链回溯（≤16 层）启发式（manager.c `manager_find_unit_by_pid`）；无 cgroup 隔离，同 UID 进程可伪造归属 | 简化 |
-| `sd_notify` 协议 | `READY/RELOADING/STOPPING/STATUS/MAINPID/WATCHDOG/EXTEND_TIMEOUT/FDSTORE/BARRIER` | 支持 READY、RELOADING、STOPPING、STATUS、BARRIER、有限期限延期和私有进程组内 MAINPID 交接。未实现 WATCHDOG 和 FDSTORE | 简化 |
+| `sd_notify` 协议 | `READY/RELOADING/STOPPING/STATUS/MAINPID/WATCHDOG/EXTEND_TIMEOUT/FDSTORE/BARRIER` | 支持 READY、RELOADING、STOPPING、STATUS、BARRIER、有限期限延期和私有进程组内 MAINPID 交接。支持 WATCHDOG=1，未实现 FDSTORE | 简化 |
 
 ## 4. Socket / Timer / Path 单元
 

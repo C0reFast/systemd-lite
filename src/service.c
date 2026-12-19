@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 
 #include <errno.h>
+#include <math.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -16,7 +17,65 @@
 #include "strv.h"
 #include "manager-internal.h"
 
-static int unit_schedule_restart(Unit *u);
+usec_t unit_restart_delay(Unit *u) {
+        if (u->restart_steps == 0 || u->restart_usec == 0 || u->n_restarts == 0 ||
+            u->restart_max_delay_usec == USEC_INFINITY || u->restart_max_delay_usec <= u->restart_usec)
+                return u->restart_usec;
+        if (u->n_restarts >= u->restart_steps)
+                return u->restart_max_delay_usec;
+
+        long double ratio = (long double) u->restart_max_delay_usec / u->restart_usec;
+        long double delay = u->restart_usec * powl(ratio, (long double) u->n_restarts / u->restart_steps);
+        return (usec_t) MIN(delay, (long double) u->restart_max_delay_usec);
+}
+
+static usec_t watchdog_deadline(Unit *u) {
+        return u->watchdog_usec > 0 ? usec_add(u->watchdog_timestamp.monotonic, u->watchdog_usec) : USEC_INFINITY;
+}
+
+static usec_t runtime_deadline(Unit *u) {
+        return u->runtime_max_usec > 0 ? usec_add(u->active_enter.monotonic, u->runtime_max_usec) : USEC_INFINITY;
+}
+
+static int supervision_elapsed(sd_event_source *s _unused_, uint64_t usec _unused_, void *userdata) {
+        Unit *u = ASSERT_PTR(userdata);
+        bool watchdog = watchdog_deadline(u) <= runtime_deadline(u);
+
+        u->supervision_source = sd_event_source_disable_unref(u->supervision_source);
+        if (!IN_SET(u->active_state, UNIT_ACTIVE, UNIT_RELOADING) || u->main_pid <= 0)
+                return 0;
+        unit_set_result(u, watchdog ? "watchdog" : "timeout");
+        u->reload_requested = false;
+        u->reload_begin = 0;
+        u->phase = PHASE_STOPPING;
+        unit_enter_stop_signal(u, watchdog ? KILL_WATCHDOG : KILL_TERMINATE, false);
+        return 0;
+}
+
+/* Keep runtime and heartbeat deadlines separate from start/stop and reload timeouts. */
+void unit_update_supervision(Unit *u) {
+        usec_t deadline = USEC_INFINITY;
+        int r;
+
+        if (u->type != UNIT_SERVICE)
+                return;
+        if (IN_SET(u->active_state, UNIT_ACTIVE, UNIT_RELOADING) && u->main_pid > 0) {
+                if (u->watchdog_usec > 0 && !dual_timestamp_is_set(&u->watchdog_timestamp))
+                        dual_timestamp_now(&u->watchdog_timestamp);
+                deadline = MIN(watchdog_deadline(u), runtime_deadline(u));
+        }
+        if (deadline == USEC_INFINITY) {
+                u->supervision_source = sd_event_source_disable_unref(u->supervision_source);
+                return;
+        }
+        if (u->supervision_source)
+                r = sd_event_source_set_time(u->supervision_source, deadline);
+        else
+                r = sd_event_add_time(u->manager->event, &u->supervision_source, CLOCK_MONOTONIC,
+                                      deadline, 1, supervision_elapsed, u);
+        if (r < 0)
+                log_warning_errno(r, "%s: cannot schedule service supervision: %m", u->name);
+}
 
 /* running_phase still identifies ExecStop after its deadline has elapsed. */
 static bool unit_in_stop_command(Unit *u) {
@@ -47,7 +106,8 @@ static int unit_timeout_handler(sd_event_source *s _unused_, uint64_t usec _unus
                 (void) kill(u->control_pid, SIGKILL);
                 return 0;
         }
-        unit_set_result(u, "timeout");
+        if (!streq_ptr(u->result, "watchdog"))
+                unit_set_result(u, "timeout");
         /* ExecStop has its own deadline. Only the subsequent signal phase
          * may skip escalation when SendSIGKILL=no. */
         if (unit_in_stop_command(u)) {
@@ -116,8 +176,8 @@ static int unit_spawn_next(Unit *u, CommandPhase phase) {
          * serially; later ones are control processes, only the first is
          * the main process (upstream service_enter_start_next). */
         if (phase == PHASE_START && u->running_command != c) {
-                u->control_pid = u->main_pid;
-                u->main_pid = 0;
+                unit_set_pid(u, &u->control_pid, u->main_pid);
+                unit_set_pid(u, &u->main_pid, 0);
                 u->main_pid_starttime = 0;
         }
 
@@ -215,7 +275,7 @@ static bool restart_policy_matches(Unit *u, bool success) {
         case RESTART_ON_FAILURE:
                 return !success;
         case RESTART_ON_ABNORMAL:
-                return abnormal || streq_ptr(u->result, "timeout");
+                return abnormal || STRPTR_IN_SET(u->result, "timeout", "watchdog");
         case RESTART_ON_ABORT:
                 return abnormal;
         case RESTART_ON_WATCHDOG:
@@ -244,11 +304,15 @@ int unit_restart_handler(sd_event_source *s _unused_, uint64_t usec _unused_, vo
 }
 
 static int unit_schedule_restart(Unit *u) {
-        u->deadline = usec_add(now(CLOCK_MONOTONIC), u->restart_usec);
+        usec_t delay = unit_restart_delay(u);
+
+        u->deadline = usec_add(now(CLOCK_MONOTONIC), delay);
+        if (!u->preserve_on_restart)
+                unit_release_directories(u);
         u->phase = PHASE_AUTO_RESTART;
         unit_set_state(u, UNIT_ACTIVATING, "auto-restart");
         return sd_event_add_time_relative(u->manager->event, &u->timeout_source, CLOCK_MONOTONIC,
-                                          u->restart_usec, 0, unit_restart_handler, u);
+                                          delay, 0, unit_restart_handler, u);
 }
 
 static void unit_enter_running_with_result(Unit *u, const char *job_result) {
@@ -290,9 +354,9 @@ void unit_stop_settle(Unit *u, bool success) {
         u->exec_fd = safe_close(u->exec_fd);
         u->main_child_source = sd_event_source_disable_unref(u->main_child_source);
         u->main_exec_fd = safe_close(u->main_exec_fd);
-        u->main_pid = 0;
+        unit_set_pid(u, &u->main_pid, 0);
         u->main_pid_starttime = 0;
-        u->control_pid = 0;
+        unit_set_pid(u, &u->control_pid, 0);
         u->running_pid = 0;
         u->main_pid_external = false;
         u->timeout_source = sd_event_source_disable_unref(u->timeout_source);
@@ -344,9 +408,9 @@ void unit_enter_dead(Unit *u, bool success) {
         u->phase = PHASE_IDLE;
         unit_clear_running_command(u);
         u->start_requested = false;
-        u->main_pid = 0;
+        unit_set_pid(u, &u->main_pid, 0);
         u->main_pid_starttime = 0;
-        u->control_pid = 0;
+        unit_set_pid(u, &u->control_pid, 0);
         u->running_pid = 0;
         u->main_pid_external = false;
         /* Forget the group only once it is empty; while orphaned members
@@ -529,8 +593,15 @@ static int unit_control_done(Unit *u, CommandPhase phase, bool success, int code
 }
 
 int unit_watch_external_pid(Unit *u) {
-        return sd_event_add_time_relative(u->manager->event, &u->poll_source, CLOCK_MONOTONIC,
-                                          0, 1, unit_poll_handler, u);
+        sd_event_source *source = NULL;
+        int r;
+
+        r = sd_event_add_time_relative(u->manager->event, &source, CLOCK_MONOTONIC, 0, 1, unit_poll_handler, u);
+        if (r < 0)
+                return r;
+        sd_event_source_disable_unref(u->poll_source);
+        u->poll_source = source;
+        return 0;
 }
 
 void unit_adopt_daemon(Unit *u, pid_t pid) {
@@ -538,7 +609,8 @@ void unit_adopt_daemon(Unit *u, pid_t pid) {
 
         if (!u->same_pgrp && getpgid(pid) == pid)
                 u->main_pgid = pid;
-        u->main_pid = u->exec_main_pid = pid;
+        u->exec_main_pid = pid;
+        unit_set_pid(u, &u->main_pid, pid);
         u->main_pid_starttime = pid_starttime(pid);
         u->main_pid_external = true;
         u->exit_timestamp = u->exit_timestamp_monotonic = 0;
@@ -657,7 +729,7 @@ void unit_child_exited(Unit *u, pid_t pid, int code, int status) {
                 log_warning("%s: failed to execute command.", u->name);
         if (ignore_failure)
                 success = true;
-        if (streq_ptr(u->result, "timeout") && phase != PHASE_STOP_POST)
+        if (STRPTR_IN_SET(u->result, "timeout", "watchdog") && phase != PHASE_STOP_POST)
                 success = false;
         if (phase == PHASE_RELOAD) {
                 if (streq_ptr(u->reload_result, "timeout"))
@@ -677,12 +749,12 @@ void unit_child_exited(Unit *u, pid_t pid, int code, int status) {
                 (void) unit_kill_context(u, KILL_KILL);
 
         if (main) {
-                u->main_pid = 0;
+                unit_set_pid(u, &u->main_pid, 0);
                 /* Keep the launcher's birth time until PIDFile= is resolved. */
                 if (!(u->service_kind == SERVICE_FORKING && u->pid_file && u->phase == PHASE_MAIN))
                         u->main_pid_starttime = 0;
         } else
-                u->control_pid = 0;
+                unit_set_pid(u, &u->control_pid, 0);
         if (pid == u->running_pid)
                 u->running_pid = 0;
         if (main_during_control || wait_for_main)
@@ -826,7 +898,7 @@ static void unit_notify_main_pid(Unit *u, const char *value) {
             pid_is_alive(pid) <= 0)
                 return;
         ticks = pid_starttime(pid);
-        if (ticks == 0 || (!u->poll_source && unit_watch_external_pid(u) < 0))
+        if (ticks == 0 || unit_watch_external_pid(u) < 0)
                 return;
         u->child_source = sd_event_source_disable_unref(u->child_source);
         u->main_child_source = sd_event_source_disable_unref(u->main_child_source);
@@ -834,24 +906,32 @@ static void unit_notify_main_pid(Unit *u, const char *value) {
         u->exec_fd = safe_close(u->exec_fd);
         u->main_exec_fd = safe_close(u->main_exec_fd);
         u->running_pid = 0;
-        u->main_pid = u->exec_main_pid = pid;
+        u->exec_main_pid = pid;
+        unit_set_pid(u, &u->main_pid, pid);
         u->main_pid_starttime = ticks;
         u->main_pid_external = true;
+        (void) unit_save_state(u);
         bus_unit_send_change(u);
 }
 
 void unit_notify(Unit *u, const char *key, const char *value) {
         if (streq(key, "MAINPID"))
                 unit_notify_main_pid(u, value);
-        else if (streq(key, "EXTEND_TIMEOUT_USEC")) {
+        else if (streq(key, "WATCHDOG") && streq(value, "1") && u->watchdog_usec > 0 &&
+                 IN_SET(u->active_state, UNIT_ACTIVE, UNIT_RELOADING)) {
+                dual_timestamp_now(&u->watchdog_timestamp);
+                unit_update_supervision(u);
+        } else if (streq(key, "EXTEND_TIMEOUT_USEC")) {
                 usec_t extension, timestamp = now(CLOCK_MONOTONIC);
 
                 if (u->timeout_source && u->phase != PHASE_AUTO_RESTART && u->deadline > timestamp &&
                     safe_atou64(value, &extension) >= 0 && extension > 0 &&
                     usec_add(timestamp, extension) > u->deadline &&
                     usec_add(timestamp, extension) < USEC_INFINITY &&
-                    sd_event_source_set_time(u->timeout_source, timestamp + extension) >= 0)
+                    sd_event_source_set_time(u->timeout_source, timestamp + extension) >= 0) {
                         u->deadline = timestamp + extension;
+                        (void) unit_save_state(u);
+                }
         } else if (streq(key, "READY") && streq_ptr(value, "1")) {
                 /* service_notify_message(): READY=1 completes the start
                  * regardless of the sender pid; NotifyAccess= already
@@ -881,5 +961,4 @@ void unit_notify(Unit *u, const char *key, const char *value) {
                         (void) unit_arm_timeout(u, u->timeout_stop_usec);
                 }
         }
-        (void) unit_save_state(u);
 }

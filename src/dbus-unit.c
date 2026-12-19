@@ -532,6 +532,8 @@ static int unit_prop_u(
                 v = u->main_pid > 0 ? (uint32_t) u->main_pid : 0;
         else if (streq(property, "ControlPID"))
                 v = u->control_pid > 0 ? (uint32_t) u->control_pid : 0;
+        else if (streq(property, "RestartSteps"))
+                v = u->restart_steps;
         else if (streq(property, "NRestarts"))
                 v = u->n_restarts;
         else if (streq(property, "StartLimitBurst"))
@@ -620,7 +622,7 @@ static int unit_prop_i(
         else if (streq(property, "FinalKillSignal"))
                 v = u->final_kill_signal;
         else if (streq(property, "WatchdogSignal"))
-                v = SIGABRT;
+                v = u->watchdog_signal;
         else if (streq(property, "SocketProtocol"))
                 v = 0;
         else if (streq(property, "Priority") || streq(property, "IPTOS") || streq(property, "IPTTL") ||
@@ -645,7 +647,21 @@ static int unit_prop_t(
                 v = u->timeout_start_usec;
         else if (streq(property, "TimeoutStopUSec") || streq(property, "TimeoutAbortUSec"))
                 v = u->timeout_stop_usec;
-        else if (streq(property, "RestartUSec") || streq(property, "RestartUSecNext"))
+        else if (streq(property, "RestartUSecNext"))
+                v = unit_restart_delay(u);
+        else if (streq(property, "RestartMaxDelayUSec"))
+                v = u->restart_max_delay_usec;
+        else if (streq(property, "RuntimeMaxUSec"))
+                v = u->runtime_max_usec;
+        else if (streq(property, "JobTimeoutUSec"))
+                v = u->job_timeout_usec;
+        else if (streq(property, "WatchdogUSec"))
+                v = u->watchdog_usec;
+        else if (streq(property, "WatchdogTimestamp"))
+                v = u->watchdog_timestamp.realtime;
+        else if (streq(property, "WatchdogTimestampMonotonic"))
+                v = u->watchdog_timestamp.monotonic;
+        else if (streq(property, "RestartUSec"))
                 v = u->restart_usec;
         else if (streq(property, "StartLimitIntervalUSec"))
                 v = u->restart_interval_usec;
@@ -657,11 +673,10 @@ static int unit_prop_t(
                 v = u->exit_timestamp;
         else if (streq(property, "ExecMainExitTimestampMonotonic"))
                 v = u->exit_timestamp_monotonic;
-        else if (STR_IN_SET(property, "RuntimeMaxUSec", "WatchdogUSec", "RuntimeRandomizedExtraUSec",
-                            "RestartMaxDelayUSec", "ExecMainHandoffTimestamp",
+        else if (STR_IN_SET(property, "RuntimeRandomizedExtraUSec", "ExecMainHandoffTimestamp",
                             "ExecMainHandoffTimestampMonotonic", "ConditionTimestamp",
                             "ConditionTimestampMonotonic", "AssertTimestamp", "AssertTimestampMonotonic",
-                            "JobTimeoutUSec", "JobRunningTimeoutUSec", "TimeoutUSec",
+                            "JobRunningTimeoutUSec", "TimeoutUSec",
                             "KeepAliveTimeUSec", "KeepAliveIntervalUSec", "DeferAcceptUSec",
                             "PollLimitIntervalUSec", "DeferTriggerUSec"))
                 v = 0;
@@ -1523,7 +1538,15 @@ static const sd_bus_vtable bus_service_vtable[] = {
         UNIT_PROP("User", "s", unit_prop_user, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("Group", "s", unit_prop_group, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("SameProcessGroup", "b", unit_prop_bool, SD_BUS_VTABLE_PROPERTY_CONST),
-        UNIT_PROP("SupplementaryGroups", "as", unit_prop_empty_as, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("SupplementaryGroups", "as", service_prop_execution, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("UMask", "u", service_prop_execution, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("Nice", "i", service_prop_execution, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("LimitNOFILE", "t", service_prop_execution, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("LimitNOFILESoft", "t", service_prop_execution, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("LimitNPROC", "t", service_prop_execution, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("LimitNPROCSoft", "t", service_prop_execution, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("LimitCORE", "t", service_prop_execution, SD_BUS_VTABLE_PROPERTY_CONST),
+        UNIT_PROP("LimitCORESoft", "t", service_prop_execution, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("Slice", "s", unit_prop_const_s, SD_BUS_VTABLE_PROPERTY_CONST),
         UNIT_PROP("ControlGroup", "s", unit_prop_control_group, 0),
         UNIT_PROP("ControlGroupId", "t", unit_prop_t, 0),

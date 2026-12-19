@@ -15,6 +15,25 @@ int service_prop_execution(
 
         Unit *u = ASSERT_PTR(userdata);
 
+        if (streq(property, "SupplementaryGroups"))
+                return append_strv(reply, u->supplementary_groups);
+        if (streq(property, "UMask"))
+                return sd_bus_message_append(reply, "u", (uint32_t) u->file_creation_mask);
+        if (streq(property, "Nice"))
+                return sd_bus_message_append(reply, "i", u->nice_level == INT_MAX ? getpriority(PRIO_PROCESS, 0) : u->nice_level);
+        if (startswith(property, "Limit")) {
+                int resource = startswith(property, "LimitNOFILE") ? RLIMIT_NOFILE :
+                               startswith(property, "LimitCORE") ? RLIMIT_CORE : RLIMIT_NPROC;
+                struct rlimit limit;
+
+                if (u->limits[resource])
+                        limit = *u->limits[resource];
+                else if (resource == RLIMIT_NOFILE && u->manager->raised_nofile)
+                        limit = u->manager->inherited_nofile;
+                else if (getrlimit(resource, &limit) < 0)
+                        return -errno;
+                return sd_bus_message_append(reply, "t", (uint64_t) (endswith(property, "Soft") ? limit.rlim_cur : limit.rlim_max));
+        }
         if (streq(property, "StateDirectory"))
                 return append_strv(reply, u->state_directories);
         if (streq(property, "StateDirectoryMode"))

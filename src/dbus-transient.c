@@ -513,7 +513,15 @@ static int transient_set_property(
                 }
                 return 1;
         }
-        if (STR_IN_SET(name, "SourcePath", "JobTimeoutUSec",
+        if (streq(name, "JobTimeoutUSec")) {
+                r = sd_bus_message_read(message, "t", &t);
+                if (r < 0)
+                        return r;
+                if (apply)
+                        u->job_timeout_usec = t;
+                return 1;
+        }
+        if (STR_IN_SET(name, "SourcePath",
                        "JobRunningTimeoutUSec", "JobTimeoutAction", "JobTimeoutRebootArgument", "StartLimitAction",
                        "FailureAction", "SuccessAction", "FailureActionExitStatus", "SuccessActionExitStatus",
                        "RebootArgument", "OnSuccessJobMode", "OnFailureJobMode", "SurviveFinalKillSignal",
@@ -584,12 +592,27 @@ static int transient_set_property(
                         u->remain_after_exit = b;
                 return 1;
         }
-        if (STR_IN_SET(name, "RestartUSec", "TimeoutStartUSec", "TimeoutStopUSec", "TimeoutAbortUSec")) {
+        if (streq(name, "RestartSteps")) {
+                r = sd_bus_message_read(message, "u", &u32);
+                if (r < 0)
+                        return r;
+                if (apply)
+                        u->restart_steps = u32;
+                return 1;
+        }
+        if (STR_IN_SET(name, "RestartMaxDelayUSec", "WatchdogUSec", "RuntimeMaxUSec",
+                       "RestartUSec", "TimeoutStartUSec", "TimeoutStopUSec", "TimeoutAbortUSec")) {
                 r = sd_bus_message_read(message, "t", &t);
                 if (r < 0)
                         return r;
                 if (apply) {
-                        if (streq(name, "RestartUSec"))
+                        if (streq(name, "RestartMaxDelayUSec"))
+                                u->restart_max_delay_usec = t;
+                        else if (streq(name, "RuntimeMaxUSec"))
+                                u->runtime_max_usec = t;
+                        else if (streq(name, "WatchdogUSec"))
+                                u->watchdog_usec = t;
+                        else if (streq(name, "RestartUSec"))
                                 u->restart_usec = t;
                         else if (streq(name, "TimeoutStartUSec"))
                                 u->timeout_start_usec = t;
@@ -657,7 +680,7 @@ static int transient_set_property(
                 }
                 return 1;
         }
-        if (STR_IN_SET(name, "KillSignal", "RestartKillSignal", "FinalKillSignal")) {
+        if (STR_IN_SET(name, "KillSignal", "RestartKillSignal", "FinalKillSignal", "WatchdogSignal")) {
                 int32_t signo;
                 r = sd_bus_message_read(message, "i", &signo);
                 if (r < 0)
@@ -669,6 +692,8 @@ static int transient_set_property(
                                 u->kill_signal = signo;
                         else if (streq(name, "RestartKillSignal"))
                                 u->restart_kill_signal = signo;
+                        else if (streq(name, "WatchdogSignal"))
+                                u->watchdog_signal = signo;
                         else
                                 u->final_kill_signal = signo;
                 }
@@ -709,8 +734,7 @@ static int transient_set_property(
         phase = exec_phase_from_property(name);
         if (phase >= 0 && u->type == UNIT_SERVICE)
                 return transient_set_exec(u, name, phase, endswith(name, "Ex"), message, apply, error);
-        if (STR_IN_SET(name, "RestartMode", "RestartSteps", "RestartMaxDelayUSec", "RuntimeMaxUSec",
-                       "RuntimeRandomizedExtraUSec", "WatchdogUSec", "FileDescriptorStoreMax",
+        if (STR_IN_SET(name, "RestartMode", "RuntimeRandomizedExtraUSec", "FileDescriptorStoreMax",
                        "FileDescriptorStorePreserve", "TimeoutStartFailureMode", "TimeoutStopFailureMode",
                        "OOMPolicy", "ExitType", "ReloadSignal", "USBFunctionDescriptors",
                        "USBFunctionStrings", "PermissionsStartOnly", "OpenFile", "ExtraFileDescriptors")) {
@@ -722,6 +746,56 @@ static int transient_set_property(
         }
 
         /* ExecContext (bus_exec_context_set_transient_property) */
+        if (streq(name, "SupplementaryGroups"))
+                return transient_set_strv(u, name, &u->supplementary_groups, message, apply, NULL, error);
+        if (streq(name, "UMask")) {
+                r = sd_bus_message_read(message, "u", &u32);
+                if (r < 0)
+                        return r;
+                if (u32 > 0777)
+                        return sd_bus_error_set(error, SD_BUS_ERROR_INVALID_ARGS, "Invalid UMask");
+                if (apply)
+                        u->file_creation_mask = u32;
+                return 1;
+        }
+        if (streq(name, "Nice")) {
+                int32_t level;
+
+                r = sd_bus_message_read(message, "i", &level);
+                if (r < 0)
+                        return r;
+                if (level < -20 || level > 19)
+                        return sd_bus_error_set(error, SD_BUS_ERROR_INVALID_ARGS, "Invalid Nice");
+                if (apply)
+                        u->nice_level = level;
+                return 1;
+        }
+        if (STR_IN_SET(name, "LimitNOFILE", "LimitNOFILESoft", "LimitNPROC", "LimitNPROCSoft", "LimitCORE", "LimitCORESoft")) {
+                int resource = startswith(name, "LimitNOFILE") ? RLIMIT_NOFILE :
+                               startswith(name, "LimitCORE") ? RLIMIT_CORE : RLIMIT_NPROC;
+
+                r = sd_bus_message_read(message, "t", &t);
+                if (r < 0)
+                        return r;
+                if (!apply)
+                        return 1;
+                if (!u->limits[resource]) {
+                        u->limits[resource] = new(struct rlimit, 1);
+                        if (!u->limits[resource])
+                                return -ENOMEM;
+                        if (getrlimit(resource, u->limits[resource]) < 0)
+                                return -errno;
+                }
+                if (endswith(name, "Soft")) {
+                        u->limits[resource]->rlim_cur = t;
+                        u->soft_limit_set[resource] = true;
+                } else {
+                        u->limits[resource]->rlim_max = t;
+                        if (!u->soft_limit_set[resource])
+                                u->limits[resource]->rlim_cur = t;
+                }
+                return 1;
+        }
         if (streq(name, "SameProcessGroup")) {
                 r = sd_bus_message_read(message, "b", &b);
                 if (r < 0)
@@ -849,8 +923,8 @@ static int transient_set_property(
                 }
                 return 1;
         }
-        if (STR_IN_SET(name, "UMask", "Nice", "SyslogIdentifier", "TTYPath", "TTYReset", "TTYVHangup",
-                       "TTYVTDisallocate", "IgnoreSIGPIPE", "SetLoginEnvironment", "SupplementaryGroups",
+        if (STR_IN_SET(name, "SyslogIdentifier", "TTYPath", "TTYReset", "TTYVHangup",
+                       "TTYVTDisallocate", "IgnoreSIGPIPE", "SetLoginEnvironment",
                        "RootDirectory", "RootImage", "MountFlags", "PAMName", "SELinuxContext", "AppArmorProfile",
                        "SmackProcessLabel", "NoNewPrivileges", "PrivateTmp", "PrivateDevices", "PrivateNetwork",
                        "PrivateUsers", "ProtectSystem", "ProtectHome", "ProtectKernelTunables", "ProtectKernelModules",
@@ -858,7 +932,7 @@ static int transient_set_property(
                        "BindReadOnlyPaths", "CapabilityBoundingSet", "AmbientCapabilities", "SystemCallFilter",
                        "RestrictNamespaces", "DevicePolicy", "DeviceAllow", "Delegate", "CPUAccounting",
                        "MemoryAccounting", "TasksAccounting", "IPAccounting", "CPUWeight", "CPUQuota", "MemoryMax",
-                       "MemoryHigh", "MemoryLimit", "TasksMax", "LimitNOFILE", "LimitNPROC", "IOSchedulingClass",
+                       "MemoryHigh", "MemoryLimit", "TasksMax", "IOSchedulingClass",
                        "IOSchedulingPriority", "CPUSchedulingPolicy", "CPUSchedulingPriority", "KeyringMode",
                        "RuntimeDirectory", "StateDirectory", "CacheDirectory", "LogsDirectory", "ConfigurationDirectory",
                        "RuntimeDirectoryPreserve", "DynamicUser", "RemoveIPC", "MemoryDenyWriteExecute",
@@ -885,7 +959,7 @@ static int transient_set_property(
                        "IODeviceLatencyTargetUSec", "BlockIOWeight", "StartupBlockIOWeight", "BlockIODeviceWeight",
                        "BlockIOReadBandwidth", "BlockIOWriteBandwidth", "TasksMaxScale", "EffectiveCPUs",
                        "EffectiveMemoryNodes", "CPUAffinity", "CPUSchedulingResetOnFork", "LimitCPU", "LimitFSIZE",
-                       "LimitDATA", "LimitSTACK", "LimitCORE", "LimitRSS", "LimitAS", "LimitMEMLOCK", "LimitLOCKS",
+                       "LimitDATA", "LimitSTACK", "LimitRSS", "LimitAS", "LimitMEMLOCK", "LimitLOCKS",
                        "LimitSIGPENDING", "LimitMSGQUEUE", "LimitNICE", "LimitRTPRIO", "LimitRTTIME")) {
                 r = sd_bus_message_skip(message, NULL);
                 if (r < 0)
@@ -1015,6 +1089,10 @@ static int transient_unit_from_message(
         r = transient_set_properties(u, message, &pending->add_ref, error);
         if (r < 0)
                 return r;
+        for (int i = 0; i < _RLIMIT_MAX; i++)
+                if (u->limits[i] && u->limits[i]->rlim_cur > u->limits[i]->rlim_max)
+                        return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS,
+                                                 "Soft limit exceeds hard limit for Limit%s.", rlimit_to_string(i));
         r = unit_validate_settings(u);
         if (r < 0)
                 return u->load_state == UNIT_BAD_SETTING ? unit_validate_load_state(u, error) : r;

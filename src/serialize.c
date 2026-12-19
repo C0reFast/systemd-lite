@@ -6,6 +6,9 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#if HAVE_PIDFD_OPEN
+#include <sys/pidfd.h>
+#endif
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -19,6 +22,7 @@
 #include "fs-util.h"
 #include "io-util.h"
 #include "log.h"
+#include "missing_syscall.h"
 #include "mkdir.h"
 #include "parse-util.h"
 #include "path-util.h"
@@ -42,6 +46,10 @@ int unit_save_state(Unit *u) {
         _cleanup_free_ char *fn = NULL, *content = NULL;
         int r;
 
+        if (u->defer_state_save) {
+                u->state_dirty = true;
+                return 0;
+        }
         if (!m->state_path)
                 return 0;
 
@@ -63,9 +71,12 @@ int unit_save_state(Unit *u) {
                         log_warning_errno(errno, "%s: failed to remove state file: %m", u->name);
                 return 0;
         }
+        _cleanup_free_ char *directories = strv_join_full(u->created_directories, "\n", "directory=", false);
+        if (!directories)
+                return -ENOMEM;
         sd_id128_t boot;
         if (asprintf(&content,
-                     "boot=%s\ninvocation=%s\nactive=%s\nsub=%s\nresult=%s\nmain_pid=" PID_FMT "\n"
+                     "boot=%s\nformat=1\ninvocation=%s\nactive=%s\nsub=%s\nresult=%s\nmain_pid=" PID_FMT "\n"
                      "exec_pid=" PID_FMT "\nmain_starttime=%" PRIu64 "\ndeadline=%" PRIu64 "\n"
                      "control_pid=" PID_FMT "\ncontrol_starttime=%" PRIu64 "\n"
                      "start_ts=%" PRIu64 "\nexit_ts=%" PRIu64 "\n"
@@ -73,6 +84,9 @@ int unit_save_state(Unit *u) {
                      "activated=%" PRIu64 "\ntrigger_real=%" PRIu64 "\ntrigger_mono=%" PRIu64 "\n"
                      "code=%d\nexit_status=%d\nstart_mono=%" PRIu64 "\nexit_mono=%" PRIu64 "\n"
                      "active_mono=%" PRIu64 "\ninactive_mono=%" PRIu64 "\n"
+                     "inactive_exit=%" PRIu64 "\ninactive_exit_mono=%" PRIu64 "\n"
+                     "active_exit=%" PRIu64 "\nactive_exit_mono=%" PRIu64 "\n"
+                     "changed=%" PRIu64 "\nchanged_mono=%" PRIu64 "\n%s\n"
                      "start_window=%" PRIu64 "\nstarts=%u\nn_restarts=%u\nstatus=%s\n",
                      sd_id128_get_boot(&boot) >= 0 ? SD_ID128_TO_STRING(boot) : "",
                      SD_ID128_TO_STRING(u->invocation_id),
@@ -87,6 +101,9 @@ int unit_save_state(Unit *u) {
                      u->activated_monotonic, u->last_trigger_real, u->last_trigger_monotonic,
                      u->exit_code, u->exit_status, u->start_timestamp_monotonic, u->exit_timestamp_monotonic,
                      u->active_enter.monotonic, u->inactive_enter.monotonic,
+                     u->inactive_exit.realtime, u->inactive_exit.monotonic,
+                     u->active_exit.realtime, u->active_exit.monotonic,
+                     u->state_change.realtime, u->state_change.monotonic, directories,
                      u->restart_window_start, u->n_starts, u->n_restarts,
                      u->status_text ?: "") < 0)
                 return -ENOMEM;
@@ -136,6 +153,29 @@ static pid_t read_daemon_pid(Unit *u) {
                (st.st_uid == geteuid() || getsid(pid) == pid) ? pid : 0;
 }
 
+static int external_pid_exited(Unit *u);
+
+static int pidfd_ready(sd_event_source *s _unused_, int fd _unused_, uint32_t events _unused_, void *userdata) {
+        return external_pid_exited(ASSERT_PTR(userdata));
+}
+
+/* Keep polling if pidfds are unavailable or blocked by the container. Check birth time
+ * again after opening the fd, in case the PID changed hands during setup. */
+static bool watch_pidfd(Unit *u) {
+        _cleanup_(sd_event_source_unrefp) sd_event_source *source = NULL;
+        _cleanup_close_ int fd = pidfd_open(u->main_pid, 0);
+
+        if (fd < 0 || !pid_starttime_matches(u->main_pid, u->main_pid_starttime))
+                return false;
+        if (sd_event_add_io(u->manager->event, &source, fd, EPOLLIN, pidfd_ready, u) < 0 ||
+            sd_event_source_set_io_fd_own(source, true) < 0)
+                return false;
+        TAKE_FD(fd);
+        sd_event_source_disable_unref(u->poll_source);
+        u->poll_source = TAKE_PTR(source);
+        return true;
+}
+
 int unit_poll_handler(sd_event_source *s, uint64_t usec _unused_, void *userdata) {
         Unit *u = ASSERT_PTR(userdata);
 
@@ -145,7 +185,7 @@ int unit_poll_handler(sd_event_source *s, uint64_t usec _unused_, void *userdata
                         (void) sd_event_source_set_enabled(s, SD_EVENT_ONESHOT);
                         return 0;
                 }
-                u->control_pid = 0;
+                unit_set_pid(u, &u->control_pid, 0);
                 if (u->main_pid > 0) {
                         unit_enter_stop_signal(u, KILL_TERMINATE, true);
                         if (u->poll_source) {
@@ -177,10 +217,16 @@ int unit_poll_handler(sd_event_source *s, uint64_t usec _unused_, void *userdata
         if (u->main_pid <= 0 || !u->main_pid_external)
                 return 0;
         if (pid_is_alive(u->main_pid) > 0 && pid_starttime_matches(u->main_pid, u->main_pid_starttime)) {
+                if (watch_pidfd(u))
+                        return 0;
                 (void) sd_event_source_set_time_relative(s, 200 * USEC_PER_MSEC);
                 (void) sd_event_source_set_enabled(s, SD_EVENT_ONESHOT);
                 return 0;
         }
+        return external_pid_exited(u);
+}
+
+static int external_pid_exited(Unit *u) {
         u->poll_source = sd_event_source_disable_unref(u->poll_source);
         u->exit_timestamp = now(CLOCK_REALTIME);
         u->exit_timestamp_monotonic = now(CLOCK_MONOTONIC);
@@ -189,9 +235,10 @@ int unit_poll_handler(sd_event_source *s, uint64_t usec _unused_, void *userdata
         u->exit_status = 0;
         if (u->phase == PHASE_MAIN)
                 unit_set_result(u, "protocol");
-        else if (!u->stop_requested && !u->notified_stop && u->restart_policy == RESTART_ON_FAILURE)
+        else if (!u->stop_requested && !u->notified_stop && u->restart_policy == RESTART_ON_FAILURE &&
+                 streq_ptr(u->result, "success"))
                 unit_set_result(u, "resources");
-        u->main_pid = 0;
+        unit_set_pid(u, &u->main_pid, 0);
         u->main_pid_starttime = 0;
         u->main_pid_external = false;
         /* A concurrent control command owns its timeout and finishes the phase. */
@@ -275,7 +322,8 @@ static void unit_deserialize_state(Unit *u, const char *content) {
                         if (saved_pid > 1 && saved_pid != getpid_cached() && u->main_pid_starttime > 0 &&
                             pid_is_alive(saved_pid) > 0 &&
                             pid_starttime_matches(saved_pid, u->main_pid_starttime)) {
-                                u->main_pid = u->exec_main_pid = saved_pid;
+                                u->exec_main_pid = saved_pid;
+                                unit_set_pid(u, &u->main_pid, saved_pid);
                                 u->main_pid_external = true;
                                 if (!u->same_pgrp && getpgid(saved_pid) == saved_pid)
                                         u->main_pgid = saved_pid;
@@ -306,6 +354,20 @@ static void unit_deserialize_state(Unit *u, const char *content) {
                         (void) safe_atou64(eq, &u->active_enter.monotonic);
                 else if (streq(line, "inactive_mono"))
                         (void) safe_atou64(eq, &u->inactive_enter.monotonic);
+                else if (streq(line, "inactive_exit"))
+                        (void) safe_atou64(eq, &u->inactive_exit.realtime);
+                else if (streq(line, "inactive_exit_mono"))
+                        (void) safe_atou64(eq, &u->inactive_exit.monotonic);
+                else if (streq(line, "active_exit"))
+                        (void) safe_atou64(eq, &u->active_exit.realtime);
+                else if (streq(line, "active_exit_mono"))
+                        (void) safe_atou64(eq, &u->active_exit.monotonic);
+                else if (streq(line, "changed"))
+                        (void) safe_atou64(eq, &u->state_change.realtime);
+                else if (streq(line, "changed_mono"))
+                        (void) safe_atou64(eq, &u->state_change.monotonic);
+                else if (streq(line, "directory") && u->type == UNIT_SERVICE)
+                        (void) strv_extend(&u->created_directories, eq);
                 else if (streq(line, "start_window"))
                         (void) safe_atou64(eq, &u->restart_window_start);
                 else if (streq(line, "starts"))
@@ -374,11 +436,24 @@ int manager_restore_state(Manager *m) {
                 if (read_full_file(fn, &content, NULL) < 0)
                         continue;
 
+                const char *format = find_line_startswith(content, "format=");
+                if (format && !startswith(format, "1\n")) {
+                        log_warning("%s: ignoring unsupported snapshot format.", de->d_name);
+                        continue;
+                }
+
                 u = manager_load_unit(m, de->d_name);
                 if (!u)
                         continue;
 
                 unit_deserialize_state(u, content);
+                /* Older snapshots only recorded the time ExecStart ran. Use it as the
+                 * closest available reference for OnUnitActiveSec= on upgrade. */
+                if (!format && !dual_timestamp_is_set(&u->inactive_exit))
+                        u->inactive_exit = (dual_timestamp) {
+                                .realtime = u->start_timestamp,
+                                .monotonic = u->start_timestamp_monotonic,
+                        };
 
                 if (u->main_pid > 0 && u->main_pid_external && !u->poll_source)
                         (void) unit_watch_external_pid(u);
@@ -395,10 +470,10 @@ int manager_restore_state(Manager *m) {
 int manager_coldplug(Manager *m) {
         for (Unit *u = m->units; u; u = u->next) {
                 if (u->load_state != UNIT_LOADED && !(u->type == UNIT_SERVICE && u->main_pid > 0)) {
-                        u->control_pid = 0;
+                        unit_set_pid(u, &u->control_pid, 0);
                         u->active_state = UNIT_INACTIVE;
                         (void) free_and_strdup(&u->substate, "dead");
-                        u->main_pid = 0;
+                        unit_set_pid(u, &u->main_pid, 0);
                         u->main_pid_starttime = 0;
                         continue;
                 }
@@ -431,7 +506,9 @@ int manager_coldplug(Manager *m) {
 
                         if (u->control_pid > 0 && (u->control_starttime == 0 ||
                             !pid_starttime_matches(u->control_pid, u->control_starttime)))
-                                u->control_pid = 0;
+                                unit_set_pid(u, &u->control_pid, 0);
+                        if (u->control_pid > 0)
+                                unit_set_pid(u, &u->control_pid, u->control_pid);
                         if (u->active_state == UNIT_DEACTIVATING) {
                                 u->stop_requested = true;
                                 u->phase = PHASE_STOPPING;
@@ -451,7 +528,7 @@ int manager_coldplug(Manager *m) {
                         if (u->control_pid > 0) {
                                 /* An interrupted pre/post chain cannot safely be replayed. */
                                 (void) kill_and_sigcont(u->control_pid, SIGTERM);
-                                u->control_pid = 0;
+                                unit_set_pid(u, &u->control_pid, 0);
                         }
                         if (streq_ptr(u->substate, "auto-restart")) {
                                 u->phase = PHASE_AUTO_RESTART;
@@ -508,6 +585,9 @@ int manager_coldplug(Manager *m) {
                         break;
                 }
         }
+        for (Unit *u = m->units; u; u = u->next)
+                unit_update_supervision(u);
+
         /* Re-attach surviving services to their sockets (watch off while the
          * service owns the queue), mirroring socket_trigger_notify(). */
         for (Unit *u = m->units; u; u = u->next)

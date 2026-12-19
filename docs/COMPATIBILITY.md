@@ -61,6 +61,44 @@
   的触发请求支持 TriggerLimitIntervalSec 和 TriggerLimitBurst。FixedRandomDelay
   用机器 ID 和单元名生成固定延迟。机器 ID 不可用时使用全零密钥。
 
+## 服务执行、监督和恢复
+
+- [M47](../tests/m47-recovery.sh) 保存进入和离开 active、inactive 的实时时钟和单调时间戳。
+  `OnUnitActiveSec=` 在管理器重启后继续使用上次离开 inactive 的时间。
+  运行目录按相对路径、设备号和 inode 记录，清理前重新核对身份。
+  自动重试等待期间，`RuntimeDirectoryPreserve=no` 清理新建的空目录，
+  `restart` 和 `yes` 保留。显式停止后只有 `yes` 保留。
+- [M48](../tests/m48-notify.sh) 同一数据报中对发送方单元的快照更新合并为一次。
+  未知字段和重复的 `STATUS=` 不触发写入。
+- [M49](../tests/m49-execution.sh) `UMask=`、`Nice=` 和三个资源限制
+  `LimitNOFILE=`、`LimitNPROC=`、`LimitCORE=` 对主命令及钩子生效。
+  限额支持单值、软硬值对和 infinity。无权提高硬上限时使用继承的硬上限。
+  D-Bus 的 Limit 属性返回配置的硬限额，Soft 属性返回配置的软限额。
+  `SupplementaryGroups=` 支持本地组名与数字 GID，可重复追加，空赋值清空。
+  只设置显式配置的附加组，不通过 NSS 或 PAM 初始化用户组。
+- [M50](../tests/m50-supervision.sh) 主进程收到 `WATCHDOG_USEC` 和 `WATCHDOG_PID`。
+  配置有限的 `WatchdogSec=` 后，服务进入 active 时开始计时。
+  通过 NotifyAccess 检查的 `WATCHDOG=1` 刷新心跳。超时发送 `WatchdogSignal=`
+  （默认 SIGABRT），结果为 watchdog，可用 `Restart=on-watchdog` 重试。
+  心跳只更新内存，接管存活进程时重新给一个心跳周期。
+  `RuntimeMaxSec=` 从进入 active 开始计时，超时结果为 timeout。
+  `JobTimeoutSec=` 从作业安装开始计时，包含排序等待，超时结束作业，
+  已启动的进程仍由服务自己的超时策略处理。
+  `RestartSteps=` 和大于初始延迟的有限 `RestartMaxDelaySec=` 同时启用时，
+  延迟从非零 `RestartSec=` 按等比数列增长，达到上限后保持不变。
+- [M51](../tests/m51-index.sh) 单元名、主进程和控制进程 PID、作业 ID 使用索引查询。
+  管理器接管外部主进程时校验启动时间并尝试监听 pidfd。内核不支持或容器禁止时回退到轮询。
+- [M52](../tests/m52-reference.sh) 在 Debian 13 容器中使用独立的单元目录，
+  将发行版 `systemd --system --test` 的配置解析结果与真实 `systemctl show`
+  读到的 16 个属性比较。该测试只比较配置，不启动第二个 PID 1。
+- [M53](../tests/m53-upgrade.sh) 快照格式为 `format=1`，允许未知字段，跳过未知版本。
+  旧版没有格式标记和离开 inactive 的时间戳时，用 ExecStart 时间近似恢复触发基准。
+  旧版未记录的目录不参与清理。可通过 `SL_PREVIOUS_BINARY` 指定要验证的旧版本。
+- [M54](../tests/m54-fds.sh) 守护进程在继承的文件描述符软限额较低时，
+  尝试将自身软限额提高到 8192 或容器硬上限中的较小值，保持硬上限不变。
+  服务未指定 `LimitNOFILE=` 时仍继承原始限额。Type=exec 完成握手后释放管道。
+  若硬上限也很低，需在运行容器时为并发服务预留足够的描述符。
+
 ## 0.1.0 新增行为
 
 - [M32～M34](../tests/m32-reliability.sh) 隔离目标会取消目标之外仍在等待的启动。
@@ -283,8 +321,7 @@ main/control/all 及 `*-fail` 变体；空 whom 等价 all；无对应进程或
 whom/信号为 `InvalidArgs`。KillUnit 不受 `KillMode=` 约束（上游
 `unit_kill()` 语义）。Service 属性 `KillMode/KillSignal/
 RestartKillSignal/FinalKillSignal/SendSIGKILL/SendSIGHUP/
-WatchdogSignal/SameProcessGroup` 已导出；瞬态 unit 接受除
-`WatchdogSignal` 外的上述键（dbus-broker 发送的 `KillMode=process`
+WatchdogSignal/SameProcessGroup` 已导出；瞬态服务接受上述键（dbus-broker 发送的 `KillMode=process`
 因此生效）。
 
 ### 瞬态 unit（StartTransientUnit）
@@ -302,6 +339,8 @@ service 缺 `ExecStart` 为 `BadUnitSetting`。aux 列表中的 unit 一并创�
 已实现的 service 属性：`Description`、依赖（`Requires/Wants/...`）、
 `CollectMode`（`inactive`/`inactive-or-failed`）、`AddRef`、`Type`、
 `Restart`、`RemainAfterExit`、`RestartUSec/TimeoutStartUSec/TimeoutStopUSec`、
+`RestartSteps/RestartMaxDelayUSec/WatchdogUSec/RuntimeMaxUSec/JobTimeoutUSec`、
+`UMask/Nice/SupplementaryGroups`、`LimitNOFILE/LimitNPROC/LimitCORE` 及其 Soft 属性、
 `NotifyAccess`、`BusName`、`PIDFile`、`Exec*`/`Exec*Ex`（`a(sasb)` /
 `a(sasas)`，含 `ignore-failure`、`no-env-expand`）、`User/Group`、
 `WorkingDirectory`、`Environment/UnsetEnvironment/PassEnvironment/

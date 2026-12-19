@@ -200,6 +200,26 @@ Apache 的启动器退出后，管理器无法仅凭进程组确定主进程。�
 使用 Debian 的 PID 文件路径。表中覆盖启动、就绪和非总线服务停止，
 其余发行版的应用包、长期负载和完整沙箱语义不在这组测试内。
 
+## 服务监督与执行设置
+
+当前源码支持服务心跳、运行时限、作业超时和重启退避。例如，以下配置将
+文件描述符软限额设为 4096、硬限额设为 8192，连续失败后按 1、2、4、8 秒重试。
+
+```ini
+[Service]
+ExecStart=/usr/local/bin/worker
+UMask=0027
+LimitNOFILE=4096:8192
+Restart=on-failure
+RestartSec=1s
+RestartSteps=3
+RestartMaxDelaySec=8s
+```
+
+仅对能持续发送 `WATCHDOG=1` 的服务设置 `WatchdogSec=`。旧版本忽略的心跳、
+附加组和资源限制现在会生效，升级前请检查现有 unit。
+详细行为见[服务执行、监督和恢复](docs/COMPATIBILITY.md#服务执行监督和恢复)。
+
 ## 验收测试
 
 `meson test -C build` 默认为每项测试启动一个 AlmaLinux 10 容器，用真实的
@@ -281,7 +301,11 @@ Apache 的启动器退出后，管理器无法仅凭进程组确定主进程。�
   单元管理、连接限制及定时器固定延迟。范围见[兼容性契约](docs/COMPATIBILITY.md)。
 - `m32-reliability`、`m36-config`、`m39-trigger` 检查隔离、关机、限额恢复、目录保留、模板安装和触发限流。
 - `bash tests/real-services/rpm.sh` 在 AlmaLinux 9 和 Rocky Linux 9 中分别验证 Nginx、Apache 和 D-Bus 共存。
-- `m42-batch` 单独运行。8 个客户端启动 256 个实例，强制终止其中 16 个，验证自动恢复、重载和停止，打印启停耗时和常驻内存。
+- `m47-recovery` 至 `m51-index` 验证恢复、通知写入次数、进程属性、监督和索引回收。
+- `m52-reference` 在 Debian 13 对比发行版 systemd 的配置解析结果。
+- `m53-upgrade` 验证快照兼容性，可传入旧版本程序进行跨版本接管测试。
+- `m54-fds` 验证管理器在较低的文件描述符软限额下能够批量启动服务，并保持服务原有限额。
+- `m42-batch` 单独运行。8 个客户端默认启动 256 个实例，强制终止其中 16 个，验证自动恢复、重载和停止，打印启停、重载、查询耗时和常驻内存。设置 `SL_BATCH_WORKERS` 可选择 128、256、512 或 1024，容器需允许相应的进程数。
 - `m31-soak` 单独运行。每轮启动 200 个实例，随机终止一个并检查恢复，
   重新加载配置后停止全部实例。检查子进程、作业、文件描述符及常驻内存。
   默认 100 轮，CI 跑 30 轮。相对首轮的常驻内存增量超过 16 MiB 或描述符增量超过 2 时失败。
@@ -299,6 +323,8 @@ tests/container-all.sh build/src/systemd-lite debian:13      # 指定基础镜�
 bash tests/container-test.sh build/src/systemd-lite m2-dbus  # 单项测试，默认 AlmaLinux 10
 image=$(bash tests/prepare-container-image.sh debian:13)
 bash tests/container-test.sh build/src/systemd-lite m31-soak "$image"
+# 可选，旧程序也以只读方式挂载到同一个一次性容器
+SL_PREVIOUS_BINARY=/path/to/old/systemd-lite bash tests/container-test.sh build/src/systemd-lite m53-upgrade "$image"
 # 可选长测，完成最少轮数后每轮间隔 30 秒，持续到指定秒数
 SL_SOAK_SECONDS=86400 SL_SOAK_ROUNDS=100 bash tests/container-test.sh build/src/systemd-lite m31-soak "$image"
 meson test -C build --repeat 20 -j2 --print-errorlogs m16-stress m17-concurrency

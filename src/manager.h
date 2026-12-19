@@ -12,8 +12,10 @@
 #include "sd-event.h"
 
 #include "calendarspec.h"
+#include "hashmap.h"
 #include "macro.h"
 #include "ratelimit.h"
+#include "rlimit-util.h"
 #include "time-util.h"
 #include "unit-def.h"
 
@@ -48,6 +50,7 @@ struct Job {
         bool finished;
         bool retained;
         const char *result;
+        sd_event_source *timeout_source;
         Job *next;
         Job *queue_next, *queue_prev;
 };
@@ -97,6 +100,7 @@ typedef enum KillWhom {
 } KillWhom;
 
 typedef enum KillOperation {
+        KILL_WATCHDOG,
         KILL_TERMINATE,   /* stop: KillSignal= */
         KILL_RESTART,     /* restart: RestartKillSignal= (falls back to KillSignal=) */
         KILL_KILL,        /* timeout: FinalKillSignal= if SendSIGKILL= */
@@ -242,6 +246,7 @@ struct Unit {
         char *result;
         const char *reload_result; /* static result strings */
         char *status_text;
+        bool defer_state_save, state_dirty;
         bool remain_after_exit;
         /* KillContext (systemd.kill(5)); no cgroup, so control-group scope is
          * the service's process group plus a best-effort /proc descendant walk. */
@@ -288,7 +293,12 @@ struct Unit {
         NotifyAccess notify_access;
         usec_t timeout_start_usec;
         usec_t timeout_stop_usec;
-        usec_t restart_usec;
+        usec_t restart_usec, restart_max_delay_usec;
+        unsigned restart_steps;
+        usec_t job_timeout_usec, runtime_max_usec, watchdog_usec;
+        int watchdog_signal;
+        dual_timestamp watchdog_timestamp;
+        sd_event_source *supervision_source;
         unsigned restart_burst;
         unsigned n_starts;
         usec_t restart_interval_usec;
@@ -304,6 +314,11 @@ struct Unit {
         char **exec_search_path;
         char *user;
         char *group;
+        char **supplementary_groups;
+        mode_t file_creation_mask;
+        int nice_level;
+        struct rlimit *limits[_RLIMIT_MAX];
+        bool soft_limit_set[_RLIMIT_MAX];
         char *bus_name;
         bool bus_name_owned;
         sd_bus_slot *bus_name_slot, *owner_query;
@@ -409,6 +424,7 @@ struct Unit {
 struct Manager {
         sd_event *event;
         Unit *units;
+        Hashmap *units_by_name, *units_by_pid, *jobs_by_id;
         Job *jobs;
         char **unit_paths;
         char *runtime_root;
@@ -417,6 +433,9 @@ struct Manager {
         bool user_mode;
         bool test_mode;
         bool strict_environment;
+        mode_t default_umask;
+        struct rlimit inherited_nofile;
+        bool raised_nofile;
         bool starting;
         bool shutting_down;
         bool dispatching;
@@ -523,6 +542,7 @@ void unit_reset_config(Unit *u);
 int unit_make_transient(Unit *u);
 int unit_validate_settings(Unit *u);
 bool unit_needs_reload(Unit *u);
+usec_t unit_restart_delay(Unit *u);
 int unit_save_state(Unit *u);
 bool job_is_waiting(Job *j);
 int unit_set_bad_setting(Unit *u, const char *message);

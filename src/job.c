@@ -8,6 +8,7 @@
 #include "list.h"
 #include "manager.h"
 #include "string-util.h"
+#include "strv.h"
 
 const char* job_kind_to_string(JobKind kind) {
         static const char *const names[] = {
@@ -23,6 +24,8 @@ const char* job_kind_to_string(JobKind kind) {
 Job* job_free(Job *j) {
         if (!j)
                 return NULL;
+        sd_event_source_disable_unref(j->timeout_source);
+        hashmap_remove_value(j->manager->jobs_by_id, UINT32_TO_PTR(j->id), j);
         free(j->path);
         return mfree(j);
 }
@@ -35,6 +38,8 @@ Job* job_new(Manager *m, Unit *u, JobKind kind) {
         j->unit = u;
         j->kind = kind;
         j->id = m->next_job_id++;
+        if (hashmap_ensure_put(&m->jobs_by_id, NULL, UINT32_TO_PTR(j->id), j) < 0)
+                return job_free(j);
         if (asprintf(&j->path, "/org/freedesktop/systemd1/job/%" PRIu32, j->id) < 0)
                 return job_free(j);
         return j;
@@ -49,6 +54,14 @@ void job_set_mode(Job *j, const char *mode) {
         j->fail_on_conflict = streq(mode, "fail");
 }
 
+static int job_timeout_handler(sd_event_source *s _unused_, uint64_t usec _unused_, void *userdata) {
+        Job *j = ASSERT_PTR(userdata);
+
+        if (!j->finished && j->unit->job == j)
+                manager_finish_job(j->manager, j->unit, "timeout");
+        return 0;
+}
+
 void job_install(Job *j) {
         Manager *m = j->manager;
 
@@ -57,6 +70,13 @@ void job_install(Job *j) {
         m->jobs = j;
         m->n_jobs++;
         j->unit->job = j;
+        usec_t timeout = j->unit->job_timeout_usec;
+        if (timeout > 0 && timeout != USEC_INFINITY) {
+                int r = sd_event_add_time_relative(m->event, &j->timeout_source, CLOCK_MONOTONIC,
+                                                   timeout, 1, job_timeout_handler, j);
+                if (r < 0)
+                        log_warning_errno(r, "%s: cannot arm job timeout: %m", j->unit->name);
+        }
         bus_job_new(m, j);
 }
 
@@ -106,7 +126,7 @@ void manager_finish_job(Manager *m, Unit *u, const char *result) {
 
         if (!j || j->finished)
                 return;
-        if (streq(result, "canceled")) {
+        if (STR_IN_SET(result, "canceled", "timeout")) {
                 u->deferred_stop = false;
                 if (u->phase == PHASE_IDLE && u->start_requested) {
                         u->start_dependency_failed = true;
@@ -128,6 +148,7 @@ void manager_finish_job(Manager *m, Unit *u, const char *result) {
                 if (streq(result, "done"))
                         result = "canceled";
         }
+        j->timeout_source = sd_event_source_disable_unref(j->timeout_source);
         j->finished = true;
         j->result = result;
         u->job = NULL;

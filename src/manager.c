@@ -80,6 +80,8 @@ void unit_set_state(Unit *u, UnitActiveState active, const char *substate) {
         if (is_inactive)
                 unit_release_directories(u);
         u->active_state = active;
+        if (changed)
+                unit_update_supervision(u);
         if (free_and_strdup(&u->substate, substate) < 0)
                 log_oom();
         if (changed && u->manager)
@@ -100,8 +102,11 @@ void unit_set_result(Unit *u, const char *result) {
 }
 
 void unit_set_status(Unit *u, const char *status) {
-        if (free_and_strdup(&u->status_text, status) < 0)
+        int r = free_and_strdup(&u->status_text, status);
+        if (r < 0)
                 log_oom();
+        else if (r > 0)
+                (void) unit_save_state(u);
 }
 
 void unit_clear_running_command(Unit *u) {
@@ -125,23 +130,27 @@ void unit_mark_failed(Unit *u, const char *result) {
 
 /* --- notify socket ---------------------------------------------------------- */
 
+void unit_set_pid(Unit *u, pid_t *slot, pid_t pid) {
+        Manager *m = u->manager;
+        pid_t previous = *slot;
+
+        *slot = pid;
+        if (previous > 0 && previous != u->main_pid && previous != u->control_pid)
+                hashmap_remove_value(m->units_by_pid, PID_TO_PTR(previous), u);
+        if (pid > 0 && hashmap_ensure_put(&m->units_by_pid, NULL, PID_TO_PTR(pid), u) < 0)
+                log_warning("%s: failed to index PID " PID_FMT, u->name, pid);
+}
+
 static Unit* manager_find_unit_by_pid(Manager *m, pid_t pid) {
-        for (Unit *u = m->units; u; u = u->next) {
-                if (u->main_pid == pid || u->control_pid == pid || u->running_pid == pid)
+        /* Resolve the nearest tracked ancestor once, even for helper notifications. */
+        for (unsigned depth = 0; depth <= 16 && pid > 1; depth++) {
+                Unit *u = hashmap_get(m->units_by_pid, PID_TO_PTR(pid));
+                if (u)
                         return u;
-                /* systemd-notify runs as a helper child of the main process
-                 * (sh -c 'systemd-notify ...; exec daemon'). Without cgroups
-                 * we attribute it via the parent chain, bounded so a stray
-                 * sender cannot walk arbitrary processes into a unit. */
-                pid_t p = pid;
-                for (unsigned depth = 0; depth < 16 && p > 1; depth++) {
-                        pid_t ppid = 0;
-                        if (get_process_ppid(p, &ppid) < 0 || ppid <= 1)
-                                break;
-                        if (ppid == u->main_pid || ppid == u->control_pid || ppid == u->running_pid)
-                                return u;
-                        p = ppid;
-                }
+                pid_t parent;
+                if (get_process_ppid(pid, &parent) < 0 || parent == getpid_cached())
+                        break;
+                pid = parent;
         }
         return NULL;
 }
@@ -239,6 +248,8 @@ static int manager_dispatch_notify_fd(
             ucred->pid != u->main_pid && ucred->pid != u->control_pid)
                 return 0;
 
+        /* Commit all changes from one datagram together, including nested state transitions. */
+        u->defer_state_save = true;
         for (const char *p = buf;;) {
                 _cleanup_free_ char *line = NULL;
                 char *eq;
@@ -262,6 +273,11 @@ static int manager_dispatch_notify_fd(
                         }
                 }
                 unit_notify(u, line, eq);
+        }
+        u->defer_state_save = false;
+        if (u->state_dirty) {
+                u->state_dirty = false;
+                (void) unit_save_state(u);
         }
         return 0;
 }
@@ -480,6 +496,7 @@ int unit_start_now(Unit *u) {
                 u->reload_begin = 0;
                 u->reload_requested = false;
                 u->status_text = mfree(u->status_text);
+                u->watchdog_timestamp = (dual_timestamp) {};
                 u->notified_stop = false;
                 u->natural_stop = false;
                 u->running_phase = PHASE_START;
@@ -727,22 +744,15 @@ static char* unit_alias_target(Manager *m, const char *name) {
 }
 
 static Unit* manager_find_unit(Manager *m, const char *name, char **ret_target) {
-        Unit *exact = NULL;
-        for (Unit *u = m->units; u; u = u->next)
-                if (streq(u->name, name)) {
-                        exact = u;
-                        break;
-                }
+        Unit *exact = hashmap_get(m->units_by_name, name);
+
         if (exact && (exact->transient || exact->active_state != UNIT_INACTIVE || exact->job ||
                       (exact->load_state == UNIT_LOADED && exact->fragment_path && is_symlink(exact->fragment_path) == 0)))
                 return exact;
         *ret_target = unit_alias_target(m, name);
         if (!*ret_target)
                 return exact;
-        for (Unit *u = m->units; u; u = u->next)
-                if (streq(u->name, *ret_target))
-                        return u;
-        return NULL;
+        return hashmap_get(m->units_by_name, *ret_target);
 }
 
 Unit* manager_get_unit(Manager *m, const char *name) {
@@ -815,6 +825,9 @@ int manager_new(bool user_mode, bool test_mode, char **unit_paths, Manager **ret
                 .startup_timestamp = now(CLOCK_REALTIME),
                 .startup_monotonic = now(CLOCK_MONOTONIC),
         };
+
+        m->default_umask = umask(0077);
+        umask(m->default_umask);
 
         if (strv_isempty(unit_paths)) {
                 m->unit_paths = default_unit_paths(user_mode);
@@ -906,6 +919,9 @@ Manager* manager_free(Manager *m) {
                 m->units = u->next;
                 unit_free(u);
         }
+        hashmap_free(m->units_by_name);
+        hashmap_free(m->units_by_pid);
+        hashmap_free(m->jobs_by_id);
         strv_free(m->unit_paths);
         strv_free(m->environment);
         free(m->runtime_root);
@@ -936,6 +952,8 @@ int manager_reload(Manager *m) {
                 }
                 u->load_state = UNIT_STUB;
                 r = unit_load(u);
+                if (r >= 0)
+                        unit_update_supervision(u);
                 for (TimerSpec *old = previous; old; old = old->next)
                         if (old->disabled)
                                 for (TimerSpec *t = u->timers; t; t = t->next)

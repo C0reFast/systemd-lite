@@ -85,6 +85,11 @@ int unit_kill_group(Unit *u, int sig, Set *except) {
                         continue;
                 if (pid == main_pid || pid == control_pid)
                         continue;
+                /* A direct child tracked by another unit cannot be a descendant of
+                 * this service. Avoid reading its parent chain on every batch stop. */
+                Unit *owner = hashmap_get(u->manager->units_by_pid, PID_TO_PTR(pid));
+                if (owner && owner != u && !owner->main_pid_external)
+                        continue;
                 /* Same group (also when SameProcessGroup=yes kept the
                  * manager's group: only descendants count then), or a
                  * descendant that called setsid() itself. */
@@ -110,7 +115,8 @@ int unit_kill_context(Unit *u, KillOperation k) {
                 return 0;
         if (k == KILL_KILL && !u->send_sigkill)
                 return 0;
-        sig = k == KILL_KILL ? u->final_kill_signal :
+        sig = k == KILL_WATCHDOG ? u->watchdog_signal :
+              k == KILL_KILL ? u->final_kill_signal :
               k == KILL_RESTART && u->restart_kill_signal > 0 ? u->restart_kill_signal :
               u->kill_signal;
         send_sighup = u->send_sighup && k != KILL_KILL && sig != SIGHUP;

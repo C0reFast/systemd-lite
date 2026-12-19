@@ -205,6 +205,51 @@ static int parse_unsigned_setting(
         return 0;
 }
 
+static int parse_execution_setting(
+                const char *unit,
+                const char *filename,
+                unsigned line,
+                const char *section _unused_,
+                unsigned section_line _unused_,
+                const char *lvalue,
+                int ltype,
+                const char *rvalue,
+                void *data _unused_,
+                void *userdata) {
+
+        Unit *u = ASSERT_PTR(userdata);
+        int r;
+
+        if (streq(lvalue, "Nice")) {
+                if (isempty(rvalue)) {
+                        u->nice_level = INT_MAX;
+                        return 0;
+                }
+                r = parse_nice(rvalue, &u->nice_level);
+        } else {
+                struct rlimit limit;
+
+                if (isempty(rvalue)) {
+                        u->limits[ltype] = mfree(u->limits[ltype]);
+                        return 0;
+                }
+                r = rlimit_parse(ltype, rvalue, &limit);
+                if (r >= 0) {
+                        if (!u->limits[ltype]) {
+                                u->limits[ltype] = new(struct rlimit, 1);
+                                if (!u->limits[ltype])
+                                        return -ENOMEM;
+                        }
+                        *u->limits[ltype] = limit;
+                }
+        }
+        if (r == -ENOMEM)
+                return r;
+        if (r < 0)
+                log_syntax(unit, LOG_WARNING, filename, line, r, "Invalid %s=, ignoring: %s", lvalue, rvalue);
+        return 0;
+}
+
 static int parse_mode_setting(
                 const char *unit,
                 const char *filename,
@@ -221,7 +266,13 @@ static int parse_mode_setting(
         unsigned m;
         int r;
 
+        if (streq(lvalue, "UMask") && isempty(rvalue)) {
+                *mode = ((Unit*) userdata)->manager->default_umask;
+                return 0;
+        }
         r = parse_mode(rvalue, &m);
+        if (r >= 0 && streq(lvalue, "UMask") && m > 0777)
+                r = -EINVAL;
         if (r < 0)
                 log_syntax(unit, LOG_WARNING, filename, line, r, "Invalid mode for %s, ignoring: %s", lvalue, rvalue);
         else
@@ -1111,7 +1162,7 @@ static const ConfigTableItem config_items[] = {
         { "Unit", "JoinsNamespaceOf", ignore_setting, 0, 0 },
         { "Unit", "AllowIsolate", parse_boolean_setting, 0, UNIT_OFFSET(allow_isolate) },
         { "Unit", "IgnoreOnIsolate", parse_boolean_setting, 0, UNIT_OFFSET(ignore_on_isolate) },
-        { "Unit", "JobTimeoutSec", ignore_setting, 0, 0 },
+        { "Unit", "JobTimeoutSec", parse_usec_setting, 0, UNIT_OFFSET(job_timeout_usec) },
         { "Unit", "JobRunningTimeoutSec", ignore_setting, 0, 0 },
         { "Unit", "FailureAction", ignore_setting, 0, 0 },
         { "Unit", "SuccessAction", ignore_setting, 0, 0 },
@@ -1145,8 +1196,11 @@ static const ConfigTableItem config_items[] = {
         { "Service", "Sockets", parse_service_sockets, 0, 0 },
         { "Service", "NotifyAccess", parse_notify_access, 0, 0 },
         { "Service", "BusName", parse_string, STRING_FULL, UNIT_OFFSET(bus_name) },
-        { "Service", "WatchdogSec", ignore_setting, 0, 0 },
-        { "Service", "RuntimeMaxSec", ignore_setting, 0, 0 },
+        { "Service", "RestartSteps", parse_unsigned_setting, 0, UNIT_OFFSET(restart_steps) },
+        { "Service", "RestartMaxDelaySec", parse_usec_setting, 0, UNIT_OFFSET(restart_max_delay_usec) },
+        { "Service", "WatchdogSignal", parse_signal_setting, 0, UNIT_OFFSET(watchdog_signal) },
+        { "Service", "WatchdogSec", parse_usec_setting, 0, UNIT_OFFSET(watchdog_usec) },
+        { "Service", "RuntimeMaxSec", parse_usec_setting, 0, UNIT_OFFSET(runtime_max_usec) },
         { "Service", "RestartMode", ignore_setting, 0, 0 },
         { "Service", "RestartPreventExitStatus", parse_exit_filter, 0, UNIT_OFFSET(prevent_exit) },
         { "Service", "RestartForceExitStatus", parse_exit_filter, 0, UNIT_OFFSET(force_exit) },
@@ -1174,10 +1228,12 @@ static const ConfigTableItem config_items[] = {
         { "Service", "RuntimeDirectoryPreserve", parse_boolean_setting, 0, UNIT_OFFSET(preserve_runtime) },
         { "Service", "RuntimeDirectoryMode", parse_mode_setting, 0, UNIT_OFFSET(runtime_directory_mode) },
         { "Service", "SyslogIdentifier", ignore_setting, 0, 0 },
-        { "Service", "UMask", ignore_setting, 0, 0 },
-        { "Service", "Nice", ignore_setting, 0, 0 },
-        { "Service", "LimitNOFILE", ignore_setting, 0, 0 },
-        { "Service", "LimitNPROC", ignore_setting, 0, 0 },
+        { "Service", "UMask", parse_mode_setting, 0, UNIT_OFFSET(file_creation_mask) },
+        { "Service", "Nice", parse_execution_setting, 0, 0 },
+        { "Service", "LimitNOFILE", parse_execution_setting, RLIMIT_NOFILE, 0 },
+        { "Service", "LimitNPROC", parse_execution_setting, RLIMIT_NPROC, 0 },
+        { "Service", "LimitCORE", parse_execution_setting, RLIMIT_CORE, 0 },
+        { "Service", "SupplementaryGroups", parse_strv_setting, 0, UNIT_OFFSET(supplementary_groups) },
         { "Service", "NoNewPrivileges", ignore_setting, 0, 0 },
         { "Service", "PrivateTmp", ignore_setting, 0, 0 },
         { "Service", "PrivateDevices", ignore_setting, 0, 0 },

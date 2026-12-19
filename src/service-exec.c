@@ -21,6 +21,7 @@
 #include "fd-util.h"
 #include "fileio.h"
 #include "fs-util.h"
+#include "hexdecoct.h"
 #include "io-util.h"
 #include "log.h"
 #include "mkdir.h"
@@ -33,6 +34,30 @@
 #include "user-util-lite.h"
 #include "user-util.h"
 #include "manager-internal.h"
+
+static int apply_supplementary_groups(Unit *u) {
+        _cleanup_free_ gid_t *groups = NULL;
+        size_t n = 0;
+
+        if (!strv_isempty(u->supplementary_groups)) {
+                groups = new(gid_t, strv_length(u->supplementary_groups));
+                if (!groups)
+                        return -ENOMEM;
+        }
+        STRV_FOREACH(name, u->supplementary_groups) {
+                _cleanup_free_ struct group *gr = NULL;
+                gid_t gid;
+
+                if (parse_gid(*name, &gid) < 0) {
+                        int r = lite_getgrnam(*name, &gr);
+                        if (r < 0)
+                                return r;
+                        gid = gr->gr_gid;
+                }
+                groups[n++] = gid;
+        }
+        return maybe_setgroups(n, groups);
+}
 
 static int unit_exec_ready_handler(sd_event_source *s _unused_, int fd, uint32_t revents, void *userdata);
 
@@ -50,6 +75,22 @@ typedef struct DirectoryList {
         { "/var/cache", "CACHE_DIRECTORY", (u)->cache_directories, (u)->cache_directory_mode },    \
         { "/var/log", "LOGS_DIRECTORY", (u)->logs_directories, (u)->logs_directory_mode },        \
         {} })
+
+/* Store paths relative to the runtime root. Hex encoding keeps filenames out of the line grammar. */
+static int remember_directory(Unit *u, int fd, const char *path) {
+        const char *relative = path_startswith(path, u->manager->runtime_root);
+        _cleanup_free_ char *encoded = NULL, *record = NULL;
+        struct stat st;
+
+        if (fstat(fd, &st) < 0)
+                return -errno;
+        if (isempty(relative))
+                return -EINVAL;
+        encoded = hexmem(relative, strlen(relative));
+        if (!encoded || asprintf(&record, "%ju:%ju:%s", (uintmax_t) st.st_dev, (uintmax_t) st.st_ino, encoded) < 0)
+                return -ENOMEM;
+        return strv_prepend(&u->created_directories, record);
+}
 
 static int prepare_directory(Unit *u, DirectoryList *list, const char *name, uid_t uid, gid_t gid) {
         _cleanup_strv_free_ char **components = NULL;
@@ -72,18 +113,21 @@ static int prepare_directory(Unit *u, DirectoryList *list, const char *name, uid
                         return -EINVAL;
                 if (!path_extend(&path, *part))
                         return -ENOMEM;
-                if (mkdirat(parent, *part, part[1] ? 0755 : 0700) == 0) {
-                        if (list->names == u->runtime_directories && strv_prepend(&u->created_directories, path) < 0) {
-                                (void) unlinkat(parent, *part, AT_REMOVEDIR);
-                                return -ENOMEM;
-                        }
-                } else if (errno != EEXIST)
+                bool created = mkdirat(parent, *part, part[1] ? 0755 : 0700) >= 0;
+                if (!created && errno != EEXIST)
                         return -errno;
-                int fd = openat(parent, *part, O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+                _cleanup_close_ int fd = openat(parent, *part, O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
                 if (fd < 0)
                         return -errno;
+                if (created && list->names == u->runtime_directories) {
+                        int r = remember_directory(u, fd, path);
+                        if (r < 0) {
+                                (void) unlinkat(parent, *part, AT_REMOVEDIR);
+                                return r;
+                        }
+                }
                 safe_close(parent);
-                parent = fd;
+                parent = TAKE_FD(fd);
         }
         if (fchown(parent, uid, gid) < 0 || fchmod(parent, list->mode) < 0)
                 return -errno;
@@ -114,11 +158,27 @@ int unit_prepare_directories(Unit *u) {
 void unit_release_directories(Unit *u) {
         if (u->preserve_runtime || (u->preserve_on_restart && u->restart_after_stop))
                 return;
-        STRV_FOREACH(path, u->created_directories) {
-                _cleanup_free_ char *name = NULL;
-                _cleanup_close_ int parent = chase_and_open_parent(*path, NULL, CHASE_PROHIBIT_SYMLINKS, &name);
-                if (parent >= 0 && unlinkat(parent, name, AT_REMOVEDIR) < 0 && !IN_SET(errno, ENOENT, ENOTEMPTY))
-                        log_warning_errno(errno, "%s: cannot remove %s: %m", u->name, *path);
+        STRV_FOREACH(record, u->created_directories) {
+                _cleanup_free_ char *relative = NULL, *name = NULL, *path = NULL;
+                uintmax_t device, inode;
+                struct stat st;
+                size_t size;
+                int offset = 0;
+
+                if (sscanf(*record, "%ju:%ju:%n", &device, &inode, &offset) != 2 || offset <= 0 ||
+                    unhexmem(*record + offset, (void**) &relative, &size) < 0 ||
+                    size == 0 || strlen(relative) != size || path_is_absolute(relative) ||
+                    !path_is_normalized(relative))
+                        continue;
+                path = path_join(u->manager->runtime_root, relative);
+                if (!path)
+                        continue;
+                _cleanup_close_ int parent = chase_and_open_parent(path, NULL, CHASE_PROHIBIT_SYMLINKS, &name);
+                if (parent < 0 || fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW) < 0 ||
+                    !S_ISDIR(st.st_mode) || st.st_dev != device || st.st_ino != inode)
+                        continue;
+                if (unlinkat(parent, name, AT_REMOVEDIR) < 0 && !IN_SET(errno, ENOENT, ENOTEMPTY))
+                        log_warning_errno(errno, "%s: cannot remove %s: %m", u->name, path);
         }
         u->created_directories = strv_free(u->created_directories);
 }
@@ -365,7 +425,16 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
                  * passwd (systemd.exec(5)), never from the manager's own
                  * inherited $HOME. */
                 _cleanup_free_ struct passwd *pw = NULL;
-                if (u->user || u->group) {
+                if (u->manager->raised_nofile && !u->limits[RLIMIT_NOFILE] &&
+                    setrlimit(RLIMIT_NOFILE, &u->manager->inherited_nofile) < 0)
+                        child_fail(exec_write_fd);
+                if (u->type == UNIT_SERVICE) {
+                        umask(u->file_creation_mask);
+                        if ((u->nice_level != INT_MAX && setpriority(PRIO_PROCESS, 0, u->nice_level) < 0) ||
+                            setrlimit_closest_all((const struct rlimit *const*) u->limits, NULL) < 0)
+                                child_fail(exec_write_fd);
+                }
+                if (u->user || u->group || !strv_isempty(u->supplementary_groups)) {
                         gid_t gid = getgid();
                         uid_t uid = getuid();
                         if (u->group) {
@@ -383,7 +452,7 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
                                 if (!u->group)
                                         gid = pw->pw_gid;
                         }
-                        if (maybe_setgroups(0, NULL) < 0 || setgid(gid) < 0 || setuid(uid) < 0)
+                        if (apply_supplementary_groups(u) < 0 || setgid(gid) < 0 || setuid(uid) < 0)
                                 child_fail(exec_write_fd);
                 }
 
@@ -458,6 +527,11 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
                                 child_fail(exec_write_fd);
                 }
 
+                if (main_process && u->watchdog_usec > 0 && u->watchdog_usec != USEC_INFINITY &&
+                    (strv_env_assignf(&merged, "WATCHDOG_USEC", "%" PRIu64, u->watchdog_usec) < 0 ||
+                     strv_env_assignf(&merged, "WATCHDOG_PID", PID_FMT, getpid_cached()) < 0))
+                        child_fail(exec_write_fd);
+
                 if (n_listen > 0) {
                         _cleanup_free_ char *names = strv_join(socket_names, ":");
                         if (!names || strv_env_assignf(&merged, "LISTEN_PID", PID_FMT, getpid_cached()) < 0 ||
@@ -508,7 +582,8 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
         if (main_process) {
                 if (phase == PHASE_START)
                         u->main_ignore_failure = command->ignore_failure;
-                u->main_pid = u->exec_main_pid = pid;
+                u->exec_main_pid = pid;
+                unit_set_pid(u, &u->main_pid, pid);
                 u->exit_timestamp = u->exit_timestamp_monotonic = 0;
                 u->exit_code = u->exit_status = 0;
                 u->main_pid_external = false;
@@ -522,7 +597,7 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
                 if (phase == PHASE_START && u->service_kind == SERVICE_DBUS)
                         (void) bus_unit_watch_name(u);
         } else {
-                u->control_pid = pid;
+                unit_set_pid(u, &u->control_pid, pid);
                 u->control_starttime = pid_starttime(pid);
         }
 
@@ -574,13 +649,17 @@ static int unit_exec_ready_handler(sd_event_source *s _unused_, int fd, uint32_t
                         u->exec_handoff = marker != 0;
                 }
                 u->exec_source = sd_event_source_disable_unref(u->exec_source);
-                if (u->exec_handoff)
+                if (u->exec_handoff) {
+                        u->exec_fd = safe_close(u->exec_fd);
                         unit_exec_ready(u, u->running_pid);
+                }
                 return 0;
         }
 
         u->exec_source = sd_event_source_disable_unref(u->exec_source);
-        if (!(revents & EPOLLIN))
+        if (!(revents & EPOLLIN)) {
+                u->exec_fd = safe_close(u->exec_fd);
                 unit_exec_ready(u, u->running_pid);
+        }
         return 0;
 }

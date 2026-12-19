@@ -112,6 +112,10 @@ Unit* unit_free(Unit *u) {
         if (!u)
                 return NULL;
 
+        if (u->name)
+                hashmap_remove_value(u->manager->units_by_name, u->name, u);
+        hashmap_remove_value(u->manager->units_by_pid, PID_TO_PTR(u->main_pid), u);
+        hashmap_remove_value(u->manager->units_by_pid, PID_TO_PTR(u->control_pid), u);
         free(u->name);
         free(u->bus_path);
         sd_bus_track_unref(u->refs);
@@ -141,6 +145,8 @@ Unit* unit_free(Unit *u) {
         strv_free(u->exec_search_path);
         free(u->user);
         free(u->group);
+        strv_free(u->supplementary_groups);
+        rlimit_free_all(u->limits);
         free(u->bus_name);
         free(u->standard_input);
         free(u->standard_output);
@@ -165,6 +171,7 @@ Unit* unit_free(Unit *u) {
         sd_event_source_disable_unref(u->main_child_source);
         safe_close(u->main_exec_fd);
         sd_event_source_disable_unref(u->timeout_source);
+        sd_event_source_disable_unref(u->supervision_source);
         sd_event_source_disable_unref(u->exec_source);
         sd_event_source_disable_unref(u->poll_source);
         sd_event_source_disable_unref(u->socket_retry_source);
@@ -188,7 +195,7 @@ Unit* unit_free(Unit *u) {
         return mfree(u);
 }
 
-Unit* unit_new(Manager *m, const char *name) {
+static Unit* unit_alloc(Manager *m, const char *name) {
         Unit *u;
 
         u = new0(Unit, 1);
@@ -211,6 +218,10 @@ Unit* unit_new(Manager *m, const char *name) {
                 .cache_directory_mode = 0755,
                 .logs_directory_mode = 0755,
                 .kill_signal = SIGTERM,
+                .watchdog_signal = SIGABRT,
+                .runtime_max_usec = USEC_INFINITY,
+                .job_timeout_usec = USEC_INFINITY,
+                .restart_max_delay_usec = USEC_INFINITY,
                 .reload_signal = SIGHUP,
                 .final_kill_signal = SIGKILL,
                 .send_sigkill = true,
@@ -225,6 +236,8 @@ Unit* unit_new(Manager *m, const char *name) {
                 .exec_fd = -EBADF,
                 .main_exec_fd = -EBADF,
                 .path_inotify_fd = -EBADF,
+                .file_creation_mask = m->default_umask,
+                .nice_level = INT_MAX,
                 .runtime_directory_mode = 0755,
                 .connection_fd = -EBADF,
                 .stdin_fd = -EBADF,
@@ -239,6 +252,15 @@ Unit* unit_new(Manager *m, const char *name) {
         if (!u->name || !u->bus_path || !u->substate || !u->result)
                 return unit_free(u);
 
+        return u;
+}
+
+Unit* unit_new(Manager *m, const char *name) {
+        Unit *u = unit_alloc(m, name);
+        if (!u)
+                return NULL;
+        if (hashmap_ensure_put(&m->units_by_name, &string_hash_ops, u->name, u) < 0)
+                return unit_free(u);
         u->next = m->units;
         m->units = u;
         return u;
@@ -263,6 +285,12 @@ void unit_reset_config(Unit *u) {
         u->exec_search_path = strv_free(u->exec_search_path);
         u->user = mfree(u->user);
         u->group = mfree(u->group);
+        u->supplementary_groups = strv_free(u->supplementary_groups);
+        u->file_creation_mask = u->manager->default_umask;
+        u->nice_level = INT_MAX;
+        rlimit_free_all(u->limits);
+        zero(u->limits);
+        zero(u->soft_limit_set);
         u->bus_name = mfree(u->bus_name);
         u->standard_input = mfree(u->standard_input);
         u->standard_output = mfree(u->standard_output);
@@ -311,6 +339,10 @@ void unit_reset_config(Unit *u) {
         u->timeout_start_usec = 90 * USEC_PER_SEC;
         u->timeout_stop_usec = 90 * USEC_PER_SEC;
         u->restart_usec = 100 * USEC_PER_MSEC;
+        u->restart_steps = 0;
+        u->restart_max_delay_usec = u->runtime_max_usec = u->job_timeout_usec = USEC_INFINITY;
+        u->watchdog_usec = 0;
+        u->watchdog_signal = SIGABRT;
         u->restart_interval_usec = 10 * USEC_PER_SEC;
         u->restart_burst = 5;
         u->working_directory_missing_ok = false;
@@ -405,7 +437,7 @@ int unit_validate_settings(Unit *u) {
                 return unit_set_bad_setting(u, "Invalid restart policy for oneshot");
         if (u->type == UNIT_SERVICE && !u->commands[PHASE_START])
                 return unit_set_bad_setting(u, "Service has no ExecStart= setting");
-        if (u->type == UNIT_SERVICE && u->service_kind == SERVICE_NOTIFY &&
+        if (u->type == UNIT_SERVICE && (u->service_kind == SERVICE_NOTIFY || u->watchdog_usec > 0) &&
             u->notify_access == NOTIFY_NONE)
                 u->notify_access = NOTIFY_MAIN;
         if (u->type == UNIT_SERVICE && u->service_kind == SERVICE_DBUS && !u->bus_name)
@@ -1294,13 +1326,12 @@ int manager_install_unit_files(
                                 r = -EINVAL;
                                 goto fail;
                         }
-                        u = unit_new(m, base);
+                        /* Install metadata must not shadow a live unit of the same name. */
+                        u = unit_alloc(m, base);
                         if (!u) {
                                 r = -ENOMEM;
                                 goto fail;
                         }
-                        /* Install metadata must not shadow a live unit of the same name. */
-                        m->units = u->next;
                         r = unit_load_path(u, *file);
                         if (r >= 0)
                                 r = enable_one_unit(m, u, config, force, &visited, &install_info, &changes, &n);

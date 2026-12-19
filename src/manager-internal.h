@@ -15,6 +15,8 @@ void unit_release_directories(Unit *u);
 int unit_child_handler(sd_event_source *s, const siginfo_t *si, void *userdata);
 int unit_kill_group(Unit *u, int sig, Set *except);
 int unit_kill_context(Unit *u, KillOperation k);
+void unit_set_pid(Unit *u, pid_t *slot, pid_t pid);
+void unit_update_supervision(Unit *u);
 int unit_arm_timeout(Unit *u, usec_t timeout);
 int unit_begin_phase(Unit *u, CommandPhase phase);
 int unit_restart_handler(sd_event_source *s _unused_, uint64_t usec _unused_, void *userdata);

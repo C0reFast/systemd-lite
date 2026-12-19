@@ -199,6 +199,20 @@ int manager_run_daemon(Manager *m) {
         if (flock(lock_fd, LOCK_EX|LOCK_NB) < 0)
                 return log_error_errno(errno, "Another manager already runs for %s: %m", m->runtime_root);
 
+        /* Each outstanding exec may need both a child watcher and a handshake pipe.
+         * Reserve room in the manager only, keeping the container hard limit intact. */
+        if (getrlimit(RLIMIT_NOFILE, &m->inherited_nofile) >= 0) {
+                struct rlimit limit = m->inherited_nofile;
+
+                limit.rlim_cur = MIN(limit.rlim_max, (rlim_t) 8192);
+                if (limit.rlim_cur > m->inherited_nofile.rlim_cur) {
+                        if (setrlimit(RLIMIT_NOFILE, &limit) < 0)
+                                log_warning_errno(errno, "Cannot raise manager file descriptor limit: %m");
+                        else
+                                m->raised_nofile = true;
+                }
+        }
+
         /* Obtain real exit status for daemonized descendants in non-PID1 mode. */
         if (getpid() != 1 && prctl(PR_SET_CHILD_SUBREAPER, 1) < 0)
                 log_warning_errno(errno, "Cannot adopt daemonized descendants: %m");

@@ -792,9 +792,9 @@ static int method_get_job(sd_bus_message *message, void *userdata, sd_bus_error 
         r = sd_bus_message_read(message, "u", &id);
         if (r < 0)
                 return r;
-        for (Job *j = m->jobs; j; j = j->next)
-                if (j->id == id && !j->finished)
-                        return sd_bus_reply_method_return(message, "o", j->path);
+        Job *j = hashmap_get(m->jobs_by_id, UINT32_TO_PTR(id));
+        if (j && !j->finished)
+                return sd_bus_reply_method_return(message, "o", j->path);
         return sd_bus_error_setf(error, BUS_ERROR_NO_SUCH_JOB, "Job %u not found.", id);
 }
 
@@ -845,12 +845,12 @@ static int method_cancel_job(sd_bus_message *message, void *userdata, sd_bus_err
         r = sd_bus_message_read(message, "u", &id);
         if (r < 0)
                 return r;
-        for (Job *j = m->jobs; j; j = j->next)
-                if (j->id == id && !j->finished) {
-                        if (job_is_waiting(j))
-                                manager_finish_job(m, j->unit, "canceled");
-                        return sd_bus_reply_method_return(message, NULL);
-                }
+        Job *j = hashmap_get(m->jobs_by_id, UINT32_TO_PTR(id));
+        if (j && !j->finished) {
+                if (job_is_waiting(j))
+                        manager_finish_job(m, j->unit, "canceled");
+                return sd_bus_reply_method_return(message, NULL);
+        }
         return sd_bus_error_setf(error, BUS_ERROR_NO_SUCH_JOB, "Job %u not found.", id);
 }
 
@@ -1034,12 +1034,8 @@ int job_find(
                 return 0;
         if (safe_atou32(p, &id) < 0)
                 return 0;
-        for (Job *j = m->jobs; j; j = j->next)
-                if (j->id == id) {
-                        *found = j;
-                        return 1;
-                }
-        return 0;
+        *found = hashmap_get(m->jobs_by_id, UINT32_TO_PTR(id));
+        return *found != NULL;
 }
 
 static int job_prop_id(
