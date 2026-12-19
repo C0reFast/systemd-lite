@@ -3,21 +3,26 @@ set -Eeuo pipefail
 source "$(dirname "$0")/load-test.bash"
 trap 'echo "failure at $LINENO: $BASH_COMMAND" >&2' ERR
 cat >"$root/watch.py" <<'PY'
-import os, socket, time
+import os, socket, sys, time
 assert int(os.environ['WATCHDOG_PID']) == os.getpid()
 assert int(os.environ['WATCHDOG_USEC']) == 800000
 s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
 s.connect(os.environ['NOTIFY_SOCKET'])
 s.send(b'READY=1')
-while not os.path.exists('/tmp/stall'):
+# Only the first recovery attempt should miss its heartbeat.
+recover = 'recover' in sys.argv
+if recover and not os.path.exists('/tmp/attempted'):
+    open('/tmp/attempted', 'w').close()
+    time.sleep(60)
+while recover or not os.path.exists('/tmp/stall'):
     s.send(b'WATCHDOG=1')
     time.sleep(.1)
 time.sleep(60)
 PY
 printf '%s\n' '[Service]' Type=notify WatchdogSec=800ms TimeoutStartSec=4s LimitCORE=0 \
     "ExecStart=/usr/bin/python3 $root/watch.py" >watch.service
-printf '%s\n' '[Service]' WatchdogSec=400ms Restart=on-watchdog RestartSec=100ms LimitCORE=0 \
-    'ExecStart=/bin/sleep 60' >recover.service
+printf '%s\n' '[Service]' Type=notify WatchdogSec=800ms Restart=on-watchdog RestartSec=100ms LimitCORE=0 \
+    "ExecStart=/usr/bin/python3 $root/watch.py recover" >recover.service
 printf '%s\n' '[Service]' RuntimeMaxSec=400ms 'ExecStart=/bin/sleep 60' >short.service
 printf '%s\n' '[Service]' Restart=on-failure RestartSec=200ms RestartSteps=2 RestartMaxDelaySec=800ms \
     ExecStart=/bin/false >retry.service
@@ -39,7 +44,14 @@ for _ in {1..80}; do
     sleep .05
 done
 [[ $(prop watch Result) == watchdog && $(prop watch ExecMainStatus) == 6 ]]
-[[ $(prop recover NRestarts) -ge 1 ]]
+for _ in {1..80}; do
+    [[ $(prop recover NRestarts) == 1 ]] && sc is-active --quiet recover && break
+    sleep .05
+done
+sc is-active --quiet recover
+sleep 1.2
+sc is-active --quiet recover
+[[ $(prop recover NRestarts) == 1 ]]
 [[ $(prop short Result) == timeout ]]
 [[ $(prop retry RestartSteps) == 2 ]]
 [[ $(prop retry NRestarts) -ge 2 ]]
