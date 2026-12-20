@@ -582,8 +582,12 @@ static int on_api_disconnected(
         /* The broker went away (restart, reload): drop the dead connection
          * and keep trying; watch_bind alone only covers the initial connect. */
         log_info("Lost connection to the message bus; reconnecting.");
-        for (Unit *u = c->manager->units; u; u = u->next)
+        for (Unit *u = c->manager->units; u; u = u->next) {
                 bus_unit_unwatch_name(u);
+                /* Unique names and their tracks belong to this bus instance.
+                 * Direct peers use independent UnitRef records. */
+                u->refs = sd_bus_track_unref(u->refs);
+        }
         c->api_bus = sd_bus_close_unref(c->api_bus);
         c->subscribed = sd_bus_track_unref(c->subscribed);
         return bus_api_arm_reconnect(c);

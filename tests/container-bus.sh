@@ -47,6 +47,33 @@ printf '%s\n' \
     '[Service]' 'Type=oneshot' 'RemainAfterExit=yes' 'ExecStart=/bin/true' \
     '[Install]' 'WantedBy=multi-user.target' \
     >/etc/systemd/system/container-install-demo.service
+# M60: private control must survive broker loss and the public name must return.
+printf '%s\n' '[Service]' 'ExecStart=/bin/sleep 180' >/etc/systemd/system/survivor.service
+sc start survivor
+survivor=$(sc show survivor -p MainPID --value)
+check_ref() {
+    timeout 8 python3 - <<'PYTHON'
+import dbus
+bus = dbus.SystemBus()
+manager = dbus.Interface(bus.get_object('org.freedesktop.systemd1', '/org/freedesktop/systemd1'),
+                         'org.freedesktop.systemd1.Manager')
+manager.RefUnit('survivor.service')
+manager.UnrefUnit('survivor.service')
+PYTHON
+}
+check_ref
+for attempt in 1 2; do
+    broker=$(sc show dbus.service -p MainPID --value)
+    [[ $broker -gt 1 ]]
+    kill -KILL "$broker"
+    wait_for '[[ $(sc show dbus.service -p MainPID --value) != "$broker" ]]'
+    [[ $(sc show survivor -p MainPID --value) == "$survivor" ]]
+    sc start dbus.service
+    wait_for 'timeout 3 busctl --system get-property org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager Version'
+    check_ref
+done
+sc stop survivor
+
 sc enable container-install-demo.service
 test -L /etc/systemd/system/multi-user.target.wants/container-install-demo.service
 test "$(sc is-enabled container-install-demo.service || true)" = enabled
