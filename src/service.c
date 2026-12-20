@@ -34,7 +34,9 @@ static usec_t watchdog_deadline(Unit *u) {
 }
 
 static usec_t runtime_deadline(Unit *u) {
-        return u->runtime_max_usec > 0 ? usec_add(u->active_enter.monotonic, u->runtime_max_usec) : USEC_INFINITY;
+        if (u->runtime_max_usec == 0 || u->runtime_max_usec == USEC_INFINITY)
+                return USEC_INFINITY;
+        return MAX(usec_add(u->active_enter.monotonic, u->runtime_max_usec), u->runtime_extension);
 }
 
 static int supervision_elapsed(sd_event_source *s _unused_, uint64_t usec _unused_, void *userdata) {
@@ -860,30 +862,11 @@ void unit_child_exited(Unit *u, pid_t pid, int code, int status) {
 }
 
 void unit_exec_ready(Unit *u, pid_t pid) {
-        CommandPhase phase = u->running_phase;
-        usec_t timeout;
-
-        if (pid != u->running_pid)
-                return;
-        /* READY=1 is dispatched at a higher priority than this exec-HUP
-         * source, so a notify service may already be running (or dead) by
-         * the time we get here. Re-arming the start timeout then would
-         * SIGKILL a healthy daemon TimeoutStartSec after a successful
-         * start (distro journald/dbus-broker cold boot). */
-        if (u->phase == PHASE_IDLE || (u->phase == PHASE_STOPPING && !IN_SET(phase, PHASE_STOP, PHASE_STOP_POST)))
-                return;
-
-        if (phase == PHASE_START && u->service_kind == SERVICE_EXEC) {
-                if (u->phase != PHASE_MAIN)
-                        return;
+        /* unit_spawn_next() already armed the phase timeout. A higher priority
+         * notification may have extended it or completed the phase before EOF. */
+        if (pid == u->running_pid && u->running_phase == PHASE_START &&
+            u->phase == PHASE_MAIN && u->service_kind == SERVICE_EXEC)
                 unit_start_post_or_running(u);
-                return;
-        }
-        /* notify/forking/oneshot wait for READY=1 or process exit; control
-         * commands simply run to completion. */
-        timeout = IN_SET(phase, PHASE_STOP, PHASE_STOP_POST) ? u->timeout_stop_usec : u->timeout_start_usec;
-        if (timeout > 0 && timeout != USEC_INFINITY)
-                (void) unit_arm_timeout(u, timeout);
 }
 
 /* A handoff is limited to a live process in this service's private group.
@@ -924,12 +907,23 @@ void unit_notify(Unit *u, const char *key, const char *value) {
         } else if (streq(key, "EXTEND_TIMEOUT_USEC")) {
                 usec_t extension, timestamp = now(CLOCK_MONOTONIC);
 
-                if (u->timeout_source && u->phase != PHASE_AUTO_RESTART && u->deadline > timestamp &&
-                    safe_atou64(value, &extension) >= 0 && extension > 0 &&
-                    usec_add(timestamp, extension) > u->deadline &&
-                    usec_add(timestamp, extension) < USEC_INFINITY &&
-                    sd_event_source_set_time(u->timeout_source, timestamp + extension) >= 0) {
-                        u->deadline = timestamp + extension;
+                if (safe_atou64(value, &extension) < 0 || extension == 0)
+                        return;
+
+                usec_t until = usec_add(timestamp, extension);
+                if (until == USEC_INFINITY)
+                        return;
+
+                if (u->timeout_source && u->phase != PHASE_AUTO_RESTART &&
+                    u->deadline > timestamp && until > u->deadline &&
+                    sd_event_source_set_time(u->timeout_source, until) >= 0) {
+                        u->deadline = until;
+                        (void) unit_save_state(u);
+                }
+                if (IN_SET(u->active_state, UNIT_ACTIVE, UNIT_RELOADING) && u->main_pid > 0 &&
+                    runtime_deadline(u) > timestamp && until > runtime_deadline(u)) {
+                        u->runtime_extension = until;
+                        unit_update_supervision(u);
                         (void) unit_save_state(u);
                 }
         } else if (streq(key, "READY") && streq_ptr(value, "1")) {

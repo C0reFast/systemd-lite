@@ -496,6 +496,7 @@ int unit_start_now(Unit *u) {
                 u->reload_begin = 0;
                 u->reload_requested = false;
                 u->status_text = mfree(u->status_text);
+                u->runtime_extension = 0;
                 u->watchdog_timestamp = (dual_timestamp) {};
                 u->notified_stop = false;
                 u->natural_stop = false;
@@ -950,10 +951,19 @@ int manager_reload(Manager *m) {
                                 timer_consume_elapsed(u);
                         previous = TAKE_PTR(u->timers);
                 }
+                usec_t old_watchdog = u->watchdog_usec, old_runtime = u->runtime_max_usec;
                 u->load_state = UNIT_STUB;
                 r = unit_load(u);
-                if (r >= 0)
+                if (r >= 0) {
+                        /* Unchanged reloads must not grant extra time to a stalled daemon. */
+                        if (u->watchdog_usec != old_watchdog)
+                                u->watchdog_timestamp = (dual_timestamp) {};
+                        if (u->runtime_max_usec != old_runtime && u->runtime_extension > 0) {
+                                u->runtime_extension = 0;
+                                (void) unit_save_state(u);
+                        }
                         unit_update_supervision(u);
+                }
                 for (TimerSpec *old = previous; old; old = old->next)
                         if (old->disabled)
                                 for (TimerSpec *t = u->timers; t; t = t->next)

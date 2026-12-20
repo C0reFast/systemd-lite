@@ -78,6 +78,7 @@ int unit_save_state(Unit *u) {
         if (asprintf(&content,
                      "boot=%s\nformat=1\ninvocation=%s\nactive=%s\nsub=%s\nresult=%s\nmain_pid=" PID_FMT "\n"
                      "exec_pid=" PID_FMT "\nmain_starttime=%" PRIu64 "\ndeadline=%" PRIu64 "\n"
+                     "runtime_extension=%" PRIu64 "\nruntime_limit=%" PRIu64 "\n"
                      "control_pid=" PID_FMT "\ncontrol_starttime=%" PRIu64 "\n"
                      "start_ts=%" PRIu64 "\nexit_ts=%" PRIu64 "\n"
                      "active_ts=%" PRIu64 "\ninactive_ts=%" PRIu64 "\n"
@@ -95,6 +96,7 @@ int unit_save_state(Unit *u) {
                      u->result ?: "success",
                      u->main_pid, u->exec_main_pid,
                      u->main_pid > 0 ? u->main_pid_starttime : 0, u->deadline,
+                     u->runtime_extension, u->runtime_max_usec,
                      u->control_pid, u->control_starttime,
                      u->start_timestamp, u->exit_timestamp,
                      u->active_enter.realtime, u->inactive_enter.realtime,
@@ -262,6 +264,7 @@ static int external_pid_exited(Unit *u) {
  * state across a manager restart within the same boot. */
 static void unit_deserialize_state(Unit *u, const char *content) {
         pid_t saved_pid = 0;
+        usec_t limit = 0, extension = 0;
         sd_id128_t boot;
 
         /* First pass: the starttime must be known before the pid can be
@@ -293,11 +296,17 @@ static void unit_deserialize_state(Unit *u, const char *content) {
                         (void) safe_atou64(eq, &u->control_starttime);
                 else if (streq(line, "deadline"))
                         (void) safe_atou64(eq, &u->deadline);
+                else if (streq(line, "runtime_extension"))
+                        (void) safe_atou64(eq, &extension);
+                else if (streq(line, "runtime_limit"))
+                        (void) safe_atou64(eq, &limit);
                 else if (streq(line, "exec_pid"))
                         (void) parse_pid(eq, &u->exec_main_pid);
                 else if (streq(line, "main_pid"))
                         (void) parse_pid(eq, &saved_pid);
         }
+        if (limit == u->runtime_max_usec && extension != USEC_INFINITY)
+                u->runtime_extension = extension;
         for (const char *p = content;;) {
                 _cleanup_free_ char *line = NULL;
                 char *eq;
@@ -552,7 +561,7 @@ int manager_coldplug(Manager *m) {
                                         (void) free_and_strdup(&u->substate, "running");
                                 }
                         } else if (u->active_state == UNIT_ACTIVE && u->remain_after_exit &&
-                                   u->service_kind == SERVICE_ONESHOT && streq_ptr(u->substate, "exited"))
+                                   streq_ptr(u->substate, "exited") && streq_ptr(u->result, "success"))
                                 break; /* Completed on this boot, no process to reattach. */
                         else if (!IN_SET(u->active_state, UNIT_INACTIVE, UNIT_FAILED)) {
                                 u->active_state = UNIT_INACTIVE;

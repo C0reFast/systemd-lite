@@ -296,6 +296,7 @@ struct Unit {
         usec_t restart_usec, restart_max_delay_usec;
         unsigned restart_steps;
         usec_t job_timeout_usec, runtime_max_usec, watchdog_usec;
+        usec_t runtime_extension;
         int watchdog_signal;
         dual_timestamp watchdog_timestamp;
         sd_event_source *supervision_source;
