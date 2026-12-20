@@ -16,12 +16,12 @@ systemd 进程管理子集；它不是完整的 systemd 替代品。
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS
-tar -xzf systemd-lite-v0.5.1-linux-arm64.tar.gz
-./systemd-lite-v0.5.1-linux-arm64/systemd-lite --version
-docker load -i systemd-lite-v0.5.1-linux-arm64-debian13.docker.tar.gz
+tar -xzf systemd-lite-v0.5.2-linux-arm64.tar.gz
+./systemd-lite-v0.5.2-linux-arm64/systemd-lite --version
+docker load -i systemd-lite-v0.5.2-linux-arm64-debian13.docker.tar.gz
 ```
 
-加载后的镜像名为 `systemd-lite:v0.5.1-debian13-arm64`。如需在同一容器运行七项应用，
+加载后的镜像名为 `systemd-lite:v0.5.2-debian13-arm64`。如需在同一容器运行七项应用，
 可将解压出的程序放到源码树的 `build/src/systemd-lite`，再按 [示例说明](examples/README.md) 构建。
 
 ## 构建
@@ -306,6 +306,7 @@ RestartMaxDelaySec=8s
 - `m53-upgrade` 验证快照兼容性，可传入旧版本程序进行跨版本接管测试。
 - `m54-fds` 验证管理器在较低的文件描述符软限额下能够批量启动服务，并保持服务原有限额。
 - `m55-pressure` 至 `m61-diagnostics` 覆盖文件描述符耗尽、通知延期、心跳重载、服务恢复、快照重试及启动诊断。总线引用重连在 `container-bus.sh` 中验证。
+- `m71-lifecycle` 覆盖重载中断、停止信号、钩子进程清理与失败重试恢复。
 - `m63-assert` 至 `m69-resources` 覆盖断言依赖、离线退出、停止期限、主动重载、定时器恢复、路径监听及控制进程清理。
 - CI 用 v0.3.0、v0.4.0 和 v0.5.0 实际生成的快照验证升级。详细行为见[兼容性契约](docs/COMPATIBILITY.md)。
 - `m42-batch` 单独运行。8 个客户端默认启动 256 个实例，强制终止其中 16 个，验证自动恢复、重载和停止，打印启停、重载、查询耗时和常驻内存。设置 `SL_BATCH_WORKERS` 可选择 128、256、512 或 1024，容器需允许相应的进程数。

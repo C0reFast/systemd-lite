@@ -105,6 +105,27 @@ static bool unit_in_stop_command(Unit *u) {
         return u->running_phase == PHASE_STOP && streq_ptr(u->substate, "stop");
 }
 
+static void unit_clean_control_group(Unit *u, pid_t pid) {
+        if (u->same_pgrp || !IN_SET(u->kill_mode, KILL_CONTROL_GROUP, KILL_MIXED))
+                return;
+
+        if (u->kill_mode == KILL_CONTROL_GROUP)
+                (void) kill(-pid, u->kill_signal);
+        if (u->send_sigkill)
+                (void) kill(-pid, u->final_kill_signal);
+}
+
+static void unit_stop_after_reload(Unit *u) {
+        u->reload_requested = false;
+        if (u->commands[PHASE_STOP]) {
+                if (unit_begin_phase(u, PHASE_STOP) >= 0)
+                        return;
+                unit_set_result(u, "resources");
+        }
+        unit_enter_stop_signal(u, u->restart_after_stop ? KILL_RESTART : KILL_TERMINATE,
+                               streq_ptr(u->result, "success"));
+}
+
 static int unit_timeout_handler(sd_event_source *s _unused_, uint64_t usec _unused_, void *userdata) {
         Unit *u = ASSERT_PTR(userdata);
         pid_t pid = u->control_pid > 0 ? u->control_pid : u->main_pid;
@@ -131,6 +152,27 @@ static int unit_timeout_handler(sd_event_source *s _unused_, uint64_t usec _unus
         }
         if (!streq_ptr(u->result, "watchdog"))
                 unit_set_result(u, "timeout");
+        /* Cancel only the reload helper. ExecStop still needs the live main process. */
+        if (stopping && u->running_phase == PHASE_RELOAD && u->control_pid > 0 &&
+            streq_ptr(u->substate, "stop")) {
+                bool escalated = streq_ptr(u->reload_result, "timeout");
+
+                u->reload_result = "timeout";
+                if (!escalated && u->send_sigkill &&
+                    kill_and_sigcont(u->control_pid, u->final_kill_signal) >= 0 &&
+                    unit_arm_timeout(u, u->timeout_stop_usec) >= 0)
+                        return 0;
+
+                /* Leave the helper to the catch-all reaper, retaining the main watcher. */
+                unit_clean_control_group(u, u->control_pid);
+                u->child_source = sd_event_source_disable_unref(u->child_source);
+                u->exec_source = sd_event_source_disable_unref(u->exec_source);
+                u->exec_fd = safe_close(u->exec_fd);
+                unit_set_pid(u, &u->control_pid, 0);
+                u->running_pid = 0;
+                unit_stop_after_reload(u);
+                return 0;
+        }
         /* ExecStop has its own deadline. Only the subsequent signal phase
          * may skip escalation when SendSIGKILL=no. */
         if (unit_in_stop_command(u)) {
@@ -498,6 +540,18 @@ void unit_stop_after_exit(Unit *u) {
         unit_stop_settle(u, streq_ptr(u->result, "success"));
 }
 
+void unit_abort_notify_reload(Unit *u) {
+        if (!u->reload_requested || u->reload_begin == 0)
+                return;
+
+        /* Main process exit cannot substitute for the READY=1 acknowledgement. */
+        u->reload_requested = false;
+        u->reload_begin = 0;
+        u->reload_result = "protocol";
+        if (u->job && u->job->kind == JOB_RELOAD)
+                manager_finish_job(u->manager, u, "failed");
+}
+
 void unit_finish_reload(Unit *u, const char *result) {
         u->timeout_source = sd_event_source_disable_unref(u->timeout_source);
         u->reload_begin = 0;
@@ -701,17 +755,10 @@ void unit_child_exited(Unit *u, pid_t pid, int code, int status) {
         }
         *exec_fd = safe_close(*exec_fd);
 
-        /* Control hooks have their own session. Clean up background processes
-         * from startup preparation and canceled or timed-out reloads. */
-        if (!main && (phase == PHASE_START_PRE ||
-                      (phase == PHASE_RELOAD && (u->stop_requested || streq_ptr(u->reload_result, "timeout")))) &&
-            !u->same_pgrp &&
-            IN_SET(u->kill_mode, KILL_CONTROL_GROUP, KILL_MIXED)) {
-                if (u->kill_mode == KILL_CONTROL_GROUP)
-                        (void) kill(-pid, u->kill_signal);
-                if (u->send_sigkill)
-                        (void) kill(-pid, u->final_kill_signal);
-        }
+        /* Each control hook owns a separate session. Sweep its group before
+         * losing the leader PID, even when the hook itself succeeded. */
+        if (!main && phase != PHASE_START)
+                unit_clean_control_group(u, pid);
 
         /* Entering running or starting a hook releases running_command.
          * Match by PID so a replacement configuration gets no stale exit. */
@@ -752,7 +799,9 @@ void unit_child_exited(Unit *u, pid_t pid, int code, int status) {
                             exit_status_to_string(status, EXIT_STATUS_SYSTEMD) ?: "UNKNOWN", status);
         if (ignore_failure)
                 success = true;
-        if (STRPTR_IN_SET(u->result, "timeout", "watchdog") && phase != PHASE_STOP_POST)
+        /* A previous timeout must not truncate a successful ExecStop chain. */
+        if (STRPTR_IN_SET(u->result, "timeout", "watchdog") && phase != PHASE_STOP_POST &&
+            (main || !unit_in_stop_command(u)))
                 success = false;
         if (phase == PHASE_RELOAD) {
                 if (streq_ptr(u->reload_result, "timeout"))
@@ -780,6 +829,8 @@ void unit_child_exited(Unit *u, pid_t pid, int code, int status) {
                 unit_set_pid(u, &u->control_pid, 0);
         if (pid == u->running_pid)
                 u->running_pid = 0;
+        if (main)
+                unit_abort_notify_reload(u);
         if (main_during_control || wait_for_main)
                 return;
 
@@ -791,14 +842,7 @@ void unit_child_exited(Unit *u, pid_t pid, int code, int status) {
                         return;
                 }
                 if (phase == PHASE_RELOAD) {
-                        u->reload_requested = false;
-                        if (u->commands[PHASE_STOP]) {
-                                if (unit_begin_phase(u, PHASE_STOP) >= 0)
-                                        return;
-                                unit_set_result(u, "resources");
-                        }
-                        unit_enter_stop_signal(u, u->restart_after_stop ? KILL_RESTART : KILL_TERMINATE,
-                                               streq_ptr(u->result, "success"));
+                        unit_stop_after_reload(u);
                         return;
                 }
                 /* A start control command died during the stop: the

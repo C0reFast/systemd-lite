@@ -26,6 +26,7 @@ void unit_stop_settle(Unit *u, bool success);
 void unit_enter_stop_signal(Unit *u, KillOperation k, bool success);
 void unit_enter_dead(Unit *u, bool success);
 void unit_stop_after_exit(Unit *u);
+void unit_abort_notify_reload(Unit *u);
 void unit_finish_reload(Unit *u, const char *result);
 int unit_watch_external_pid(Unit *u);
 void unit_adopt_daemon(Unit *u, pid_t pid);

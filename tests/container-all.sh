@@ -22,7 +22,7 @@ blackbox=(m1-cli m1-specifiers m1-daemon m1-service m2-dbus m3-activation
           m9-transient m10-kill m11-restart m12-jobs-credentials m13-lifecycle m14-review m15-boundaries
           m16-stress m17-concurrency m18-semantics m19-features m21-transactions m22-adoption m23-notify m24-restore m25-conditions m26-directories m27-hooks m28-transient m29-management m30-limits
           m32-reliability m36-config m39-trigger m43-journal m44-expansion m45-symlinks m46-slices m47-recovery m48-notify m49-execution m50-supervision m51-index m53-upgrade m54-fds m61-diagnostics m59-snapshot m56-extend m57-watchdog m58-exited m55-pressure
-          m63-assert m64-offline m65-deadline m66-reloading m67-consumed m68-boot m69-resources)
+          m63-assert m64-offline m65-deadline m66-reloading m67-consumed m68-boot m69-resources m71-lifecycle)
 
 report_failure() {
     local image=$1 name=$2 detail=${3:-}

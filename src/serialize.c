@@ -80,7 +80,7 @@ static int unit_write_state(Unit *u) {
                 return -ENOMEM;
         sd_id128_t boot;
         if (asprintf(&content,
-                     "boot=%s\nformat=1\ninvocation=%s\nactive=%s\nsub=%s\nresult=%s\nmain_pid=" PID_FMT "\n"
+                     "boot=%s\nformat=1\nstop_requested=%i\ninvocation=%s\nactive=%s\nsub=%s\nresult=%s\nmain_pid=" PID_FMT "\n"
                      "exec_pid=" PID_FMT "\nmain_starttime=%" PRIu64 "\ndeadline=%" PRIu64 "\n"
                      "runtime_extension=%" PRIu64 "\nruntime_limit=%" PRIu64 "\n"
                      "control_pid=" PID_FMT "\ncontrol_starttime=%" PRIu64 "\n"
@@ -94,7 +94,7 @@ static int unit_write_state(Unit *u) {
                      "changed=%" PRIu64 "\nchanged_mono=%" PRIu64 "\n%s\n"
                      "%s\nstart_window=%" PRIu64 "\nstarts=%u\nn_restarts=%u\nstatus=%s\n",
                      sd_id128_get_boot(&boot) >= 0 ? SD_ID128_TO_STRING(boot) : "",
-                     SD_ID128_TO_STRING(u->invocation_id),
+                     u->stop_requested, SD_ID128_TO_STRING(u->invocation_id),
                      unit_active_state_to_string(u->active_state),
                      u->substate ?: "dead",
                      u->result ?: "success",
@@ -276,6 +276,7 @@ static int external_pid_exited(Unit *u) {
         unit_set_pid(u, &u->main_pid, 0);
         u->main_pid_starttime = 0;
         u->main_pid_external = false;
+        unit_abort_notify_reload(u);
         /* A concurrent control command owns its timeout and finishes the phase. */
         if (u->control_pid > 0)
                 return 0;
@@ -296,6 +297,8 @@ static int external_pid_exited(Unit *u) {
 /* A completed oneshot has no PID to validate. Only trust its active
  * state across a manager restart within the same boot. */
 static void unit_deserialize_state(Unit *u, const char *content) {
+        /* Older snapshots cannot distinguish an explicit stop from failure cleanup. */
+        bool stop_requested = true;
         pid_t saved_pid = 0;
         usec_t limit = 0, extension = 0;
         sd_id128_t boot;
@@ -323,6 +326,8 @@ static void unit_deserialize_state(Unit *u, const char *content) {
                         (void) safe_atou64(eq, &u->main_pid_starttime);
                 else if (streq(line, "control_pid"))
                         (void) parse_pid(eq, &u->control_pid);
+                else if (streq(line, "stop_requested"))
+                        stop_requested = !streq(eq, "0");
                 else if (streq(line, "invocation"))
                         (void) sd_id128_from_string(eq, &u->invocation_id);
                 else if (streq(line, "control_starttime"))
@@ -430,6 +435,9 @@ static void unit_deserialize_state(Unit *u, const char *content) {
                 else if (streq(line, "status") && !isempty(eq))
                         (void) free_and_strdup(&u->status_text, eq);
         }
+
+        if (u->active_state == UNIT_DEACTIVATING)
+                u->stop_requested = stop_requested;
 
         /* Pre-0.5.1 timers have no per-rule record. An elapsed timer exhausted
          * its one-shot rules even if a busy target suppressed the trigger. */
@@ -607,7 +615,6 @@ int manager_coldplug(Manager *m) {
                         if (u->control_pid > 0)
                                 unit_set_pid(u, &u->control_pid, u->control_pid);
                         if (u->active_state == UNIT_DEACTIVATING) {
-                                u->stop_requested = true;
                                 u->phase = PHASE_STOPPING;
                                 u->running_phase = post ? PHASE_STOP_POST : PHASE_STOP;
                                 if (u->control_pid > 0) {

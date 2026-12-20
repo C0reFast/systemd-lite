@@ -541,8 +541,11 @@ int unit_stop_now(Unit *u) {
                 u->reload_begin = 0;
                 u->reload_requested = false;
         }
-        if (u->phase == PHASE_STOPPING)
+        if (u->phase == PHASE_STOPPING) {
+                /* An explicit stop may supersede cleanup for a failed start. */
+                (void) unit_save_state(u);
                 return 0;
+        }
         if (u->type == UNIT_SOCKET)
                 socket_watch_fds(u, false);
         if (u->phase == PHASE_AUTO_RESTART) {
