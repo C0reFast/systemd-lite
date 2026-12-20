@@ -68,6 +68,7 @@ void unit_update_supervision(Unit *u) {
                 deadline = MIN(watchdog_deadline(u), runtime_deadline(u));
         }
         if (deadline == USEC_INFINITY) {
+                u->supervision_fallback = 0;
                 u->supervision_source = sd_event_source_disable_unref(u->supervision_source);
                 return;
         }
@@ -76,8 +77,27 @@ void unit_update_supervision(Unit *u) {
         else
                 r = sd_event_add_time(u->manager->event, &u->supervision_source, CLOCK_MONOTONIC,
                                       deadline, 1, supervision_elapsed, u);
-        if (r < 0)
-                log_warning_errno(r, "%s: cannot schedule service supervision: %m", u->name);
+        if (r < 0) {
+                if (!u->supervision_fallback)
+                        log_warning_errno(r, "%s: polling service supervision deadline: %m", u->name);
+                u->supervision_source = sd_event_source_disable_unref(u->supervision_source);
+                u->supervision_fallback = deadline;
+        } else
+                u->supervision_fallback = 0;
+}
+
+void unit_check_deadlines(Unit *u, usec_t timestamp) {
+        if (u->state_retry_at && timestamp >= u->state_retry_at) {
+                u->state_retry_at = 0;
+                (void) unit_save_state(u);
+        }
+        if (u->supervision_fallback) {
+                if (timestamp >= u->supervision_fallback) {
+                        u->supervision_fallback = 0;
+                        (void) supervision_elapsed(NULL, timestamp, u);
+                } else
+                        unit_update_supervision(u);
+        }
 }
 
 /* running_phase still identifies ExecStop after its deadline has elapsed. */

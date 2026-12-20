@@ -704,11 +704,14 @@ int manager_run_pending(Manager *m) {
          * start_requested (Wants/Requires closure), so rescan until no unit
          * can progress; a single pass would start a service before the
          * sockets appended later in the unit list got their start job. */
+        usec_t timestamp = now(CLOCK_MONOTONIC);
         for (;;) {
                 bool progressed = false;
 
                 manager_dispatch_jobs(m);
                 for (Unit *u = m->units; u; u = u->next) {
+                        if (u->state_retry_at || u->supervision_fallback)
+                                unit_check_deadlines(u, timestamp);
                         progressed |= stop_unneeded(u);
                         progressed |= unit_stop_pending(u);
                         progressed |= unit_start_pending(u);

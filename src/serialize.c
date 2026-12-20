@@ -120,14 +120,6 @@ static int unit_write_state(Unit *u) {
         return 0;
 }
 
-static int retry_state_save(sd_event_source *s _unused_, uint64_t usec _unused_, void *userdata) {
-        Unit *u = ASSERT_PTR(userdata);
-
-        u->state_retry_source = sd_event_source_disable_unref(u->state_retry_source);
-        (void) unit_save_state(u);
-        return 0;
-}
-
 int unit_save_state(Unit *u) {
         int r;
 
@@ -141,7 +133,7 @@ int unit_save_state(Unit *u) {
                 if (u->state_save_failed)
                         log_info("%s: State saving resumed.", u->name);
                 u->state_save_failed = false;
-                u->state_retry_source = sd_event_source_disable_unref(u->state_retry_source);
+                u->state_retry_at = 0;
                 return 0;
         }
 
@@ -149,12 +141,10 @@ int unit_save_state(Unit *u) {
         if (!u->state_save_failed)
                 log_warning_errno(r, "%s: Failed to save state: %m", u->name);
         u->state_save_failed = true;
-        if (u->manager->event && !u->state_retry_source) {
-                int k = sd_event_add_time_relative(u->manager->event, &u->state_retry_source, CLOCK_MONOTONIC,
-                                                   USEC_PER_SEC, 0, retry_state_save, u);
-                if (k < 0)
-                        log_debug_errno(k, "%s: Cannot schedule snapshot retry: %m", u->name);
-        }
+        /* The daemon already wakes every 100ms. Avoid allocating another
+         * event source while resources may be exhausted. */
+        if (u->state_retry_at == 0)
+                u->state_retry_at = usec_add(now(CLOCK_MONOTONIC), USEC_PER_SEC);
         return r;
 }
 
@@ -610,7 +600,8 @@ int manager_coldplug(Manager *m) {
                         if (u->active_state == UNIT_DEACTIVATING && IN_SET(u->timeout_stop_usec, 0, USEC_INFINITY))
                                 remaining = USEC_INFINITY;
 
-                        if (u->control_pid > 0 && (u->control_starttime == 0 ||
+                        if (u->control_pid > 0 && (u->control_pid == 1 || u->control_pid == getpid_cached() ||
+                            hashmap_get(m->units_by_pid, PID_TO_PTR(u->control_pid)) || u->control_starttime == 0 ||
                             !pid_starttime_matches(u->control_pid, u->control_starttime)))
                                 unit_set_pid(u, &u->control_pid, 0);
                         if (u->control_pid > 0)
@@ -633,7 +624,17 @@ int manager_coldplug(Manager *m) {
                         }
                         if (u->control_pid > 0) {
                                 /* An interrupted pre/post chain cannot safely be replayed. */
-                                (void) kill_and_sigcont(u->control_pid, SIGTERM);
+                                pid_t pid = u->control_pid;
+                                bool group = !u->same_pgrp && pid > 1 && getpgid(pid) == pid &&
+                                             IN_SET(u->kill_mode, KILL_CONTROL_GROUP, KILL_MIXED);
+
+                                if (u->kill_mode != KILL_NONE) {
+                                        (void) kill_and_sigcont(pid, u->kill_signal);
+                                        if (group && u->kill_mode == KILL_CONTROL_GROUP)
+                                                (void) kill(-pid, u->kill_signal);
+                                        if (u->send_sigkill)
+                                                (void) kill(group ? -pid : pid, u->final_kill_signal);
+                                }
                                 unit_set_pid(u, &u->control_pid, 0);
                         }
                         if (streq_ptr(u->substate, "auto-restart")) {

@@ -121,15 +121,15 @@ static int path_dispatch_io(sd_event_source *s _unused_, int fd, uint32_t revent
                         refresh = true;
         if (triggered)
                 path_trigger(u);
-        else if (refresh)
-                (void) path_arm(u); /* Keep existing edge watches across unrelated creates. */
+        else if (refresh && path_arm(u) < 0)
+                unit_mark_failed(u, "resources");
         return 0;
 }
 
 /* When a condition or dependency skips activation there may be no state
  * transition. Reinstall edge watches without immediately retrying a true
  * level condition. A new event (or reload) can try again. */
-int path_arm_full(Unit *u, bool check_level) {
+static int path_install_watches(Unit *u, bool check_level) {
         Manager *m = u->manager;
         int r;
 
@@ -182,11 +182,16 @@ int path_arm_full(Unit *u, bool check_level) {
                                                 if (inotify_add_watch(u->path_inotify_fd, *dir, f|IN_MASK_ADD) < 0 &&
                                                     !IN_SET(errno, ENOENT, ENOTDIR))
                                                         return -errno;
-                                } else if (inotify_add_watch(u->path_inotify_fd, copy, f|IN_MASK_ADD) < 0)
+                                } else if (inotify_add_watch(u->path_inotify_fd, copy, f|IN_MASK_ADD) < 0) {
+                                        if (!IN_SET(errno, ENOENT, ENOTDIR))
+                                                return -errno;
                                         break;
+                                }
                                 *cut = tmp;
                         } else {
                                 p->target_wd = inotify_add_watch(u->path_inotify_fd, copy, f|IN_MASK_ADD);
+                                if (p->target_wd < 0 && !IN_SET(errno, ENOENT, ENOTDIR))
+                                        return -errno;
                                 break;
                         }
                 }
@@ -206,6 +211,15 @@ int path_arm_full(Unit *u, bool check_level) {
         (void) sd_event_source_set_ratelimit(u->path_source, 2 * USEC_PER_SEC, 150);
         unit_set_state(u, UNIT_ACTIVE, "waiting");
         return 0;
+}
+
+int path_arm_full(Unit *u, bool check_level) {
+        int r = path_install_watches(u, check_level);
+        if (r < 0) {
+                path_disarm(u);
+                log_warning_errno(r, "%s: cannot install path watches: %m", u->name);
+        }
+        return r;
 }
 
 int path_arm(Unit *u) {

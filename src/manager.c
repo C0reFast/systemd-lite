@@ -328,8 +328,9 @@ void unit_resume_triggers(Unit *u) {
                 if (p->active_state != UNIT_ACTIVE)
                         continue;
                 if (p->type == UNIT_PATH && p->path_unit &&
-                    manager_get_unit(u->manager, p->path_unit) == u && !p->path_source)
-                        (void) path_arm_full(p, false);
+                    manager_get_unit(u->manager, p->path_unit) == u && !p->path_source &&
+                    path_arm_full(p, false) < 0)
+                        unit_mark_failed(p, "resources");
                 /* A timer that elapsed during a queued start is disarmed until
                  * the target settles. Cancellation has no state transition. */
                 if (p->type == UNIT_TIMER && p->timer_unit && streq_ptr(p->substate, "running") &&
@@ -978,8 +979,11 @@ int manager_reload(Manager *m) {
                 }
                 if (r >= 0 && u->type == UNIT_PATH && u->active_state == UNIT_ACTIVE) {
                         Unit *target = u->path_unit ? manager_get_unit(m, u->path_unit) : NULL;
-                        if (!target || IN_SET(target->active_state, UNIT_INACTIVE, UNIT_FAILED))
+                        if (!target || IN_SET(target->active_state, UNIT_INACTIVE, UNIT_FAILED)) {
                                 r = path_arm(u);
+                                if (r < 0)
+                                        unit_mark_failed(u, "resources");
+                        }
                 }
                 if (r >= 0 && u->type == UNIT_TIMER && u->active_state == UNIT_ACTIVE) {
                         r = timer_setup_persistent(u);

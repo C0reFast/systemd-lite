@@ -61,7 +61,8 @@ void trigger_service_notify(Unit *service) {
                                 (void) timer_arm(u);
                         } else {
                                 unit_set_state(u, UNIT_ACTIVE, "waiting");
-                                (void) path_arm(u);
+                                if (path_arm(u) < 0)
+                                        unit_mark_failed(u, "resources");
                         }
                 }
         }
