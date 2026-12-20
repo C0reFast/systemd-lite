@@ -7,7 +7,7 @@
 ## 作业与服务行为
 
 - 启动默认目标期间 `SystemState=starting`，首批作业结束后为 `running`。
-  存在失败单元时为 `degraded`，关机期间为 `stopping`。
+  存在失败单元或未恢复的快照写入故障时为 `degraded`，关机期间为 `stopping`。
 - `Requisite=` 检查活动状态，不主动启动依赖。`Requires=`、`Requisite=`
   和 `BindsTo=` 将显式停止传播到排队、启动中、等待自动重试和运行中的成员。
   重启上游会重新拉起原先 active 的成员。`BindsTo=` 还跟随意外失活。
@@ -96,8 +96,31 @@
   旧版未记录的目录不参与清理。可通过 `SL_PREVIOUS_BINARY` 指定要验证的旧版本。
 - [M54](../tests/m54-fds.sh) 守护进程在继承的文件描述符软限额较低时，
   尝试将自身软限额提高到 8192 或容器硬上限中的较小值，保持硬上限不变。
-  服务未指定 `LimitNOFILE=` 时仍继承原始限额。Type=exec 完成握手后释放管道。
+  服务未指定 `LimitNOFILE=` 时仍继承原始限额。Type=exec 完成握手后释放通信描述符。
   若硬上限也很低，需在运行容器时为并发服务预留足够的描述符。
+
+## 0.5.0 故障处理与恢复
+
+- [M55](../tests/m55-pressure.sh) 启动时，子进程等待管理器注册退出监听和必要的执行握手监听。
+  注册失败时终止并回收子进程。低文件描述符硬限额下核对管理器报告的 PID 和实际子进程。
+- [M56](../tests/m56-extend.sh) 启动阶段收到的 `EXTEND_TIMEOUT_USEC` 不会被执行握手覆盖。
+  运行中也可延长尚未到期的有限 `RuntimeMaxSec=`，不改变心跳期限。
+  同一次启动内，管理器恢复时沿用延期后的单调时钟期限。修改运行时限会清除延期。
+- [M57](../tests/m57-watchdog.sh) 修改 `WatchdogSec=` 后从重载时开始按新周期监督。
+  配置不变时重载不重置心跳。管理器重新接管进程时给予一个完整周期。
+  运行中进程的环境变量不会随配置更新，改变心跳周期时需同步调整服务。
+- [M58](../tests/m58-exited.sh) 对成功退出且设置 `RemainAfterExit=yes` 的 simple、exec 和
+  oneshot 服务恢复 active/exited，重复 start 不再执行命令。
+- [M59](../tests/m59-snapshot.sh) 每个单元在一段连续的快照故障中首次失败时记录警告，
+  约一秒后重试保存最新状态。用 `systemctl show -p SystemState` 可查看降级状态。
+  成功写入后清除该故障。重试成功前管理器崩溃仍可能丢失最近的状态。
+- [M60](../tests/container-bus.sh) 系统总线断开时释放该连接的单元引用跟踪。
+  连续重启总线后可重新调用 RefUnit 和 UnrefUnit，其他服务的主进程不变。
+- [M61](../tests/m61-diagnostics.sh) 子进程初始化失败保留 systemd 退出码，包括 CHDIR 200、
+  EXEC 203、STDIN 208、STDOUT 209、GROUP 216、USER 217 和 STDERR 222。
+  可用 `systemctl show -p ExecMainStatus` 查询主进程的退出码。
+- [M62](../tests/m53-upgrade.sh) CI 从 v0.3.0、v0.4.0 标签构建旧管理器，在 Debian 13
+  容器中让当前管理器接管存活服务，并检查已完成任务和定时器状态。
 
 ## 0.1.0 新增行为
 
@@ -234,7 +257,7 @@ exec_child 的 unset_env 语义一致。
 - 始终按主文件和 drop-in 合并后的 User、Group 展开身份说明符。模板别名按相同实例名解析。
 
 管理器重启后，仅在快照的 boot ID 与当前系统相同、配置仍为
-`Type=oneshot` 和 `RemainAfterExit=yes` 时恢复已完成的 active/exited 状态。
+`RemainAfterExit=yes` 且快照结果为 success 时恢复已完成的 active/exited 状态。
 旧快照没有 boot ID，升级后首次启动可能再次执行该任务。处于停止信号阶段
 的服务继续使用原有期限。重载期间停止或重启服务会中止重载命令并执行停止钩子。
 

@@ -62,7 +62,7 @@ systemd 257 及 `vendor/systemd` 固定版本源码（版本记录见
 | `RestartMode=debug`、`RestartSteps=/RestartMaxDelaySec=` | 指数退避等 | 支持指数退避，未实现 debug 模式 | 简化 |
 | `TimeoutSec=` | 同时设置 start+stop 超时 | 同时设置两个期限，允许后续单项覆盖（config.c `parse_usec_setting`） | — |
 | `TimeoutAbortSec=/TimeoutStartFailureMode=/TimeoutStopFailureMode=` | 超时细节 | 未列入表，超时处理仅有固定策略，停止阶段仍受 SendSIGKILL 等设置约束 | 简化 |
-| `RuntimeMaxSec=/RuntimeRandomizedExtraSec=` | 运行时限 | 支持 active 主进程的运行时限，未实现随机延长 | 简化 |
+| `RuntimeMaxSec=/RuntimeRandomizedExtraSec=` | 运行时限 | 支持 active 主进程的运行时限和通知延期，未实现随机延长 | 简化 |
 | `WatchdogSec=` | 心跳监督 | 支持 WATCHDOG=1，不支持运行时更改心跳周期和 WATCHDOG=trigger | 简化 |
 | `KillMode=/KillSignal=/RestartKillSignal=/SendSIGKILL=/SendSIGHUP=/FinalKillSignal=/SameProcessGroup=` | 停止信号策略 | 已实现四种 KillMode 与全部信号开关（config.c `parse_kill_mode`/`parse_signal_setting`、service-kill.c `unit_kill_context`）。无 cgroup，control-group 语义以子进程 `setsid()` 后的进程组 + `/proc` 后代遍历近似（service-kill.c `unit_kill_group`）：既脱离进程组又被 reparent 到管理器之外的进程无法找到，该逃逸场景仍为缺口；`WatchdogSignal=` 可配置，默认 SIGABRT | 简化 |
 | 外部主进程退出状态 | 使用子进程退出通知 | 可接管的子进程使用真实退出状态。管理器重启后非子进程消失时无法取得退出码，ExecMainCode 为 0。对非主动停止且配置 on-failure 的服务按失败重试，可能对原本正常退出的进程多重试一次 | 简化 |
@@ -107,7 +107,7 @@ systemd 257 及 `vendor/systemd` 固定版本源码（版本记录见
 | `SourcePath=`（generator） | 记录来源 | 警告忽略；无 generator 执行 | 非目标 |
 | 未知键/非目标键 | 未知键报错级别可配 | 一律警告一次并忽略（见 AGENTS.md），不拒绝 unit | 简化 |
 | `daemon-reload` | 重新加载并保留运行状态、重算依赖 | 重新检查等待启动的依赖及排序环，不重放已派发的命令链 | 简化 |
-| 状态序列化 | 完整 serialize/deserialize，可跨 reexec | 冷启动按 PID 和启动时间接管存活进程，恢复通知期限、停止信号阶段的剩余期限与重试等待。同一 boot ID 下保留已完成且 RemainAfterExit=yes 的 oneshot 状态。无法恢复完整作业和命令链，无法确认的启动阶段按失败处理。接管正在执行的停止钩子时等待该进程退出，不重放整条链 | 简化 |
+| 状态序列化 | 完整 serialize/deserialize，可跨 reexec | 冷启动按 PID 和启动时间接管存活进程，恢复通知期限、停止信号阶段的剩余期限与重试等待。同一 boot ID 下保留成功退出且 RemainAfterExit=yes 的服务状态。无法恢复完整作业和命令链，无法确认的启动阶段按失败处理。接管正在执行的停止钩子时等待该进程退出，不重放整条链 | 简化 |
 
 ## 6. D-Bus API（org.freedesktop.systemd1）
 
