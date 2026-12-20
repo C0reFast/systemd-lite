@@ -23,10 +23,10 @@ for _ in {1..50}; do
     grep '^MainPID=[1-9]' "$root/states" | cut -d= -f2 | sort >"$root/pids" || :
     echo "$pid" >>"$root/pids"
     tr ' ' '\n' <"/proc/$mgr/task/$mgr/children" | sort >"$root/children"
-    cmp -s <(sort "$root/pids") "$root/children" && break
+    [[ $(sort "$root/pids") == "$(cat "$root/children")" ]] && break
     sleep .05
 done
-diff -u <(sort "$root/pids") "$root/children"
+[[ $(sort "$root/pids") == "$(cat "$root/children")" ]]
 [[ $(grep -c '^ActiveState=active' "$root/states") == $(grep -c '^MainPID=[1-9]' "$root/states") ]]
 sc stop 'worker@*.service'
 sc restart worker@1

@@ -27,9 +27,12 @@ jobs:
       - name: Check native build inside disposable containers
         run: |
           image=$(bash tests/prepare-container-image.sh debian:13)
-          for test in static-check m1-cli m32-reliability m36-config m39-trigger m42-batch; do
+          for test in static-check m1-cli m32-reliability m36-config m39-trigger m42-batch \
+                      m55-pressure m56-extend m57-watchdog m58-exited m59-snapshot m61-diagnostics; do
             bash tests/container-test.sh build/src/systemd-lite "$test" "$image"
           done
+          # Also exercise unit references across two broker restarts.
+          bash tests/container-bus.sh build/src/systemd-lite "$image"
       - name: Package and boot Debian image
         env:
           RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}

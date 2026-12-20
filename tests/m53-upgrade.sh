@@ -7,13 +7,15 @@ printf '%s\n' '[Service]' Type=oneshot 'ExecStart=/bin/touch /tmp/tick' >legacy.
 printf '%s\n' '[Timer]' OnUnitActiveSec=1min >legacy.timer
 printf '%s\n' '[Service]' 'ExecStart=/bin/sleep 60' >live.service
 printf '%s\n' '[Service]' Type=oneshot RemainAfterExit=yes ExecStart=/bin/true >future.service
+printf '%s\n' '[Service]' Type=oneshot RemainAfterExit=yes \
+    "ExecStart=/bin/sh -c 'echo hit >>/tmp/kept'" >kept.service
 current=$binary
 if [[ -x /previous ]]; then
     binary=/previous
     "$binary" --version
 fi
 boot
-sc start live future legacy.timer
+sc start live future legacy.timer kept
 sc start legacy
 pid=$(sc show live -p MainPID --value)
 kill -KILL "$mgr"
@@ -28,6 +30,10 @@ boot
 [[ $(sc show live -p MainPID --value) == "$pid" ]]
 [[ $(sc show future -p ActiveState --value) == inactive ]]
 [[ $(sc show legacy.timer -p NextElapseUSecMonotonic --value) != infinity ]]
+# Preserve an original snapshot without synthetic edits.
+[[ $(sc show kept -p SubState --value) == exited ]]
+sc start kept
+[[ $(wc -l </tmp/kept) == 1 ]]
 grep -Fx format=1 /run/systemd-lite/live.service
-sc stop live legacy.timer
+sc stop live legacy.timer kept
 idle

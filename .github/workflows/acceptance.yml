@@ -24,6 +24,18 @@ jobs:
         run: ninja -C build
       - name: Run container acceptance suite
         run: bash tests/container-all.sh
+      - name: Recover services from the two previous releases
+        run: |
+          for tag in v0.3.0 v0.4.0; do
+            git fetch --depth=1 origin "refs/tags/$tag:refs/tags/$tag"
+            old="$RUNNER_TEMP/$tag"
+            mkdir -p "$old"
+            git archive "$tag" | tar -x -C "$old"
+            meson setup "$old/build" "$old"
+            ninja -C "$old/build"
+            SL_PREVIOUS_BINARY="$old/build/src/systemd-lite" \
+              bash tests/container-test.sh build/src/systemd-lite m53-upgrade localhost/systemd-lite-test:debian-13
+          done
       - name: Check resource growth across 6000 service cycles
         env:
           SL_SOAK_ROUNDS: '30'
