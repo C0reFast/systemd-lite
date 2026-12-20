@@ -172,6 +172,7 @@ Unit* unit_free(Unit *u) {
         safe_close(u->main_exec_fd);
         sd_event_source_disable_unref(u->timeout_source);
         sd_event_source_disable_unref(u->supervision_source);
+        sd_event_source_disable_unref(u->state_retry_source);
         sd_event_source_disable_unref(u->exec_source);
         sd_event_source_disable_unref(u->poll_source);
         sd_event_source_disable_unref(u->socket_retry_source);

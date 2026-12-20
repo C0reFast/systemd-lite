@@ -246,7 +246,8 @@ struct Unit {
         char *result;
         const char *reload_result; /* static result strings */
         char *status_text;
-        bool defer_state_save, state_dirty;
+        bool defer_state_save, state_dirty, state_save_failed;
+        sd_event_source *state_retry_source;
         bool remain_after_exit;
         /* KillContext (systemd.kill(5)); no cgroup, so control-group scope is
          * the service's process group plus a best-effort /proc descendant walk. */

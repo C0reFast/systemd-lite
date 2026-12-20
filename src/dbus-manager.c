@@ -878,7 +878,7 @@ static int mgr_prop_s(
                 v = m->shutting_down ? "stopping" : m->starting ? "starting" : "running";
                 if (!m->shutting_down && !m->starting)
                         for (Unit *u = m->units; u; u = u->next)
-                                if (u->active_state == UNIT_FAILED) {
+                                if (u->active_state == UNIT_FAILED || u->state_save_failed) {
                                         v = "degraded";
                                         break;
                                 }

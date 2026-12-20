@@ -40,16 +40,12 @@ static bool pid_starttime_matches(pid_t pid, uint64_t start_ticks);
  * mirrored to small key=value files under <runtime>/systemd-lite/. The daemon
  * uses the same files to expose state after a manager restart. */
 
-int unit_save_state(Unit *u) {
+static int unit_write_state(Unit *u) {
         Manager *m = u->manager;
 
         _cleanup_free_ char *fn = NULL, *content = NULL;
         int r;
 
-        if (u->defer_state_save) {
-                u->state_dirty = true;
-                return 0;
-        }
         if (!m->state_path)
                 return 0;
 
@@ -68,7 +64,7 @@ int unit_save_state(Unit *u) {
         if (u->load_state != UNIT_LOADED && u->active_state == UNIT_INACTIVE &&
             u->main_pid <= 0 && u->control_pid <= 0) {
                 if (unlink(fn) < 0 && errno != ENOENT)
-                        log_warning_errno(errno, "%s: failed to remove state file: %m", u->name);
+                        return -errno;
                 return 0;
         }
         _cleanup_free_ char *directories = strv_join_full(u->created_directories, "\n", "directory=", false);
@@ -113,6 +109,44 @@ int unit_save_state(Unit *u) {
         if (r < 0)
                 return r;
         return 0;
+}
+
+static int retry_state_save(sd_event_source *s _unused_, uint64_t usec _unused_, void *userdata) {
+        Unit *u = ASSERT_PTR(userdata);
+
+        u->state_retry_source = sd_event_source_disable_unref(u->state_retry_source);
+        (void) unit_save_state(u);
+        return 0;
+}
+
+int unit_save_state(Unit *u) {
+        int r;
+
+        if (u->defer_state_save) {
+                u->state_dirty = true;
+                return 0;
+        }
+
+        r = unit_write_state(u);
+        if (r >= 0) {
+                if (u->state_save_failed)
+                        log_info("%s: State saving resumed.", u->name);
+                u->state_save_failed = false;
+                u->state_retry_source = sd_event_source_disable_unref(u->state_retry_source);
+                return 0;
+        }
+
+        /* Warn once per outage. Retry the current state, never an obsolete snapshot. */
+        if (!u->state_save_failed)
+                log_warning_errno(r, "%s: Failed to save state: %m", u->name);
+        u->state_save_failed = true;
+        if (u->manager->event && !u->state_retry_source) {
+                int k = sd_event_add_time_relative(u->manager->event, &u->state_retry_source, CLOCK_MONOTONIC,
+                                                   USEC_PER_SEC, 0, retry_state_save, u);
+                if (k < 0)
+                        log_debug_errno(k, "%s: Cannot schedule snapshot retry: %m", u->name);
+        }
+        return r;
 }
 
 /* Inspect the same inode we read. Opening a FIFO or device here must never

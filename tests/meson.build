@@ -112,7 +112,7 @@ test('m15-boundaries',
      suite: 'black-box',
      timeout: 120)
 
-foreach name : ['m16-stress', 'm17-concurrency', 'm18-semantics', 'm19-features', 'm21-transactions', 'm22-adoption', 'm23-notify', 'm24-restore', 'm25-conditions', 'm26-directories', 'm27-hooks', 'm28-transient', 'm29-management', 'm30-limits', 'm32-reliability', 'm36-config', 'm39-trigger', 'm43-journal', 'm44-expansion', 'm45-symlinks', 'm46-slices', 'm47-recovery', 'm48-notify', 'm49-execution', 'm50-supervision', 'm51-index', 'm53-upgrade', 'm54-fds', 'm56-extend', 'm57-watchdog', 'm58-exited', 'm55-pressure']
+foreach name : ['m16-stress', 'm17-concurrency', 'm18-semantics', 'm19-features', 'm21-transactions', 'm22-adoption', 'm23-notify', 'm24-restore', 'm25-conditions', 'm26-directories', 'm27-hooks', 'm28-transient', 'm29-management', 'm30-limits', 'm32-reliability', 'm36-config', 'm39-trigger', 'm43-journal', 'm44-expansion', 'm45-symlinks', 'm46-slices', 'm47-recovery', 'm48-notify', 'm49-execution', 'm50-supervision', 'm51-index', 'm53-upgrade', 'm54-fds', 'm59-snapshot', 'm56-extend', 'm57-watchdog', 'm58-exited', 'm55-pressure']
     test(name,
          bash,
          args: [container_test, systemd_lite, name],
