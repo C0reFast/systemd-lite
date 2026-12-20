@@ -28,7 +28,8 @@ jobs:
         run: |
           image=$(bash tests/prepare-container-image.sh debian:13)
           for test in static-check m1-cli m32-reliability m36-config m39-trigger m42-batch \
-                      m55-pressure m56-extend m57-watchdog m58-exited m59-snapshot m61-diagnostics; do
+                      m55-pressure m56-extend m57-watchdog m58-exited m59-snapshot m61-diagnostics \
+                      m63-assert m64-offline m65-deadline m66-reloading m67-consumed m68-boot m69-resources; do
             bash tests/container-test.sh build/src/systemd-lite "$test" "$image"
           done
           # Also exercise unit references across two broker restarts.

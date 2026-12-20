@@ -7,7 +7,7 @@
 ## 作业与服务行为
 
 - 启动默认目标期间 `SystemState=starting`，首批作业结束后为 `running`。
-  存在失败单元或未恢复的快照写入故障时为 `degraded`，关机期间为 `stopping`。
+  存在失败单元、快照写入故障或服务监督定时器注册故障时为 `degraded`，关机期间为 `stopping`。
 - `Requisite=` 检查活动状态，不主动启动依赖。`Requires=`、`Requisite=`
   和 `BindsTo=` 将显式停止传播到排队、启动中、等待自动重试和运行中的成员。
   重启上游会重新拉起原先 active 的成员。`BindsTo=` 还跟随意外失活。
@@ -98,6 +98,27 @@
   尝试将自身软限额提高到 8192 或容器硬上限中的较小值，保持硬上限不变。
   服务未指定 `LimitNOFILE=` 时仍继承原始限额。Type=exec 完成握手后释放通信描述符。
   若硬上限也很低，需在运行容器时为并发服务预留足够的描述符。
+
+## 0.5.1 故障处理与恢复
+
+- [M63](../tests/m63-assert.sh) 断言失败会阻止有启动顺序的 Requires 依赖方启动。条件不满足仍可跳过。
+- [M64](../tests/m64-offline.sh) 同一 boot ID 内，快照中运行或重载的服务在管理器离线期间失去主进程，
+  无法取得退出码。对 `Restart=always` 和 `Restart=on-failure` 按 resources 处理，
+  沿用重启退避和启动限速。明确停止的服务不走这条恢复路径。
+- [M65](../tests/m65-deadline.sh) 无限停止期限覆盖先前的启动期限，包括从旧版快照恢复时。
+- [M66](../tests/m66-reloading.sh) 主动发送 `RELOADING=1` 后按 `TimeoutStartSec=` 等待
+  `READY=1`。超时保留运行中的主进程并设置 `ReloadResult=timeout`。主动重载期间可重复启动或启动依赖方。
+- [M67](../tests/m67-consumed.sh) 一次性规则按类型和时长记录是否消费，目标繁忙时也会消费。
+  新增或修改的规则单独计算，显式重启 timer 会清空消费记录。
+- [M68](../tests/m68-boot.sh) `OnBootSec=` 以同一运行目录和 boot ID 下首次启动管理器的时间为基准，
+  `OnStartupSec=` 随管理器启动重新计时。旧版快照没有逐条记录，elapsed 状态按已耗尽处理，
+  其他状态根据激活和上次触发时间估算。首次升级时尚未到期的 OnBootSec 可能重新计时。
+- [M69](../tests/m69-resources.sh) 安装路径监听失败时标记单元失败，缺失的路径仍监视其祖先。
+  恢复时校验控制进程的启动时间及 PID 归属，按 KillMode 和 SendSIGKILL 清理中断的命令。
+  条件跳过后 ExecStopPost 失败保留 condition。快照重试由主循环检查，监督定时器注册失败时
+  主循环也会检查心跳和运行期限并重试注册。
+- [M70](../tests/m53-upgrade.sh) 使用 v0.3.0、v0.4.0 和 v0.5.0 的实际快照验证升级，
+  包括已触发的 OnBootSec 任务不会重复执行。
 
 ## 0.5.0 故障处理与恢复
 

@@ -24,9 +24,9 @@ jobs:
         run: ninja -C build
       - name: Run container acceptance suite
         run: bash tests/container-all.sh
-      - name: Recover services from the two previous releases
+      - name: Recover services from the three previous releases
         run: |
-          for tag in v0.3.0 v0.4.0; do
+          for tag in v0.3.0 v0.4.0 v0.5.0; do
             git fetch --depth=1 origin "refs/tags/$tag:refs/tags/$tag"
             old="$RUNNER_TEMP/$tag"
             mkdir -p "$old"
