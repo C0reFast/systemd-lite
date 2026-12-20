@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -322,7 +323,7 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
         _cleanup_free_ int *except_fds = NULL;
         _cleanup_strv_free_ char **socket_names = NULL;
         size_t n_socket_fds = 0;
-        int exec_pipe[2] = EBADF_PAIR, r;
+        int exec_pair[2] = EBADF_PAIR, r;
         pid_t pid;
 
         assert(command);
@@ -344,12 +345,12 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
         if (r < 0)
                 return r;
 
-        if (pipe2(exec_pipe, O_CLOEXEC) < 0)
+        if (socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, exec_pair) < 0)
                 return -errno;
         if (exec_start) {
-                r = fd_nonblock(exec_pipe[0], true);
+                r = fd_nonblock(exec_pair[0], true);
                 if (r < 0) {
-                        safe_close_pair(exec_pipe);
+                        safe_close_pair(exec_pair);
                         return r;
                 }
         }
@@ -357,22 +358,22 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
         if (main_process && phase == PHASE_START && u->type == UNIT_SERVICE) {
                 r = unit_collect_socket_fds(u, &except_fds, &socket_names, &n_socket_fds);
                 if (r < 0) {
-                        safe_close_pair(exec_pipe);
+                        safe_close_pair(exec_pair);
                         return r;
                 }
         }
 
         /* Mirror upstream exec-invoke: the child keeps only stdio, the
-         * listening fds and the exec status pipe; everything else the
+         * listening fds and the exec status socket; everything else the
          * manager holds must not leak into the service. Listening fds come
          * first so FORK_PACK_FDS places them at SD_LISTEN_FDS_START; the
-         * exec pipe follows and keeps CLOEXEC so its closure signals
+         * exec socket follows and keeps CLOEXEC so its closure signals
          * execve() success to the manager. */
         if (!GREEDY_REALLOC(except_fds, n_socket_fds + 1)) {
-                safe_close_pair(exec_pipe);
+                safe_close_pair(exec_pair);
                 return -ENOMEM;
         }
-        except_fds[n_socket_fds] = exec_pipe[1];
+        except_fds[n_socket_fds] = exec_pair[1];
         /* StandardInput/Output/ErrorFileDescriptor: connect the client's
          * descriptors to the child's stdio (exec-invoke setup_input/output).
          * rearrange_stdio() consumes them, so they must not be packed. */
@@ -384,7 +385,7 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
         r = safe_fork_full(u->name, have_stdio_fds ? stdio_fds : NULL, except_fds, n_socket_fds + 1,
                            fork_flags, &pid);
         if (r < 0) {
-                safe_close_pair(exec_pipe);
+                safe_close_pair(exec_pair);
                 return r;
         }
         if (r == 0) {
@@ -395,6 +396,12 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
                  * numbers; the exec write end is not necessarily
                  * SD_LISTEN_FDS_START+n_listen if a target slot was busy. */
                 int exec_write_fd = except_fds[n_listen];
+
+                /* Wait for both event sources before running any service code. EOF means
+                 * that the manager could not register us or died during setup. */
+                uint8_t start;
+                if (loop_read(exec_write_fd, &start, sizeof start, false) != sizeof start || start != 1)
+                        _exit(EXIT_FAILURE);
 
                 /* exec-invoke.c: unless SameProcessGroup=yes the service gets
                  * its own session/process group, so KillMode=control-group /
@@ -409,8 +416,8 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
                 if (fd_cloexec(exec_write_fd, true) < 0)
                         child_fail(exec_write_fd);
 
-                /* exec_pipe[0] was already closed by FORK_CLOSE_ALL_FDS. */
-                /* Listening fds must survive execve(); the exec pipe must not. */
+                /* exec_pair[0] was already closed by FORK_CLOSE_ALL_FDS. */
+                /* Listening fds must survive execve(); the exec socket must not. */
                 for (size_t i = 0; i < n_listen; i++) {
                         if (fd_cloexec(except_fds[i], false) < 0)
                                 child_fail(exec_write_fd);
@@ -560,7 +567,28 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
                 child_fail(exec_write_fd);
         }
 
-        safe_close(exec_pipe[1]);
+        safe_close(exec_pair[1]);
+        _cleanup_(sd_event_source_unrefp) sd_event_source *child_source = NULL, *exec_source = NULL;
+
+        r = sd_event_add_child(u->manager->event, &child_source, pid, WEXITED, unit_child_handler, u);
+        if (r < 0)
+                goto rollback;
+        if (!simple_start) {
+                r = sd_event_add_io(u->manager->event, &exec_source, exec_pair[0], EPOLLIN|EPOLLHUP,
+                                    unit_exec_ready_handler, u);
+                if (r < 0)
+                        goto rollback;
+                if (exec_start) {
+                        r = sd_event_source_set_priority(exec_source, SD_EVENT_PRIORITY_NORMAL - 1);
+                        if (r < 0)
+                                goto rollback;
+                }
+        }
+        if (send(exec_pair[0], &(uint8_t) { 1 }, 1, MSG_NOSIGNAL) < 0) {
+                r = -errno;
+                goto rollback;
+        }
+
         if (main_process)
                 u->connection_fd = safe_close(u->connection_fd);
 
@@ -601,31 +629,23 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
                 u->control_starttime = pid_starttime(pid);
         }
 
-        r = sd_event_add_child(u->manager->event, &u->child_source, pid, WEXITED, unit_child_handler, u);
-        if (r < 0) {
-                safe_close(exec_pipe[0]);
-                return r;
-        }
-        u->exec_fd = exec_pipe[0];
+        u->child_source = TAKE_PTR(child_source);
+        u->exec_source = TAKE_PTR(exec_source);
+        u->exec_fd = exec_pair[0];
         u->exec_handoff = false;
-        /* For Type=exec, handle the exec handshake before a fast main
-         * process's exit. Other commands retain their normal event priority. */
-        if (!simple_start) {
-                r = sd_event_add_io(u->manager->event, &u->exec_source, exec_pipe[0], EPOLLIN|EPOLLHUP,
-                                    unit_exec_ready_handler, u);
-                if (r < 0)
-                        return r;
-                if (exec_start) {
-                        r = sd_event_source_set_priority(u->exec_source, SD_EVENT_PRIORITY_NORMAL - 1);
-                        if (r < 0)
-                                return r;
-                }
-        }
         (void) unit_save_state(u);
         return 0;
+
+rollback:
+        exec_source = sd_event_source_disable_unref(exec_source);
+        child_source = sd_event_source_disable_unref(child_source);
+        safe_close(exec_pair[0]);
+        (void) kill(pid, SIGKILL);
+        (void) wait_for_terminate(pid, NULL);
+        return log_error_errno(r, "%s: Failed to register child: %m", u->name);
 }
 
-static int unit_exec_ready_handler(sd_event_source *s _unused_, int fd, uint32_t revents, void *userdata) {
+static int unit_exec_ready_handler(sd_event_source *s _unused_, int fd, uint32_t revents _unused_, void *userdata) {
         Unit *u = ASSERT_PTR(userdata);
 
         if (u->running_pid <= 0)
@@ -657,7 +677,9 @@ static int unit_exec_ready_handler(sd_event_source *s _unused_, int fd, uint32_t
         }
 
         u->exec_source = sd_event_source_disable_unref(u->exec_source);
-        if (!(revents & EPOLLIN)) {
+        /* Stream sockets also report EPOLLIN on EOF. Leave a failure marker for SIGCHLD. */
+        uint8_t marker;
+        if (recv(fd, &marker, sizeof marker, MSG_PEEK|MSG_DONTWAIT) == 0) {
                 u->exec_fd = safe_close(u->exec_fd);
                 unit_exec_ready(u, u->running_pid);
         }
