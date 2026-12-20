@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include "dirent-util.h"
+#include "exit-status.h"
 #include "fd-util.h"
 #include "fileio.h"
 #include "log.h"
@@ -673,11 +674,10 @@ void unit_child_exited(Unit *u, pid_t pid, int code, int status) {
                 do
                         n = read(*exec_fd, markers, sizeof markers);
                 while (n < 0 && errno == EINTR);
-                if (n > 0 && markers[n - 1] == 0) {
-                        code = CLD_EXITED;
-                        exec_failed = true;
-                        status = 203; /* EXIT_EXEC */
-                }
+                /* Type=exec may have consumed the marker already. Successful EOF
+                 * closes exec_fd, so an open descriptor after that callback means failure. */
+                exec_failed = (n > 0 && markers[n - 1] == 0) ||
+                              (main && u->service_kind == SERVICE_EXEC && !u->exec_handoff && n == 0);
         }
         *exec_fd = safe_close(*exec_fd);
 
@@ -727,8 +727,9 @@ void unit_child_exited(Unit *u, pid_t pid, int code, int status) {
             (IN_SET(status, SIGTERM, SIGKILL) || status == u->kill_signal || status == u->final_kill_signal ||
              (u->restart_kill_signal > 0 && status == u->restart_kill_signal)))
                 success = true;
-        if (!success && status == 203 && code == CLD_EXITED)
-                log_warning("%s: failed to execute command.", u->name);
+        if (exec_failed && code == CLD_EXITED)
+                log_warning("%s: Failed at step %s (status %d).", u->name,
+                            exit_status_to_string(status, EXIT_STATUS_SYSTEMD) ?: "UNKNOWN", status);
         if (ignore_failure)
                 success = true;
         if (STRPTR_IN_SET(u->result, "timeout", "watchdog") && phase != PHASE_STOP_POST)

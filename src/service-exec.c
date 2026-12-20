@@ -18,6 +18,7 @@
 #include "chase.h"
 #include "env-file.h"
 #include "env-util.h"
+#include "exit-status.h"
 #include "extract-word.h"
 #include "fd-util.h"
 #include "fileio.h"
@@ -310,11 +311,11 @@ int unit_child_handler(sd_event_source *s, const siginfo_t *si, void *userdata) 
         return 0;
 }
 
-static void child_fail(int fd) {
+static void child_fail(int fd, int status) {
         uint8_t b = 0;
         if (fd >= 0)
                 (void) loop_write(fd, &b, sizeof b);
-        _exit(203); /* EXIT_EXEC */
+        _exit(status);
 }
 
 int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process) {
@@ -407,24 +408,24 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
                  * its own session/process group, so KillMode=control-group /
                  * mixed can signal the whole group with kill(-pid). */
                 if (!u->same_pgrp && setsid() < 0)
-                        child_fail(exec_write_fd);
+                        child_fail(exec_write_fd, EXIT_SETSID);
 
                 /* F_DUPFD in pack_fds() does not carry O_CLOEXEC over to the
                  * new descriptor; restore it so execve() closes the write
                  * end and the parent sees EOF (upstream exec-invoke keeps
                  * exec_fd CLOEXEC for exactly this reason). */
                 if (fd_cloexec(exec_write_fd, true) < 0)
-                        child_fail(exec_write_fd);
+                        child_fail(exec_write_fd, EXIT_FDS);
 
                 /* exec_pair[0] was already closed by FORK_CLOSE_ALL_FDS. */
                 /* Listening fds must survive execve(); the exec socket must not. */
                 for (size_t i = 0; i < n_listen; i++) {
                         if (fd_cloexec(except_fds[i], false) < 0)
-                                child_fail(exec_write_fd);
+                                child_fail(exec_write_fd, EXIT_FDS);
                         /* Upstream flag_fds(): passed sockets are blocking
                          * unless NonBlocking=yes (not supported here). */
                         if (fd_nonblock(except_fds[i], false) < 0)
-                                child_fail(exec_write_fd);
+                                child_fail(exec_write_fd, EXIT_FDS);
                 }
 
                 /* Resolve credentials before chdir: WorkingDirectory=~ is
@@ -434,12 +435,13 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
                 _cleanup_free_ struct passwd *pw = NULL;
                 if (u->manager->raised_nofile && !u->limits[RLIMIT_NOFILE] &&
                     setrlimit(RLIMIT_NOFILE, &u->manager->inherited_nofile) < 0)
-                        child_fail(exec_write_fd);
+                        child_fail(exec_write_fd, EXIT_LIMITS);
                 if (u->type == UNIT_SERVICE) {
                         umask(u->file_creation_mask);
-                        if ((u->nice_level != INT_MAX && setpriority(PRIO_PROCESS, 0, u->nice_level) < 0) ||
-                            setrlimit_closest_all((const struct rlimit *const*) u->limits, NULL) < 0)
-                                child_fail(exec_write_fd);
+                        if (u->nice_level != INT_MAX && setpriority(PRIO_PROCESS, 0, u->nice_level) < 0)
+                                child_fail(exec_write_fd, EXIT_NICE);
+                        if (setrlimit_closest_all((const struct rlimit *const*) u->limits, NULL) < 0)
+                                child_fail(exec_write_fd, EXIT_LIMITS);
                 }
                 if (u->user || u->group || !strv_isempty(u->supplementary_groups)) {
                         gid_t gid = getgid();
@@ -448,19 +450,21 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
                                 _cleanup_free_ struct group *gr = NULL;
                                 (void) lite_getgrnam(u->group, &gr);
                                 if (!gr)
-                                        child_fail(exec_write_fd);
+                                        child_fail(exec_write_fd, EXIT_GROUP);
                                 gid = gr->gr_gid;
                         }
                         if (u->user) {
                                 (void) lite_getpwnam(u->user, &pw);
                                 if (!pw)
-                                        child_fail(exec_write_fd);
+                                        child_fail(exec_write_fd, EXIT_USER);
                                 uid = pw->pw_uid;
                                 if (!u->group)
                                         gid = pw->pw_gid;
                         }
-                        if (apply_supplementary_groups(u) < 0 || setgid(gid) < 0 || setuid(uid) < 0)
-                                child_fail(exec_write_fd);
+                        if (apply_supplementary_groups(u) < 0 || setgid(gid) < 0)
+                                child_fail(exec_write_fd, EXIT_GROUP);
+                        if (setuid(uid) < 0)
+                                child_fail(exec_write_fd, EXIT_USER);
                 }
 
                 if (u->working_directory) {
@@ -471,9 +475,10 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
                                 wd = pw && !isempty(pw->pw_dir) ? pw->pw_dir : "/";
                         }
                         if (chdir(wd) < 0 && !(u->working_directory_missing_ok && IN_SET(errno, ENOENT, EACCES)))
-                                child_fail(exec_write_fd);
+                                child_fail(exec_write_fd, EXIT_CHDIR);
                 }
 
+                static const int stdio_status[] = { EXIT_STDIN, EXIT_STDOUT, EXIT_STDERR };
                 const char *stdio[] = { u->standard_input, u->standard_output, u->standard_error };
                 for (int i = 0; i < 3; i++) {
                         const char *setting = stdio[i];
@@ -484,7 +489,7 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
                                 continue;
                         if (streq(setting, "socket")) {
                                 if (n_listen != 1)
-                                        child_fail(exec_write_fd);
+                                        child_fail(exec_write_fd, stdio_status[i]);
                                 source = except_fds[0];
                         } else {
                                 const char *path = streq(setting, "null") ? "/dev/null" : strchr(setting, ':') + 1;
@@ -496,7 +501,7 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
                                 source = file = open(path, flags|O_CLOEXEC|O_NOFOLLOW, 0644);
                         }
                         if (source < 0 || dup2(source, i) < 0)
-                                child_fail(exec_write_fd);
+                                child_fail(exec_write_fd, stdio_status[i]);
                 }
                 if (n_listen == 1 && (streq_ptr(u->standard_input, "socket") ||
                                       streq_ptr(u->standard_output, "socket") ||
@@ -514,37 +519,37 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
                     strv_env_assignf(&merged, "SYSTEMD_EXEC_PID", PID_FMT, getpid_cached()) < 0 ||
                     (u->manager->user_mode && strv_env_assignf(&merged, "MANAGERPID", PID_FMT, getppid()) < 0) ||
                     (u->main_pid > 0 && strv_env_assignf(&merged, "MAINPID", PID_FMT, u->main_pid) < 0))
-                        child_fail(exec_write_fd);
+                        child_fail(exec_write_fd, EXIT_MEMORY);
                 if (phase == PHASE_STOP_POST) {
                         if (strv_env_assign(&merged, "SERVICE_RESULT", u->result ?: "success") < 0)
-                                child_fail(exec_write_fd);
+                                child_fail(exec_write_fd, EXIT_MEMORY);
                         if (u->exit_code == CLD_EXITED) {
                                 if (strv_env_assign(&merged, "EXIT_CODE", "exited") < 0 ||
                                     strv_env_assignf(&merged, "EXIT_STATUS", "%d", u->exit_status) < 0)
-                                        child_fail(exec_write_fd);
+                                        child_fail(exec_write_fd, EXIT_MEMORY);
                         } else if (IN_SET(u->exit_code, CLD_KILLED, CLD_DUMPED) &&
                                    (strv_env_assign(&merged, "EXIT_CODE", u->exit_code == CLD_DUMPED ? "dumped" : "killed") < 0 ||
                                     strv_env_assign(&merged, "EXIT_STATUS", signal_to_string(u->exit_status)) < 0))
-                                child_fail(exec_write_fd);
+                                child_fail(exec_write_fd, EXIT_MEMORY);
                 }
 
                 if (u->type == UNIT_SERVICE && (main_process || IN_SET(u->notify_access, NOTIFY_EXEC, NOTIFY_ALL))) {
                         _cleanup_free_ char *notify_path = path_join(u->manager->runtime_root, "systemd/notify");
                         if (!notify_path || strv_env_assign(&merged, "NOTIFY_SOCKET", notify_path) < 0)
-                                child_fail(exec_write_fd);
+                                child_fail(exec_write_fd, EXIT_MEMORY);
                 }
 
                 if (main_process && u->watchdog_usec > 0 && u->watchdog_usec != USEC_INFINITY &&
                     (strv_env_assignf(&merged, "WATCHDOG_USEC", "%" PRIu64, u->watchdog_usec) < 0 ||
                      strv_env_assignf(&merged, "WATCHDOG_PID", PID_FMT, getpid_cached()) < 0))
-                        child_fail(exec_write_fd);
+                        child_fail(exec_write_fd, EXIT_MEMORY);
 
                 if (n_listen > 0) {
                         _cleanup_free_ char *names = strv_join(socket_names, ":");
                         if (!names || strv_env_assignf(&merged, "LISTEN_PID", PID_FMT, getpid_cached()) < 0 ||
                             strv_env_assignf(&merged, "LISTEN_FDS", "%zu", n_listen) < 0 ||
                             strv_env_assign(&merged, "LISTEN_FDNAMES", names) < 0)
-                                child_fail(exec_write_fd);
+                                child_fail(exec_write_fd, EXIT_MEMORY);
                 }
 
                 STRV_FOREACH(name, u->unset_environment)
@@ -552,19 +557,19 @@ int unit_spawn(Unit *u, Command *command, CommandPhase phase, bool main_process)
 
                 if (lookup_in_child &&
                     find_executable_full(command->path, NULL, u->exec_search_path, true, &executable, NULL) < 0)
-                        child_fail(exec_write_fd);
+                        child_fail(exec_write_fd, EXIT_EXEC);
 
                 if (exec_start) {
                         const uint8_t marker = 1;
                         if (loop_write(exec_write_fd, &marker, sizeof marker) < 0)
-                                child_fail(exec_write_fd);
+                                child_fail(exec_write_fd, EXIT_FDS);
                 }
                 if (!command->no_env_expand &&
                     replace_env_argv(command->argv, merged, &argv, NULL, NULL) < 0)
-                        child_fail(exec_write_fd);
+                        child_fail(exec_write_fd, EXIT_MEMORY);
 
                 execve(executable, argv ?: command->argv, merged);
-                child_fail(exec_write_fd);
+                child_fail(exec_write_fd, EXIT_EXEC);
         }
 
         safe_close(exec_pair[1]);

@@ -111,7 +111,9 @@ for failure in bad-user missing-exec bad-interpreter; do
         exit 1
     fi
     wait_state "$failure-exec.service" failed
-    test "$(sc show "$failure-exec.service" -p ExecMainStatus --value)" = 203
+    expected=203
+    if [[ $failure == bad-user ]]; then expected=217; fi
+    test "$(sc show "$failure-exec.service" -p ExecMainStatus --value)" = "$expected"
 done
 
 if sc start failing-with-post.service; then
