@@ -20,7 +20,7 @@
 /* --- timer units ------------------------------------------------------------
  * Follows timer_enter_waiting() in the pinned src/core/timer.c: monotonic
  * values are based on activation/startup (OnBootSec counts from manager
- * startup in a container), OnUnitActive/InactiveSec on the trigger's
+ * first startup in a container), OnUnitActive/InactiveSec on the trigger's
  * timestamps, OnCalendar via the vendored calendarspec parser. */
 
 Unit* trigger_unit(Unit *u) {
@@ -102,6 +102,8 @@ static void timer_trigger(Unit *u) {
                         manager_queue_job(u->manager, j);
         }
         (void) timer_arm(u);
+        /* Multiple rules can leave the timer waiting across a trigger. */
+        (void) unit_save_state(u);
 }
 
 static int timer_elapsed_handler(sd_event_source *s, uint64_t usec _unused_, void *userdata) {
@@ -153,7 +155,9 @@ int timer_arm(Unit *u) {
                 }
                 if (streq(t->kind, "OnActiveSec"))
                         base = u->activated_monotonic ?: now_mono;
-                else if (streq(t->kind, "OnBootSec") || streq(t->kind, "OnStartupSec"))
+                else if (streq(t->kind, "OnBootSec"))
+                        base = m->boot_monotonic ?: m->startup_monotonic;
+                else if (streq(t->kind, "OnStartupSec"))
                         base = m->startup_monotonic;
                 else if (streq(t->kind, "OnUnitActiveSec")) {
                         base = MAX(service ? service->inactive_exit.monotonic : 0, u->last_trigger_monotonic);
@@ -171,11 +175,6 @@ int timer_arm(Unit *u) {
                 } else
                         continue;
                 next = usec_add(base, t->usec);
-                if (u->last_trigger_monotonic > 0 && next < now_mono &&
-                    STR_IN_SET(t->kind, "OnActiveSec", "OnBootSec", "OnStartupSec")) {
-                        t->disabled = true; /* one-shot */
-                        continue;
-                }
                 if (next < now_mono)
                         next = now_mono;
                 t->elapse = next;

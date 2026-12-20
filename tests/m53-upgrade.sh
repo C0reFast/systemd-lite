@@ -9,6 +9,8 @@ printf '%s\n' '[Service]' 'ExecStart=/bin/sleep 60' >live.service
 printf '%s\n' '[Service]' Type=oneshot RemainAfterExit=yes ExecStart=/bin/true >future.service
 printf '%s\n' '[Service]' Type=oneshot RemainAfterExit=yes \
     "ExecStart=/bin/sh -c 'echo hit >>/tmp/kept'" >kept.service
+printf '%s\n' '[Service]' Type=oneshot "ExecStart=/bin/sh -c 'echo hit >>/tmp/once'" >once.service
+printf '%s\n' '[Timer]' OnBootSec=200ms AccuracySec=1ms >once.timer
 current=$binary
 if [[ -x /previous ]]; then
     binary=/previous
@@ -16,7 +18,10 @@ if [[ -x /previous ]]; then
 fi
 boot
 sc start live future legacy.timer kept
-sc start legacy
+sc start legacy once.timer
+for _ in {1..80}; do [[ -s /tmp/once ]] && break; sleep .05; done
+[[ -s /tmp/once ]]
+idle
 pid=$(sc show live -p MainPID --value)
 kill -KILL "$mgr"
 wait "$mgr" || :
@@ -35,5 +40,7 @@ boot
 sc start kept
 [[ $(wc -l </tmp/kept) == 1 ]]
 grep -Fx format=1 /run/systemd-lite/live.service
-sc stop live legacy.timer kept
+sleep .5
+[[ $(wc -l </tmp/once) == 1 ]]
+sc stop live legacy.timer kept once.timer
 idle

@@ -185,8 +185,8 @@ static int unit_spawn_next(Unit *u, CommandPhase phase) {
         }
 
         timeout = IN_SET(phase, PHASE_STOP, PHASE_STOP_POST) ? u->timeout_stop_usec : u->timeout_start_usec;
-        if (timeout > 0 && timeout != USEC_INFINITY)
-                (void) unit_arm_timeout(u, timeout);
+        /* An unlimited phase must also replace the previous snapshot deadline. */
+        (void) unit_arm_timeout(u, timeout);
         return 0;
 }
 
@@ -943,9 +943,15 @@ void unit_notify(Unit *u, const char *key, const char *value) {
                 }
         } else if (streq(key, "STATUS"))
                 unit_set_status(u, value);
-        else if (streq(key, "RELOADING") && streq_ptr(value, "1") && u->active_state == UNIT_ACTIVE)
+        else if (streq(key, "RELOADING") && streq_ptr(value, "1") && u->active_state == UNIT_ACTIVE) {
+                /* A spontaneous reload has already acknowledged its start. */
+                u->reload_begin = now(CLOCK_MONOTONIC);
+                u->reload_requested = u->reload_acknowledged = true;
+                u->reload_result = NULL;
                 unit_set_state(u, UNIT_RELOADING, "reload");
-        else if (streq(key, "STOPPING") && streq_ptr(value, "1")) {
+                if (unit_arm_timeout(u, u->timeout_start_usec) < 0)
+                        unit_finish_reload(u, "resources");
+        } else if (streq(key, "STOPPING") && streq_ptr(value, "1")) {
                 if (u->type == UNIT_SERVICE && u->active_state == UNIT_ACTIVE) {
                         /* service_enter_stop_by_notify(): the service said it
                          * is going away on its own; arm the stop timeout but

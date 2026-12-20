@@ -436,6 +436,7 @@ int unit_start_now(Unit *u) {
 
         u->assert_result = unit_conditions_met(u, true);
         if (!u->assert_result) {
+                u->start_dependency_failed = true;
                 manager_finish_job(u->manager, u, "assert");
                 unit_resume_triggers(u);
                 return 0;

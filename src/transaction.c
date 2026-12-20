@@ -348,7 +348,7 @@ static int plan_start(Unit *root, const Job *request, Set *restarting, bool comm
                 if ((u == root && request) || (set_contains(restarting, u) && u->active_state == UNIT_ACTIVE))
                         continue;
                 if (u->active_state == UNIT_DEACTIVATING ||
-                    (!u->job && u->active_state != UNIT_ACTIVE && u->phase == PHASE_IDLE)) {
+                    (!u->job && !IN_SET(u->active_state, UNIT_ACTIVE, UNIT_RELOADING) && u->phase == PHASE_IDLE)) {
                         r = stage_job(commit ? &jobs : NULL, u, JOB_START, request);
                         if (r < 0)
                                 return r;
@@ -362,7 +362,7 @@ static int plan_start(Unit *root, const Job *request, Set *restarting, bool comm
                 return r;
         publish_jobs(&jobs);
         SET_FOREACH(u, closure)
-                if (u->active_state != UNIT_ACTIVE && u->phase != PHASE_AUTO_RESTART) {
+                if (!IN_SET(u->active_state, UNIT_ACTIVE, UNIT_RELOADING) && u->phase != PHASE_AUTO_RESTART) {
                         if (u->active_state == UNIT_DEACTIVATING && u->job)
                                 u->job->start_after_stop = true;
                         u->start_requested = true;
@@ -506,7 +506,7 @@ int manager_apply_job(Manager *m, Unit *u, JobKind kind) {
          * (upstream job_install: a start on an active unit is a no-op that
          * still finishes the job); otherwise the pending job would never
          * be dispatched and the client would hang. */
-        if (kind == JOB_START && u->active_state == UNIT_ACTIVE && u->phase == PHASE_IDLE) {
+        if (kind == JOB_START && IN_SET(u->active_state, UNIT_ACTIVE, UNIT_RELOADING) && u->phase == PHASE_IDLE) {
                 u->start_requested = false;
                 manager_finish_job(m, u, "done");
         }
@@ -592,7 +592,8 @@ static bool unit_ordering_ready(Unit *u) {
                         return false;
                 if (unit_has_ordering_before(other, u) &&
                     (other->start_requested || other->deferred_stop ||
-                     !IN_SET(other->active_state, UNIT_ACTIVE, UNIT_FAILED)))
+                     (!IN_SET(other->active_state, UNIT_ACTIVE, UNIT_FAILED) &&
+                      !(other->active_state == UNIT_RELOADING && !other->job))))
                         return false;
         }
         return true;

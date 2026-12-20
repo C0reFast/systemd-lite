@@ -70,6 +70,14 @@ static int unit_write_state(Unit *u) {
         _cleanup_free_ char *directories = strv_join_full(u->created_directories, "\n", "directory=", false);
         if (!directories)
                 return -ENOMEM;
+        _cleanup_strv_free_ char **consumed = NULL;
+        for (TimerSpec *t = u->timers; t; t = t->next)
+                if (t->disabled && STR_IN_SET(t->kind, "OnActiveSec", "OnBootSec") &&
+                    strv_extendf(&consumed, "consumed=%s:%" PRIu64, t->kind, t->usec) < 0)
+                        return -ENOMEM;
+        _cleanup_free_ char *rules = consumed ? strv_join(consumed, "\n") : NULL;
+        if (consumed && !rules)
+                return -ENOMEM;
         sd_id128_t boot;
         if (asprintf(&content,
                      "boot=%s\nformat=1\ninvocation=%s\nactive=%s\nsub=%s\nresult=%s\nmain_pid=" PID_FMT "\n"
@@ -84,7 +92,7 @@ static int unit_write_state(Unit *u) {
                      "inactive_exit=%" PRIu64 "\ninactive_exit_mono=%" PRIu64 "\n"
                      "active_exit=%" PRIu64 "\nactive_exit_mono=%" PRIu64 "\n"
                      "changed=%" PRIu64 "\nchanged_mono=%" PRIu64 "\n%s\n"
-                     "start_window=%" PRIu64 "\nstarts=%u\nn_restarts=%u\nstatus=%s\n",
+                     "%s\nstart_window=%" PRIu64 "\nstarts=%u\nn_restarts=%u\nstatus=%s\n",
                      sd_id128_get_boot(&boot) >= 0 ? SD_ID128_TO_STRING(boot) : "",
                      SD_ID128_TO_STRING(u->invocation_id),
                      unit_active_state_to_string(u->active_state),
@@ -102,6 +110,7 @@ static int unit_write_state(Unit *u) {
                      u->inactive_exit.realtime, u->inactive_exit.monotonic,
                      u->active_exit.realtime, u->active_exit.monotonic,
                      u->state_change.realtime, u->state_change.monotonic, directories,
+                     rules ?: (u->type == UNIT_TIMER ? "consumed=" : ""),
                      u->restart_window_start, u->n_starts, u->n_restarts,
                      u->status_text ?: "") < 0)
                 return -ENOMEM;
@@ -381,7 +390,18 @@ static void unit_deserialize_state(Unit *u, const char *content) {
                         (void) safe_atou64(eq, &u->inactive_enter.realtime);
                 else if (streq(line, "activated"))
                         (void) safe_atou64(eq, &u->activated_monotonic);
-                else if (streq(line, "trigger_real"))
+                else if (streq(line, "consumed") && u->type == UNIT_TIMER) {
+                        char *sep = strchr(eq, ':');
+                        usec_t delay;
+
+                        if (!sep || safe_atou64(sep + 1, &delay) < 0)
+                                continue;
+                        *sep = 0;
+                        if (STR_IN_SET(eq, "OnActiveSec", "OnBootSec"))
+                                for (TimerSpec *t = u->timers; t; t = t->next)
+                                        if (streq(t->kind, eq) && t->usec == delay)
+                                                t->disabled = true;
+                } else if (streq(line, "trigger_real"))
                         (void) safe_atou64(eq, &u->last_trigger_real);
                 else if (streq(line, "trigger_mono"))
                         (void) safe_atou64(eq, &u->last_trigger_monotonic);
@@ -420,6 +440,15 @@ static void unit_deserialize_state(Unit *u, const char *content) {
                 else if (streq(line, "status") && !isempty(eq))
                         (void) free_and_strdup(&u->status_text, eq);
         }
+
+        /* Pre-0.5.1 timers have no per-rule record. An elapsed timer exhausted
+         * its one-shot rules even if a busy target suppressed the trigger. */
+        if (u->type == UNIT_TIMER && u->active_state == UNIT_ACTIVE && !find_line_startswith(content, "consumed="))
+                for (TimerSpec *t = u->timers; t; t = t->next)
+                        if (STR_IN_SET(t->kind, "OnActiveSec", "OnBootSec") &&
+                            (streq_ptr(u->substate, "elapsed") ||
+                             usec_add(u->activated_monotonic, t->usec) <= u->last_trigger_monotonic))
+                                t->disabled = true;
 }
 
 /* A pid alone does not identify a process: after a crash (or a container
@@ -504,6 +533,32 @@ int manager_restore_state(Manager *m) {
         return 0;
 }
 
+/* The first manager in this runtime scope establishes the container boot
+ * epoch. A daemon restart on the same boot must not shift pending deadlines. */
+static int restore_boot_epoch(Manager *m) {
+        _cleanup_free_ char *path = path_join(m->state_path, "boot-epoch"), *line = NULL;
+        sd_id128_t boot;
+        int r;
+
+        if (!path)
+                return -ENOMEM;
+        r = sd_id128_get_boot(&boot);
+        if (r < 0)
+                return r;
+
+        const char *id = SD_ID128_TO_STRING(boot);
+        if (read_one_line_file(path, &line) >= 0 && startswith(line, id) && line[32] == ':') {
+                usec_t epoch;
+
+                if (safe_atou64(line + 33, &epoch) >= 0 && epoch > 0 && epoch <= m->startup_monotonic) {
+                        m->boot_monotonic = epoch;
+                        return 0;
+                }
+        }
+        return write_string_filef(path, WRITE_STRING_FILE_CREATE|WRITE_STRING_FILE_ATOMIC,
+                                  "%s:%" PRIu64, id, m->startup_monotonic);
+}
+
 /* manager_coldplug() in the pinned src/core/manager.c: persisted state alone
  * must never make a unit active. After a manager restart the listening fds,
  * event sources and children are gone; a socket left "active (listening)"
@@ -511,6 +566,10 @@ int manager_restore_state(Manager *m) {
  * never activated (LISTEN_FDS never handed out). Re-establish the runtime for
  * every restored unit, or reset it so the normal start path runs again. */
 int manager_coldplug(Manager *m) {
+        int r = restore_boot_epoch(m);
+        if (r < 0)
+                log_warning_errno(r, "Cannot persist container boot epoch: %m");
+
         for (Unit *u = m->units; u; u = u->next) {
                 if (u->load_state != UNIT_LOADED && !(u->type == UNIT_SERVICE && u->main_pid > 0)) {
                         unit_set_pid(u, &u->control_pid, 0);
@@ -546,6 +605,10 @@ int manager_coldplug(Manager *m) {
                                 MAX(usec_sub_unsigned(u->deadline, now(CLOCK_MONOTONIC)), (usec_t) 1) :
                                 u->timeout_start_usec;
                         bool post = streq_ptr(u->substate, "stop-post");
+
+                        /* Older snapshots may still carry a finite start deadline during ExecStop. */
+                        if (u->active_state == UNIT_DEACTIVATING && IN_SET(u->timeout_stop_usec, 0, USEC_INFINITY))
+                                remaining = USEC_INFINITY;
 
                         if (u->control_pid > 0 && (u->control_starttime == 0 ||
                             !pid_starttime_matches(u->control_pid, u->control_starttime)))
@@ -594,6 +657,14 @@ int manager_coldplug(Manager *m) {
                                         u->active_state = UNIT_ACTIVE;
                                         (void) free_and_strdup(&u->substate, "running");
                                 }
+                        } else if (IN_SET(u->active_state, UNIT_ACTIVE, UNIT_RELOADING) &&
+                                   u->main_pid_starttime > 0 && STRPTR_IN_SET(u->substate, "running", "reload") &&
+                                   IN_SET(u->restart_policy, RESTART_ALWAYS, RESTART_ON_FAILURE)) {
+                                /* A previously running process disappeared while we were offline.
+                                 * Its exit status is unavailable, just as for a lost adopted PID. */
+                                u->exit_code = u->exit_status = 0;
+                                unit_set_result(u, "resources");
+                                unit_enter_dead(u, false);
                         } else if (u->active_state == UNIT_ACTIVE && u->remain_after_exit &&
                                    streq_ptr(u->substate, "exited") && streq_ptr(u->result, "success"))
                                 break; /* Completed on this boot, no process to reattach. */

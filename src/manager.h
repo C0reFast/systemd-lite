@@ -447,7 +447,7 @@ struct Manager {
         Job *job_queue;
         char **environment;          /* manager environment block (SetEnvironment) */
         usec_t startup_timestamp;
-        usec_t startup_monotonic;
+        usec_t startup_monotonic, boot_monotonic;
         sd_event_source *journal_drain;
         int notify_fd;
         sd_event_source *notify_source;

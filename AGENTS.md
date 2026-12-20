@@ -1,5 +1,8 @@
 # AGENTS.md
 
+- For every code change, have a separate subagent independently review the
+  actual changes and tests before committing. Resolve findings and have any
+  follow-up changes reviewed before committing.
 - Follow the [systemd coding style](docs/SYSTEMD_CODING_STYLE.md) when writing
   or reviewing project C code. Use `PascalCase` for project struct types and
   `snake_case` for functions and variables. Preserve protocol-defined names.
@@ -17,7 +20,7 @@
 - Stable container test method (use this for every full verification):
   `ninja -C build && bash tests/container-all.sh`. It runs the whole
   acceptance suite inside AlmaLinux 9/10, Rocky Linux 9/10, and Debian 13
-  containers. Each image covers the 20 black-box scripts, static linking,
+  containers. Each image covers the black-box scripts, static linking,
   PID 1 cold boot, distro system-bus boot, unprivileged USER boot, and real
   systemctl/busctl client compatibility. Test fixtures build from the runtime
   stages in `examples/`.
